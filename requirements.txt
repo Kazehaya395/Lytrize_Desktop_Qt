@@ -7,6 +7,7 @@
 # --- Data engine -------------------------------------------------------------
 numpy>=1.26.0,<3.0.0
 pandas>=2.2.0,<3.0.0
+python-dateutil>=2.8.0
 # Needed at runtime by pandas' parquet path (session_bundle / excel_loader_panel /
 # workers.py read_parquet) and by the pandas -> Polars bridge (pl.from_pandas).
 # polars' own parquet is native and does not use this.
@@ -19,6 +20,11 @@ pyarrow>=18.0.0
 # POLARS_SKIP_CPU_CHECK=1 is NOT a substitute -- it only silences the warning.
 polars[rtcompat]==1.44.2
 duckdb>=1.2.0,<3.0.0
+
+# --- Database connectors -----------------------------------------------------
+# Bundled Rust SQL reader for PostgreSQL, MySQL, MariaDB, SQL Server, Oracle,
+# and SQLite so packaged Windows/Linux builds connect out of the box.
+connectorx>=0.4.0
 
 # --- Excel import --------------------------------------------------------------
 # Rust calamine accelerator for high-speed .xlsx/.xlsb sheet inspection & reads

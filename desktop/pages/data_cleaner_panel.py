@@ -351,46 +351,71 @@ class DataCleanerPanel(QWidget):
         self.btn_text_preview.clicked.connect(self._on_text_preview)
         self.btn_text_apply.clicked.connect(self._on_text_apply)
 
+    def _build_two_col_side_body(
+        self, side_layout: QVBoxLayout, buttons: list[QPushButton]
+    ) -> QVBoxLayout:
+        """Split a side panel into a left controls column and top-right stacked action buttons."""
+        body_row = QHBoxLayout()
+        body_row.setContentsMargins(0, 0, 0, 0)
+        body_row.setSpacing(12)
+
+        controls_col = QVBoxLayout()
+        controls_col.setContentsMargins(0, 0, 0, 0)
+        controls_col.setSpacing(6)
+
+        actions_col = QVBoxLayout()
+        actions_col.setContentsMargins(0, 0, 0, 0)
+        actions_col.setSpacing(6)
+        for btn in buttons:
+            actions_col.addWidget(btn)
+        actions_col.addStretch(1)
+
+        body_row.addLayout(controls_col, 1)
+        body_row.addLayout(actions_col, 0)
+        side_layout.addLayout(body_row, 1)
+        return controls_col
+
     def _build_find_tab(self) -> None:
         """Build find tab."""
         self.table_find_preview = make_preview_table(["Before", "After"])
         side, side_layout = make_side_panel()
         self._attach_tab_splitter(self.tab_find, self.table_find_preview, side)
 
-        side_layout.addWidget(QLabel("Column:"))
-        self.cmb_find_col = QComboBox()
-        side_layout.addWidget(self.cmb_find_col)
+        self.btn_find_preview = QPushButton("🔎 Preview")
+        self.btn_find_apply = QPushButton("✅ Apply Find & Replace")
+        self.btn_find_apply.setEnabled(False)
+        controls_lay = self._build_two_col_side_body(
+            side_layout, [self.btn_find_preview, self.btn_find_apply]
+        )
 
-        side_layout.addWidget(QLabel("Find:"))
+        controls_lay.addWidget(QLabel("Column:"))
+        self.cmb_find_col = QComboBox()
+        controls_lay.addWidget(self.cmb_find_col)
+
+        controls_lay.addWidget(QLabel("Find:"))
         self.txt_find = QLineEdit()
         self.txt_find.setPlaceholderText("e.g. N/A  or  ^\\\\d+$")
-        side_layout.addWidget(self.txt_find)
+        controls_lay.addWidget(self.txt_find)
 
-        side_layout.addWidget(QLabel("Replace with:"))
+        controls_lay.addWidget(QLabel("Replace with:"))
         self.txt_replace = QLineEdit()
         self.txt_replace.setPlaceholderText("Leave blank to delete")
-        side_layout.addWidget(self.txt_replace)
+        controls_lay.addWidget(self.txt_replace)
 
         opts_row = QHBoxLayout()
+        opts_row.setSpacing(16)
         self.chk_find_regex = QCheckBox("Use regex")
         self.chk_find_ci = QCheckBox("Case-insensitive")
         opts_row.addWidget(self.chk_find_regex)
         opts_row.addWidget(self.chk_find_ci)
-        side_layout.addLayout(opts_row)
+        opts_row.addStretch(1)
+        controls_lay.addLayout(opts_row)
 
         self.lbl_find_preview = QLabel("")
         self.lbl_find_preview.setWordWrap(True)
         self.lbl_find_preview.setProperty("class", "muted")
-        side_layout.addWidget(self.lbl_find_preview)
-        side_layout.addStretch(1)
-
-        btn_row = QHBoxLayout()
-        self.btn_find_preview = QPushButton("🔎 Preview")
-        self.btn_find_apply = QPushButton("✅ Apply Find & Replace")
-        self.btn_find_apply.setEnabled(False)
-        btn_row.addWidget(self.btn_find_preview)
-        btn_row.addWidget(self.btn_find_apply)
-        side_layout.addLayout(btn_row)
+        controls_lay.addWidget(self.lbl_find_preview)
+        controls_lay.addStretch(1)
 
         self.txt_find.textChanged.connect(
             lambda text: self.btn_find_apply.setEnabled(bool(text.strip()))
@@ -404,11 +429,15 @@ class DataCleanerPanel(QWidget):
         side, side_layout = make_side_panel()
         self._attach_tab_splitter(self.tab_validate, self.table_failures, side)
 
-        side_layout.addWidget(QLabel("Column to validate:"))
-        self.cmb_val_col = QComboBox()
-        side_layout.addWidget(self.cmb_val_col)
+        self.btn_val_apply = QPushButton("✅ Apply Validation")
+        self.btn_val_apply.setEnabled(False)
+        controls_lay = self._build_two_col_side_body(side_layout, [self.btn_val_apply])
 
-        side_layout.addWidget(QLabel("Validation rule:"))
+        controls_lay.addWidget(QLabel("Column to validate:"))
+        self.cmb_val_col = QComboBox()
+        controls_lay.addWidget(self.cmb_val_col)
+
+        controls_lay.addWidget(QLabel("Validation rule:"))
         self.cmb_val_pattern = QComboBox()
         # Mirrors backend/services/transform_service.VALIDATION_PATTERNS +
         # SEMANTIC_VALIDATION_RULES (single source of truth).
@@ -417,12 +446,12 @@ class DataCleanerPanel(QWidget):
             + list(SEMANTIC_VALIDATION_RULES)
             + ["Custom regex…"]
         )
-        side_layout.addWidget(self.cmb_val_pattern)
+        controls_lay.addWidget(self.cmb_val_pattern)
 
         self.txt_val_custom = QLineEdit()
         self.txt_val_custom.setPlaceholderText(r"e.g. ^\\d{4}-\\d{2}-\\d{2}$")
         self.txt_val_custom.setVisible(False)
-        side_layout.addWidget(self.txt_val_custom)
+        controls_lay.addWidget(self.txt_val_custom)
 
         self.val_param_box = QWidget()
         vp_layout = QHBoxLayout(self.val_param_box)
@@ -438,32 +467,28 @@ class DataCleanerPanel(QWidget):
         vp_layout.addWidget(self.txt_val_max)
         vp_layout.addWidget(self.txt_val_allowed)
         self.val_param_box.setVisible(False)
-        side_layout.addWidget(self.val_param_box)
+        controls_lay.addWidget(self.val_param_box)
 
         metrics_row = QHBoxLayout()
+        metrics_row.setSpacing(16)
         self.lbl_pass = QLabel("✅ Pass: 0")
         self.lbl_fail = QLabel("❌ Fail: 0")
         self.lbl_null = QLabel("⬜ Null: 0")
         for lbl in (self.lbl_pass, self.lbl_fail, self.lbl_null):
             lbl.setProperty("class", "cardSub")
             metrics_row.addWidget(lbl)
-        side_layout.addLayout(metrics_row)
+        metrics_row.addStretch(1)
+        controls_lay.addLayout(metrics_row)
 
-        side_layout.addWidget(QLabel("Action on failing rows:"))
+        controls_lay.addWidget(QLabel("Action on failing rows:"))
         self.rb_val_none = QRadioButton("None — just report")
         self.rb_val_none.setChecked(True)
         self.rb_val_nan = QRadioButton("Replace failing values with NaN")
         self.rb_val_flag = QRadioButton("Flag: add boolean column _valid_<col>")
         for rb in (self.rb_val_none, self.rb_val_nan, self.rb_val_flag):
             # Radio styling handled by global QSS
-            side_layout.addWidget(rb)
-        side_layout.addStretch(1)
-
-        btn_row = QHBoxLayout()
-        self.btn_val_apply = QPushButton("✅ Apply Validation")
-        self.btn_val_apply.setEnabled(False)
-        btn_row.addWidget(self.btn_val_apply)
-        side_layout.addLayout(btn_row)
+            controls_lay.addWidget(rb)
+        controls_lay.addStretch(1)
 
         self.btn_val_apply.clicked.connect(self._on_val_apply)
         self.cmb_val_col.currentTextChanged.connect(self._on_validate_col_changed)
@@ -484,7 +509,14 @@ class DataCleanerPanel(QWidget):
         side, side_layout = make_side_panel()
         self._attach_tab_splitter(self.tab_string, self.table_str_preview, side)
 
-        side_layout.addWidget(QLabel("Operation:"))
+        self.btn_str_preview = QPushButton("🔎 Preview")
+        self.btn_str_apply = QPushButton("✅ Apply")
+        self.btn_str_apply.setEnabled(False)
+        controls_lay = self._build_two_col_side_body(
+            side_layout, [self.btn_str_preview, self.btn_str_apply]
+        )
+
+        controls_lay.addWidget(QLabel("Operation:"))
         self.cmb_str_op = QComboBox()
         self.cmb_str_op.addItems([
             OP_TRIM,
@@ -494,30 +526,22 @@ class DataCleanerPanel(QWidget):
             OP_CONCAT,
             OP_REGEX_EXTRACT,
         ])
-        side_layout.addWidget(self.cmb_str_op)
+        controls_lay.addWidget(self.cmb_str_op)
 
-        side_layout.addWidget(QLabel("Source column:"))
+        controls_lay.addWidget(QLabel("Source column:"))
         self.cmb_str_col = QComboBox()
-        side_layout.addWidget(self.cmb_str_col)
+        controls_lay.addWidget(self.cmb_str_col)
 
         # Dynamic options (rebuilt by _on_str_op_changed)
         self.str_options = QWidget()
         self.str_options_layout = QVBoxLayout(self.str_options)
-        side_layout.addWidget(self.str_options)
+        controls_lay.addWidget(self.str_options)
 
         self.lbl_str_preview = QLabel("")
         self.lbl_str_preview.setWordWrap(True)
         self.lbl_str_preview.setProperty("class", "muted")
-        side_layout.addWidget(self.lbl_str_preview)
-        side_layout.addStretch(1)
-
-        btn_row = QHBoxLayout()
-        self.btn_str_preview = QPushButton("🔎 Preview")
-        self.btn_str_apply = QPushButton("✅ Apply")
-        self.btn_str_apply.setEnabled(False)
-        btn_row.addWidget(self.btn_str_preview)
-        btn_row.addWidget(self.btn_str_apply)
-        side_layout.addLayout(btn_row)
+        controls_lay.addWidget(self.lbl_str_preview)
+        controls_lay.addStretch(1)
 
         self.cmb_str_op.currentTextChanged.connect(self._on_str_op_changed)
         self.btn_str_preview.clicked.connect(self._on_str_preview)
@@ -530,33 +554,32 @@ class DataCleanerPanel(QWidget):
         side, side_layout = make_side_panel()
         self._attach_tab_splitter(self.tab_numeric, self.table_num_preview, side)
 
-        side_layout.addWidget(QLabel("Column:"))
-        self.cmb_num_col = QComboBox()
-        side_layout.addWidget(self.cmb_num_col)
+        self.btn_num_preview = QPushButton("🔎 Preview")
+        self.btn_num_apply = QPushButton("✅ Apply Numeric Clean")
+        self.btn_num_apply.setEnabled(False)
+        controls_lay = self._build_two_col_side_body(
+            side_layout, [self.btn_num_preview, self.btn_num_apply]
+        )
 
-        side_layout.addWidget(QLabel("Operation:"))
+        controls_lay.addWidget(QLabel("Column:"))
+        self.cmb_num_col = QComboBox()
+        controls_lay.addWidget(self.cmb_num_col)
+
+        controls_lay.addWidget(QLabel("Operation:"))
         self.cmb_num_op = QComboBox()
         self.cmb_num_op.addItems(list(NUMERIC_CLEAN_OP_KEYS.keys()))
-        side_layout.addWidget(self.cmb_num_op)
+        controls_lay.addWidget(self.cmb_num_op)
 
         # Dynamic options (rebuilt by _on_num_op_changed)
         self.num_options = QWidget()
         self.num_options_layout = QVBoxLayout(self.num_options)
-        side_layout.addWidget(self.num_options)
+        controls_lay.addWidget(self.num_options)
 
         self.lbl_num_preview = QLabel("")
         self.lbl_num_preview.setWordWrap(True)
         self.lbl_num_preview.setProperty("class", "muted")
-        side_layout.addWidget(self.lbl_num_preview)
-        side_layout.addStretch(1)
-
-        btn_row = QHBoxLayout()
-        self.btn_num_preview = QPushButton("🔎 Preview")
-        self.btn_num_apply = QPushButton("✅ Apply Numeric Clean")
-        self.btn_num_apply.setEnabled(False)
-        btn_row.addWidget(self.btn_num_preview)
-        btn_row.addWidget(self.btn_num_apply)
-        side_layout.addLayout(btn_row)
+        controls_lay.addWidget(self.lbl_num_preview)
+        controls_lay.addStretch(1)
 
         self.cmb_num_op.currentTextChanged.connect(self._on_num_op_changed)
         self.btn_num_preview.clicked.connect(self._on_num_preview)
@@ -598,39 +621,41 @@ class DataCleanerPanel(QWidget):
         side_inner_lay.addWidget(prof_scroll, 1)
         self._attach_tab_splitter(self.tab_profile, left, side)
 
-        side_layout.addWidget(QLabel("Column to profile:"))
-        self.cmb_prof_col = QComboBox()
-        self.cmb_prof_col.currentTextChanged.connect(self._refresh_profile)
-        side_layout.addWidget(self.cmb_prof_col)
-
-        side_layout.addWidget(QLabel("Profiling scope:"))
-        self.cmb_prof_scope = QComboBox()
-        self.cmb_prof_scope.addItems(["Sample (20k rows)", "Entire dataset"])
-        self.cmb_prof_scope.currentTextChanged.connect(self._refresh_profile)
-        side_layout.addWidget(self.cmb_prof_scope)
-
-        self.lbl_prof_quality = QLabel("")
-        self.lbl_prof_quality.setWordWrap(True)
-        self.lbl_prof_quality.setProperty("class", "muted")
-        side_layout.addWidget(self.lbl_prof_quality)
-
-        self.lbl_prof_stats = QLabel("")
-        self.lbl_prof_stats.setWordWrap(True)
-        self.lbl_prof_stats.setProperty("class", "muted")
-        self.lbl_prof_stats.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
-        side_layout.addWidget(self.lbl_prof_stats)
-
         self.btn_prof_refresh = QPushButton("🔄 Refresh Profile")
         self.btn_prof_refresh.clicked.connect(self._refresh_profile)
-        side_layout.addWidget(self.btn_prof_refresh)
 
         self.btn_prof_std_null = QPushButton("🧹 Standardize Missing Tokens → Null")
         self.btn_prof_std_null.setToolTip(
             "Converts empty strings, whitespace, 'N/A', 'NA', 'null', 'None', '-' to true Null in this column."
         )
         self.btn_prof_std_null.clicked.connect(self._on_standardize_missing_clicked)
-        side_layout.addWidget(self.btn_prof_std_null)
-        side_layout.addStretch(1)
+
+        controls_lay = self._build_two_col_side_body(
+            side_layout, [self.btn_prof_refresh, self.btn_prof_std_null]
+        )
+
+        controls_lay.addWidget(QLabel("Column to profile:"))
+        self.cmb_prof_col = QComboBox()
+        self.cmb_prof_col.currentTextChanged.connect(self._refresh_profile)
+        controls_lay.addWidget(self.cmb_prof_col)
+
+        controls_lay.addWidget(QLabel("Profiling scope:"))
+        self.cmb_prof_scope = QComboBox()
+        self.cmb_prof_scope.addItems(["Sample (20k rows)", "Entire dataset"])
+        self.cmb_prof_scope.currentTextChanged.connect(self._refresh_profile)
+        controls_lay.addWidget(self.cmb_prof_scope)
+
+        self.lbl_prof_quality = QLabel("")
+        self.lbl_prof_quality.setWordWrap(True)
+        self.lbl_prof_quality.setProperty("class", "muted")
+        controls_lay.addWidget(self.lbl_prof_quality)
+
+        self.lbl_prof_stats = QLabel("")
+        self.lbl_prof_stats.setWordWrap(True)
+        self.lbl_prof_stats.setProperty("class", "muted")
+        self.lbl_prof_stats.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+        controls_lay.addWidget(self.lbl_prof_stats)
+        controls_lay.addStretch(1)
 
     def _build_duplicates_tab(self) -> None:
         """Tab 6: Duplicate row detection/removal & drop rows with missing values."""
@@ -638,50 +663,61 @@ class DataCleanerPanel(QWidget):
         side, side_layout = make_side_panel()
         self._attach_tab_splitter(self.tab_dups, self.table_dup_preview, side)
 
-        side_layout.addWidget(QLabel("Columns for duplicate / missing check (empty = all):"))
-        self.list_dup_cols = QListWidget()
-        self.list_dup_cols.setSelectionMode(QListWidget.MultiSelection)
-        self.list_dup_cols.setMaximumHeight(130)
-        side_layout.addWidget(self.list_dup_cols)
+        cols_row = QHBoxLayout()
+        cols_row.setContentsMargins(0, 0, 0, 0)
+        cols_row.setSpacing(12)
+
+        left_col = QVBoxLayout()
+        left_col.setContentsMargins(0, 0, 0, 0)
+        left_col.setSpacing(8)
 
         dup_grp = QGroupBox("Duplicate Rows")
         dup_lay = QVBoxLayout(dup_grp)
-        dup_lay.setSpacing(4)
-        self.rb_dup_first = QRadioButton("Keep first occurrence (remove extras)")
-        self.rb_dup_first.setChecked(True)
-        self.rb_dup_last = QRadioButton("Keep last occurrence (remove extras)")
-        self.rb_dup_flag = QRadioButton("Flag duplicates (_is_duplicate column)")
-        self.rb_dup_drop_all = QRadioButton("Drop ALL rows involved in duplicates")
-        for rb in (self.rb_dup_first, self.rb_dup_last, self.rb_dup_flag, self.rb_dup_drop_all):
-            dup_lay.addWidget(rb)
-        side_layout.addWidget(dup_grp)
+        dup_lay.setSpacing(6)
+        self.cmb_dup_action = QComboBox()
+        self.cmb_dup_action.addItem("Keep first occurrence (remove extras)", "first")
+        self.cmb_dup_action.addItem("Keep last occurrence (remove extras)", "last")
+        self.cmb_dup_action.addItem("Flag duplicates (_is_duplicate column)", "flag")
+        self.cmb_dup_action.addItem("Drop ALL rows involved in duplicates", "none")
+        dup_lay.addWidget(self.cmb_dup_action)
 
         self.lbl_dup_summary = QLabel("Click 'Scan Duplicates' to inspect.")
         self.lbl_dup_summary.setWordWrap(True)
         self.lbl_dup_summary.setProperty("class", "muted")
-        side_layout.addWidget(self.lbl_dup_summary)
+        dup_lay.addWidget(self.lbl_dup_summary)
 
-        dup_btns = QHBoxLayout()
         self.btn_dup_scan = QPushButton("🔎 Scan Duplicates")
         self.btn_dup_apply = QPushButton("✅ Apply Duplicate Action")
         self.btn_dup_apply.setEnabled(False)
         self.btn_dup_scan.clicked.connect(self._on_dup_scan)
         self.btn_dup_apply.clicked.connect(self._on_dup_apply)
-        dup_btns.addWidget(self.btn_dup_scan)
-        dup_btns.addWidget(self.btn_dup_apply)
-        side_layout.addLayout(dup_btns)
+        dup_lay.addWidget(self.btn_dup_scan)
+        dup_lay.addWidget(self.btn_dup_apply)
+        left_col.addWidget(dup_grp)
 
         miss_grp = QGroupBox("Missing Rows Cleanup")
         miss_lay = QVBoxLayout(miss_grp)
-        miss_lay.setSpacing(4)
+        miss_lay.setSpacing(6)
         self.cmb_miss_how = QComboBox()
         self.cmb_miss_how.addItems(["Any selected column is Null", "All selected columns are Null"])
         miss_lay.addWidget(self.cmb_miss_how)
         self.btn_miss_drop = QPushButton("🗑️ Drop Rows with Missing Values…")
         self.btn_miss_drop.clicked.connect(self._on_drop_missing_clicked)
         miss_lay.addWidget(self.btn_miss_drop)
-        side_layout.addWidget(miss_grp)
-        side_layout.addStretch(1)
+        left_col.addWidget(miss_grp)
+        left_col.addStretch(1)
+
+        right_col = QVBoxLayout()
+        right_col.setContentsMargins(0, 0, 0, 0)
+        right_col.setSpacing(4)
+        right_col.addWidget(QLabel("Columns for duplicate / missing check (empty = all):"))
+        self.list_dup_cols = QListWidget()
+        self.list_dup_cols.setSelectionMode(QListWidget.MultiSelection)
+        right_col.addWidget(self.list_dup_cols, 1)
+
+        cols_row.addLayout(left_col, 1)
+        cols_row.addLayout(right_col, 1)
+        side_layout.addLayout(cols_row, 1)
 
     # -- Signal connections -------------------------------------------------
 
@@ -1946,7 +1982,8 @@ class DataCleanerPanel(QWidget):
         if self._df is None:
             return
         subset = self._selected_dup_subset()
-        if self.rb_dup_flag.isChecked():
+        action_code = str(self.cmb_dup_action.currentData() or "first")
+        if action_code == "flag":
             flag_col = "_is_duplicate"
             allow_rep = False
             if flag_col in self._df.columns:
@@ -1965,7 +2002,7 @@ class DataCleanerPanel(QWidget):
             self.operation_applied.emit(f"✅ Flagged {info['flagged_rows']:,} duplicate rows")
             return
 
-        keep_mode = "last" if self.rb_dup_last.isChecked() else ("none" if self.rb_dup_drop_all.isChecked() else "first")
+        keep_mode = action_code if action_code in ("first", "last", "none") else "first"
         stats = detect_duplicates(self._df, subset=subset)
         n_rm = int(stats["flagged_rows"]) if keep_mode == "none" else int(stats["extra_rows"])
         n_remaining = max(0, self._df.height - n_rm)

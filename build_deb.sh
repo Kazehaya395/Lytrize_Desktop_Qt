@@ -70,7 +70,7 @@ python3 -m venv "$VENV_BUILD"
 # ── [4/7] Install Qt dependencies ────────────────────────────────────────────
 echo "[4/7] Installing Qt dependencies..."
 "$VENV_BUILD/bin/pip" install --upgrade pip setuptools wheel --quiet
-"$VENV_BUILD/bin/pip" install --timeout 60 --only-binary=pyarrow,polars,duckdb,fastexcel -r "$SCRIPT_DIR/requirements.txt" --quiet
+"$VENV_BUILD/bin/pip" install --timeout 60 --only-binary=pyarrow,polars,duckdb,fastexcel,connectorx -r "$SCRIPT_DIR/requirements.txt" --quiet
 
 # ── [5/7] Patch venv shebangs ─────────────────────────────────────────────────
 echo "[5/7] Patching venv shebangs..."

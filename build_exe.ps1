@@ -250,6 +250,7 @@ $pyiArgs = @(
     '--collect-all', 'cryptography',
     '--collect-all', 'fastexcel',
     '--collect-all', 'duckdb',
+    '--collect-all', 'connectorx',
     '--collect-submodules', 'openpyxl',
     # Trim things the app never uses:
     '--exclude-module', 'tkinter',

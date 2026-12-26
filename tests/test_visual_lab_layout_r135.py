@@ -13,11 +13,13 @@ Typography tabs without raising, and confirms specific R135 fixes:
 from __future__ import annotations
 
 import ast
+import os
 import sys
 import types
 import unittest
 from pathlib import Path
 
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -234,6 +236,19 @@ def _install_pyside6_stubs_if_missing() -> bool:
 
         def isVisible(self):
             return self._visible
+
+        def isHidden(self):
+            return not self._visible
+
+        def isVisibleTo(self, ancestor):
+            cur = self
+            while cur is not None:
+                if not getattr(cur, "_visible", True):
+                    return False
+                if cur is ancestor:
+                    return True
+                cur = getattr(cur, "_parent", None)
+            return bool(self._visible)
 
         def setEnabled(self, v):
             self._enabled = bool(v)
@@ -705,30 +720,51 @@ def _install_pyside6_stubs_if_missing() -> bool:
     return True
 
 
+def _is_effectively_visible(widget, root) -> bool:
+    if hasattr(widget, "isVisibleTo"):
+        try:
+            return bool(widget.isVisibleTo(root))
+        except Exception:
+            pass
+    if hasattr(widget, "isHidden"):
+        return not bool(widget.isHidden())
+    return bool(widget.isVisible())
+
+
 def _collect_visible_labels(root) -> list[str]:
     from PySide6.QtWidgets import QLabel, QCheckBox
 
     texts = []
     for lbl in root.findChildren(QLabel):
         t = (lbl.text() or "").strip()
-        if t and lbl.isVisible():
+        if t and _is_effectively_visible(lbl, root):
             texts.append(t)
     for ck in root.findChildren(QCheckBox):
         t = (ck.text() or "").strip()
-        if t and ck.isVisible():
+        if t and _is_effectively_visible(ck, root):
             texts.append(t)
     return texts
 
 
 class TestVisualLabLayoutOptionsR135(unittest.TestCase):
+    _app = None
+
     @classmethod
     def setUpClass(cls):
         cls._pre_modules = set(sys.modules.keys())
         cls._using_stubs = _install_pyside6_stubs_if_missing()
+        if not cls._using_stubs:
+            from PySide6.QtWidgets import QApplication
+
+            cls._app = QApplication.instance() or QApplication([])
         if str(ROOT) not in sys.path:
             sys.path.insert(0, str(ROOT))
         if str(ROOT / "backend") not in sys.path:
             sys.path.insert(0, str(ROOT / "backend"))
+
+    def tearDown(self):
+        if self._app is not None:
+            self._app.processEvents()
 
     @classmethod
     def tearDownClass(cls):

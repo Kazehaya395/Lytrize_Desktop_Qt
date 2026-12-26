@@ -96,7 +96,44 @@ def apply_table_defaults(table) -> bool:
     table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
     table.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
     table.setWordWrap(False)
+    fit_headers_to_width(table)
     return True
+
+
+def fit_headers_to_width(
+    table,
+    padding: int = 48,
+    max_width: int = MAX_SECTION_WIDTH,
+) -> None:
+    """Ensure every column is at least wide enough to display its header label."""
+    if table is None:
+        return
+    header = table.horizontalHeader()
+    if header is None:
+        return
+    model = table.model()
+    if model is None:
+        return
+    try:
+        col_count = int(model.columnCount())
+        fm = header.fontMetrics()
+    except Exception:
+        return
+    for col in range(col_count):
+        try:
+            label = model.headerData(col, Qt.Horizontal, Qt.DisplayRole)
+            if label is None:
+                continue
+            text = str(label)
+            if not text:
+                continue
+            needed = min(int(max_width), int(fm.horizontalAdvance(text)) + int(padding))
+            current = int(header.sectionSize(col))
+            floor = max(int(DEFAULT_SECTION_WIDTH), current)
+            if needed > floor:
+                header.resizeSection(col, needed)
+        except Exception:
+            continue
 
 
 def fit_columns_to_content(table, max_rows: int = _CONTENT_FIT_ROW_SAMPLE,

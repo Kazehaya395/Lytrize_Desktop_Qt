@@ -3,13 +3,13 @@
 The front end for the database connector add-on framework
 (``services.connector_plugins``). The dialog builds a **load spec** — a
 plain dict the background worker consumes — and nothing else: no network
-traffic happens on this thread except the explicit "Test connection" probe,
-which runs in a worker too.
+traffic happens on this thread except the explicit "Test connection" and
+"Browse tables" probes, which both run in background workers.
 
 Connectors are drop-in plugins (one ``.py`` file). The combo on this dialog
 is populated at construction time by ``load_connector_plugins()``:
 
-* bundled plugins from ``<repo>/plugins/`` (PostgreSQL ships here),
+* bundled plugins from ``<repo>/plugins/`` (PostgreSQL and DuckDB ship here),
 * per-user add-ons from ``~/.lytrize/plugins/``,
 * anything in ``$LYTRIZE_PLUGINS_DIR``.
 
@@ -26,12 +26,10 @@ Two ways to describe a connection:
 
 What gets read is either a **table** (plain identifiers, optionally
 ``schema.table`` — anything else must be a query) or an explicit
-**SQL query**. A row limit is pushed into the query as an outer LIMIT so an
-exploratory click can never materialise an entire production table.
-
-Drivers (connectorx / ADBC / a DBAPI driver) are NOT hard dependencies of
-Lytrize; the dialog reports what the selected connector finds on this
-machine and the source raises an actionable error when its driver is missing.
+**SQL query**. Users can also click **Browse tables** to inspect available
+tables and views from the database and click one to select it. A row limit
+is pushed into the query as an outer LIMIT so an exploratory click can
+never materialise an entire production table.
 """
 
 from __future__ import annotations
@@ -44,8 +42,9 @@ from typing import Optional
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
-    QGroupBox, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QProgressBar,
-    QPushButton, QRadioButton, QSizePolicy, QSpinBox, QVBoxLayout, QWidget,
+    QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+    QPlainTextEdit, QProgressBar, QPushButton, QRadioButton, QSizePolicy,
+    QSpinBox, QVBoxLayout, QWidget,
 )
 
 log = logging.getLogger(__name__)
@@ -55,6 +54,46 @@ from services.connector_plugins import (
     filter_visible_specs,
     load_connector_plugins,
 )
+
+_DEFAULT_SCHEMAS = frozenset({"", "public", "main"})
+
+
+def _table_identifier(entry: dict) -> str:
+    """Return the plain ``table`` or ``schema.table`` identifier for a catalog entry."""
+    schema = str(entry.get("schema") or "").strip()
+    name = str(entry.get("name") or "").strip()
+    if not name:
+        return ""
+    if schema.lower() in _DEFAULT_SCHEMAS:
+        return name
+    return f"{schema}.{name}"
+
+
+def _format_table_entry(entry: dict) -> str:
+    """Format a catalog entry for display in the Table Explorer list."""
+    ident = _table_identifier(entry)
+    if not ident:
+        return ""
+    kind = str(entry.get("type") or "").strip().lower()
+    if kind:
+        return f"{ident}  ({kind})"
+    return ident
+
+
+def _filter_table_entries(entries: list[dict], needle: str) -> list[dict]:
+    """Filter catalog entries case-insensitively by schema, name, or type."""
+    q = str(needle or "").strip().lower()
+    if not q:
+        return list(entries)
+    matched: list[dict] = []
+    for entry in entries:
+        ident = _table_identifier(entry).lower()
+        schema = str(entry.get("schema") or "").strip().lower()
+        kind = str(entry.get("type") or "").strip().lower()
+        if q in ident or q in schema or q in kind:
+            matched.append(entry)
+    return matched
+
 
 def _core_sql_spec() -> ConnectorSpec:
     """The one built-in entry: generic URI pass-through (kind ``sql``)."""
@@ -83,9 +122,8 @@ class _TestWorker(QThread):
     """Probe the connection off the UI thread.
 
     Runs the user's own table/query wrapped in a LIMIT 1 through the real
-    front door, so a typo'd table or a broken query fails here -- before
-    anything is loaded -- instead of as an empty/garbled report later. The
-    probe is cheap on the server side and bounded here by the client collect.
+    front door (or ``SELECT 1`` when no table/query has been entered yet), so
+    a typo'd table or broken connection fails here before anything is loaded.
     """
 
     ok = Signal(float)       # seconds the round trip took
@@ -116,6 +154,45 @@ class _TestWorker(QThread):
         except Exception as exc:
             from services.data_source import _redact
             log.debug("database probe failed", exc_info=True)
+            self.failed.emit(_redact(str(exc)))
+
+
+class _ListTablesWorker(QThread):
+    """Fetch available tables and views off the UI thread."""
+
+    tables_loaded = Signal(list)
+    failed = Signal(str)
+
+    def __init__(self, spec: dict, parent=None) -> None:
+        """Initialize the instance and its state."""
+        super().__init__(parent)
+        self._spec = dict(spec or {})
+
+    def run(self) -> None:
+        """Connect to the database and list browseable tables/views."""
+        try:
+            from services import data_source as ds
+            spec = self._spec
+            source = ds.make_source(
+                spec.get("kind", "sql"),
+                uri=spec.get("uri", ""),
+                engine=spec.get("engine", ""),
+                limit=1,
+                query="SELECT 1",
+            )
+            if (
+                not hasattr(source, "supports_schema_browse")
+                or not source.supports_schema_browse()
+            ):
+                raise ds.DataSourceError(
+                    "Table browsing is not supported for this connection URI. "
+                    "Enter a table name or SQL query manually."
+                )
+            tables = source.list_tables()
+            self.tables_loaded.emit(list(tables or []))
+        except Exception as exc:
+            from services.data_source import _redact
+            log.debug("database table browse failed", exc_info=True)
             self.failed.emit(_redact(str(exc)))
 
 
@@ -264,10 +341,45 @@ class DatabaseDialog(QDialog):
         src_row.addWidget(self.rb_query)
         src_row.addStretch()
         what_lay.addLayout(src_row)
+
+        self.table_row_widget = QWidget()
+        table_row = QHBoxLayout(self.table_row_widget)
+        table_row.setContentsMargins(0, 0, 0, 0)
+        table_row.setSpacing(6)
         self.le_table = QLineEdit()
         self.le_table.setPlaceholderText(
             "table or schema.table — plain identifiers only")
-        what_lay.addWidget(self.le_table)
+        table_row.addWidget(self.le_table, 1)
+        self.btn_browse_tables = QPushButton("Browse tables")
+        self.btn_browse_tables.setProperty("kind", "secondary")
+        self.btn_browse_tables.setToolTip(
+            "Connect and list available tables and views in this database.")
+        self.btn_browse_tables.clicked.connect(self._on_browse_tables)
+        table_row.addWidget(self.btn_browse_tables)
+        what_lay.addWidget(self.table_row_widget)
+
+        # -- Collapsible Table Explorer ---------------------------------------
+        self.tables_box = QWidget()
+        tables_lay = QVBoxLayout(self.tables_box)
+        tables_lay.setContentsMargins(0, 2, 0, 2)
+        tables_lay.setSpacing(4)
+        self.lbl_tables_hint = QLabel("")
+        self.lbl_tables_hint.setStyleSheet("font-size: 10px; color: palette(dark);")
+        tables_lay.addWidget(self.lbl_tables_hint)
+        self.le_table_filter = QLineEdit()
+        self.le_table_filter.setPlaceholderText("Filter tables or views…")
+        self.le_table_filter.setClearButtonEnabled(True)
+        self.le_table_filter.textChanged.connect(self._on_filter_tables)
+        tables_lay.addWidget(self.le_table_filter)
+        self.lw_tables = QListWidget()
+        self.lw_tables.setMaximumHeight(150)
+        self.lw_tables.setAlternatingRowColors(True)
+        self.lw_tables.itemClicked.connect(self._on_table_item_clicked)
+        self.lw_tables.itemDoubleClicked.connect(self._on_table_item_double_clicked)
+        tables_lay.addWidget(self.lw_tables)
+        self.tables_box.setVisible(False)
+        what_lay.addWidget(self.tables_box)
+
         self.te_query = QPlainTextEdit()
         self.te_query.setPlaceholderText(
             "SELECT region, SUM(amount) AS total\n"
@@ -298,7 +410,9 @@ class DatabaseDialog(QDialog):
         test_row = QHBoxLayout()
         self.btn_test = QPushButton("Test connection")
         self.btn_test.setProperty("kind", "secondary")
-        self.btn_test.setToolTip("Run a 1-row probe through this exact setup.")
+        self.btn_test.setToolTip(
+            "Test the database connection (runs SELECT 1 if no table is entered, "
+            "or a 1-row probe on the selected table/query).")
         self.btn_test.clicked.connect(self._on_test)
         test_row.addWidget(self.btn_test)
         self.lbl_status = QLabel("")
@@ -317,6 +431,8 @@ class DatabaseDialog(QDialog):
         root.addWidget(buttons)
 
         self._test_worker: Optional[_TestWorker] = None
+        self._tables_worker: Optional[_ListTablesWorker] = None
+        self._discovered_tables: list[dict] = []
         self.cb_kind.currentIndexChanged.connect(self._on_connector_changed)
         self._on_connector_changed(0)
 
@@ -336,8 +452,10 @@ class DatabaseDialog(QDialog):
 
     def _on_source_toggled(self, table_on: bool) -> None:
         """Handle the source toggled event."""
-        self.le_table.setVisible(bool(table_on))
+        self.table_row_widget.setVisible(bool(table_on))
+        self.tables_box.setVisible(bool(table_on) and bool(self._discovered_tables))
         self.te_query.setVisible(not table_on)
+        self._fit_dialog_height()
 
     def _current_spec(self) -> ConnectorSpec:
         """Perform current spec."""
@@ -362,10 +480,23 @@ class DatabaseDialog(QDialog):
         if chosen:
             self.le_host.setText(chosen)
 
+    def _clear_table_explorer(self) -> None:
+        """Reset any previously fetched table list."""
+        self._retire_tables_worker()
+        self._discovered_tables = []
+        if hasattr(self, "lw_tables") and self.lw_tables is not None:
+            self.lw_tables.clear()
+        if hasattr(self, "le_table_filter") and self.le_table_filter is not None:
+            with block_signals(self.le_table_filter):
+                self.le_table_filter.clear()
+        if hasattr(self, "tables_box") and self.tables_box is not None:
+            self.tables_box.setVisible(False)
+
     def _on_connector_changed(self, index: int) -> None:
         """Handle the connector changed event."""
         if index < 0 or index >= len(self._specs):
             return
+        self._clear_table_explorer()
         spec = self._current_spec()
         is_sql = spec.kind == "sql"
         is_duckdb = spec.kind == "duckdb"
@@ -409,6 +540,12 @@ class DatabaseDialog(QDialog):
                 compose_uri(spec, host=host, port=spec.default_port or 0,
                             database="db", user="user", password="pass",
                             sslmode=self.cb_sslmode.currentText()))
+
+        can_browse = (
+            spec.kind in ("postgres", "duckdb", "sql")
+            or "schema_browse" in getattr(spec, "capabilities", ())
+        )
+        self.btn_browse_tables.setVisible(can_browse)
         self.lbl_driver.setText(driver_status(spec))
         self._fit_dialog_height()
 
@@ -430,6 +567,36 @@ class DatabaseDialog(QDialog):
             sslmode=(self.cb_sslmode.currentText()
                      if (not is_file_db and spec.ssl_modes) else spec.default_ssl),
         )
+
+    def _connection_spec(self) -> Optional[dict]:
+        """Build a connection-only probe spec (no table name required)."""
+        spec = self._current_spec()
+        kind = spec.kind
+        uri = self._composed_uri()
+        if not uri:
+            self._set_status("Connection details are incomplete.", error=True)
+            return None
+        conn_spec: dict = {
+            "kind": kind,
+            "uri": uri,
+            "engine": str(self.cb_engine.currentData() or ""),
+            "limit": 1,
+            "query": "SELECT 1",
+        }
+        try:
+            from services import data_source as ds
+            ds.make_source(
+                kind,
+                uri=uri,
+                engine=conn_spec["engine"],
+                limit=1,
+                query="SELECT 1",
+            )
+        except Exception as exc:
+            from services.data_source import _redact
+            self._set_status(_redact(str(exc)), error=True)
+            return None
+        return conn_spec
 
     def _load_spec(self) -> Optional[dict]:
         """Load spec."""
@@ -475,6 +642,111 @@ class DatabaseDialog(QDialog):
         """The validated spec, available after Load is pressed."""
         return getattr(self, "_spec", None)
 
+    # -- Table explorer ---------------------------------------------------------
+
+    def _retire_tables_worker(self) -> None:
+        """Detach and retire any in-flight table-browse worker without blocking."""
+        w = getattr(self, "_tables_worker", None)
+        self._tables_worker = None
+        if w is None:
+            return
+        for sig, slot in (
+            (w.tables_loaded, self._on_tables_loaded),
+            (w.failed, self._on_tables_failed),
+            (w.finished, self._on_tables_finished),
+        ):
+            try:
+                sig.disconnect(slot)
+            except Exception:
+                pass
+        from desktop.workers import retire_worker
+        retire_worker(w)
+
+    def _on_tables_finished(self) -> None:
+        """Re-enable browse button after table discovery completes."""
+        self._tables_worker = None
+        if hasattr(self, "btn_browse_tables") and self.btn_browse_tables is not None:
+            self.btn_browse_tables.setEnabled(True)
+
+    def _on_browse_tables(self) -> None:
+        """Connect off-thread and populate the Table Explorer list."""
+        spec = self._connection_spec()
+        if spec is None:
+            return
+        self._retire_tables_worker()
+        self.btn_browse_tables.setEnabled(False)
+        self._set_status("Loading tables…")
+        worker = _ListTablesWorker(spec, parent=None)
+        worker.tables_loaded.connect(self._on_tables_loaded)
+        worker.failed.connect(self._on_tables_failed)
+        worker.finished.connect(self._on_tables_finished)
+        worker.finished.connect(worker.deleteLater)
+        self._tables_worker = worker
+        worker.start()
+
+    def _populate_tables_list(self, entries: list[dict]) -> None:
+        """Render filtered table entries into ``self.lw_tables``."""
+        self.lw_tables.clear()
+        current_table = self.le_table.text().strip()
+        for entry in entries:
+            ident = _table_identifier(entry)
+            label = _format_table_entry(entry)
+            if not ident or not label:
+                continue
+            item = QListWidgetItem(label)
+            item.setData(Qt.UserRole, ident)
+            schema = str(entry.get("schema") or "").strip()
+            kind = str(entry.get("type") or "").strip()
+            if schema:
+                item.setToolTip(f"{schema}.{entry.get('name', '')} ({kind or 'table'})")
+            self.lw_tables.addItem(item)
+            if current_table and ident == current_table:
+                item.setSelected(True)
+
+    def _on_tables_loaded(self, tables: list) -> None:
+        """Handle table list returned by ``_ListTablesWorker``."""
+        self._discovered_tables = list(tables or [])
+        with block_signals(self.le_table_filter):
+            self.le_table_filter.clear()
+        if not self._discovered_tables:
+            self.lw_tables.clear()
+            self.tables_box.setVisible(False)
+            self._set_status("Connected — no user tables or views found.")
+            self._fit_dialog_height()
+            return
+        self._populate_tables_list(self._discovered_tables)
+        count = len(self._discovered_tables)
+        self.lbl_tables_hint.setText(
+            f"{count} table{'s' if count != 1 else ''}/view{'s' if count != 1 else ''} — "
+            "click to select, double-click to load"
+        )
+        self.tables_box.setVisible(self.rb_table.isChecked())
+        self._set_status(f"Found {count} table(s)/view(s).")
+        self._fit_dialog_height()
+
+    def _on_tables_failed(self, message: str) -> None:
+        """Handle table discovery failure."""
+        self._set_status(f"Could not list tables: {message}", error=True)
+
+    def _on_filter_tables(self, text: str) -> None:
+        """Filter the Table Explorer list live without re-querying the DB."""
+        filtered = _filter_table_entries(self._discovered_tables, text)
+        self._populate_tables_list(filtered)
+
+    def _on_table_item_clicked(self, item: QListWidgetItem) -> None:
+        """Copy clicked table identifier into the Table input."""
+        ident = str(item.data(Qt.UserRole) or "").strip()
+        if ident:
+            if not self.rb_table.isChecked():
+                self.rb_table.setChecked(True)
+            self.le_table.setText(ident)
+
+    def _on_table_item_double_clicked(self, item: QListWidgetItem) -> None:
+        """Select the double-clicked table and immediately load it."""
+        self._on_table_item_clicked(item)
+        if self.le_table.text().strip():
+            self._on_load()
+
     # -- Test connection ---------------------------------------------------------
 
     def _set_status(self, text: str, *, error: bool = False) -> None:
@@ -510,7 +782,12 @@ class DatabaseDialog(QDialog):
 
     def _on_test(self) -> None:
         """Handle the test event."""
-        spec = self._load_spec()
+        has_target = (
+            bool(self.le_table.text().strip())
+            if self.rb_table.isChecked()
+            else bool(self.te_query.toPlainText().strip())
+        )
+        spec = self._load_spec() if has_target else self._connection_spec()
         if spec is None:
             return
         self._retire_test_worker()
@@ -541,7 +818,7 @@ class DatabaseDialog(QDialog):
         self.accept()
 
     def done(self, result: int) -> None:
-        """Retire any active probe worker before dialog destruction."""
+        """Retire any active probe/browse workers before dialog destruction."""
         self._retire_test_worker()
+        self._retire_tables_worker()
         super().done(result)
-

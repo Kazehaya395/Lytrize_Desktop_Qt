@@ -1468,10 +1468,13 @@ class MetricsPanel(QWidget):
         if catalog is None or catalog.is_empty():
             QMessageBox.information(self, "Export Metrics Pack", "Define at least one metric before exporting.")
             return
+        from services.export_filenames import suggest_export_filename
+
+        default_path = str(Path.home() / suggest_export_filename("metrics_pack", self.bridge))
         path, _ = QFileDialog.getSaveFileName(
             self,
             "Export Semantic Metrics Pack",
-            "metrics_pack.lysemantic.json",
+            default_path,
             "Lytrize Semantic Pack (*.lysemantic.json);;JSON Files (*.json)",
         )
         if not path:

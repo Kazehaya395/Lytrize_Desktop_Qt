@@ -43,7 +43,7 @@ class TestAuditRemediationR107(unittest.TestCase):
 
     def test_f103_duckdb_aggregate_frame_returns_lazyframe(self) -> None:
         src = (REPO / "plugins" / "duckdb.py").read_text(encoding="utf-8")
-        self.assertIn("return con.execute(sql).pl().lazy()", src)
+        self.assertIn("return con.sql(sql).pl().lazy()", src)
         try:
             import duckdb
             import polars as pl

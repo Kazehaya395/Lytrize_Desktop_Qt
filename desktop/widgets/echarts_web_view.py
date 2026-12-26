@@ -40,7 +40,7 @@ body{font-family:Inter,'Noto Sans','Noto Emoji',sans-serif}
   function structSigOf(m){
     const d=(m&&m.display)||{}, dt=(m&&m.data)||{}, mp=(dt.map)||{};
     const ser=(dt.series||[]).map(function(s){return String(s.type||'')+':'+String(s.axis||0);}).join(',');
-    return [m&&m.chart_type||'',d.orientation||'',d.dual_axis?1:0,d.dual_axis_orientation||'',d.x_title||'',d.y_title||'',d.x2_title||'',d.y2_title||'',d.map_visualization||'',mp.id||'',d.map_basemap||'',d.map_theme||'',d.map_projection||'',d.map_scope||'',d.donut?1:0,d.donut_center_total?1:0,d.center_total_agg||'',d.colorbar_position||'',d.colorbar_orientation||'',d.colorbar_title||'',legendClickModeOf(m),ser].join('|');
+    return [m&&m.chart_type||'',d.orientation||'',d.dual_axis?1:0,d.dual_axis_orientation||'',d.x_title||'',d.y_title||'',d.x2_title||'',d.y2_title||'',d.map_visualization||'',mp.id||'',d.map_basemap||'',d.map_theme||'',d.map_projection||'',d.map_scope||'',d.donut?1:0,d.donut_center_total?1:0,d.center_total_agg||'',d.colorbar_position||'',d.colorbar_orientation||'',d.colorbar_title||'',(d.labels&&d.labels.show)?1:0,d.primary_show_value_labels===undefined?'':(d.primary_show_value_labels?1:0),d.secondary_show_value_labels===undefined?'':(d.secondary_show_value_labels?1:0),legendClickModeOf(m),ser].join('|');
   }
   let mapLoadFailed=false;
   const pendingMaps={};
@@ -119,6 +119,7 @@ body{font-family:Inter,'Noto Sans','Noto Emoji',sans-serif}
     const nextSig = structSigOf(model);
     const canMerge = hasPainted && lastStructSig === nextSig;
     try{
+      if(!canMerge && hasPainted){ chart.clear(); }
       chart.setOption(window.LytrizeEChartsAdapter.buildOption(model,w,h,root),
                       canMerge ? {notMerge:false,replaceMerge:['series','graphic'],lazyUpdate:true} : {notMerge:true,lazyUpdate:false});
       if(!hasPainted || w !== prevW || h !== prevH){

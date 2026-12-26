@@ -1546,8 +1546,11 @@ class ProfilePage(QWidget):
 
         username = self.bridge.get("username", "guest")
         try:
+            from services.export_filenames import suggest_export_filename
+
             file_path, _ = QFileDialog.getSaveFileName(
-                self, "Export Backup", str(Path.home() / "lytrize_backup.lybackup"),
+                self, "Export Backup",
+                str(Path.home() / suggest_export_filename("backup", self.bridge)),
                 "Lytrize Backup Package (*.lybackup)",
             )
             if not file_path:
@@ -1684,18 +1687,20 @@ class ProfilePage(QWidget):
             )
             return
 
+        from services.export_filenames import suggest_export_filename
+
+        file_stem = Path(str(self.bridge.get("file_name") or "")).stem
         default_name = (
             self.bridge.get("editing_session_name")
             or self.bridge.get("dash_title")
+            or file_stem
+            or self.bridge.get("active_table")
             or "lytrize_dashboard"
         )
-        safe_slug = "".join(
-            c if (c.isalnum() or c in ("-", "_")) else "_" for c in str(default_name)
-        ).strip("_") or "lytrize_dashboard"
         path, _ = QFileDialog.getSaveFileName(
             self,
             "Export Dashboard Blueprint (No Data)",
-            f"{safe_slug}.lytrize-blueprint.json",
+            str(Path.home() / suggest_export_filename("blueprint", self.bridge)),
             "Lytrize Blueprint (*.lytrize-blueprint.json *.json)",
         )
         if not path:
@@ -1791,3 +1796,21 @@ class ProfilePage(QWidget):
         self._refresh_user_info()
         target_sid = self.bridge.pop("refresh_target_session_id", None)
         self._populate_sessions_combo(select_session_id=target_sid)
+
+    def cancel_workers(self) -> None:
+        """Retire all background QThread workers owned by ProfilePage."""
+        from desktop.workers import retire_worker
+        for w_attr in (
+            "_refresh_load_worker",
+            "_refresh_apply_worker",
+            "_cloud_sync_worker",
+            "_cloud_compose_worker",
+            "_cloud_validate_worker",
+        ):
+            w = getattr(self, w_attr, None)
+            if w is not None:
+                setattr(self, w_attr, None)
+                try:
+                    retire_worker(w)
+                except Exception:
+                    pass

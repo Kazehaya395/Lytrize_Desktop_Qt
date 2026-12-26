@@ -1,6 +1,6 @@
 # Cloud Warehouse Extension Guide (Dormant in v2.0.0)
 
-> **Status:** Dormant by design in `v2.0.0`. All seams are present, tested, and inert in production so future versions can ship big cloud data warehouse connectors (Snowflake, BigQuery, Redshift, Databricks, ClickHouse, Trino) as drop-in plugins without refactoring core Lytrize modules.
+> **Status:** Dormant by design in `v2.0.0`. All seams are present, tested and inert in production so future versions can ship big cloud data warehouse connectors (Snowflake, BigQuery, Redshift, Databricks, ClickHouse, Trino) as drop-in plugins without refactoring core Lytrize modules.
 
 ---
 
@@ -23,7 +23,7 @@ When `LYTRIZE_ENABLE_EXPERIMENTAL_CONNECTORS=1` (or `true`/`yes`/`on`), `desktop
 
 ### Promoting a Connector to General Release (Future Version)
 1. Change `experimental=False` (or omit it) in the plugin's `CONNECTOR = ConnectorSpec(...)`.
-2. Verify all unit, pushdown, and credential-redaction checks pass.
+2. Verify all unit, pushdown and credential-redaction checks pass.
 
 ---
 
@@ -42,7 +42,7 @@ from services.data_source import DataSourceError, SqlSource
 class SnowflakeSource(SqlSource):
     kind = "snowflake"
 
-    # 1) Optional: Schema & Table Browsing (no raw SQL required from user)
+    # 1) Optional: Schema & Table Browsing (enables GUI Table Explorer)
     def supports_schema_browse(self) -> bool:
         return True
 
@@ -60,7 +60,7 @@ class SnowflakeSource(SqlSource):
 
     def execute_pushdown_plan(self, plan: dict[str, Any]) -> Any:
         # Translate `plan` (dimensions, metrics, leaves, filters, sort_by, limit)
-        # into warehouse SQL, execute server-side, and return a
+        # into warehouse SQL, execute server-side and return a
         # `services.semantic_query_planner.QueryResult`.
         # Return None to fall back transparently to local Polars execution.
         ...
@@ -98,16 +98,16 @@ result = execute_semantic_query(source, query, catalog=catalog)
 If `source.supports_direct_query()` is `False` or `execute_pushdown_plan()` returns `None` (or raises), `execute_semantic_query()` automatically falls back to local Polars execution.
 
 ### Security & Privacy Rules for Warehouse Plugins
-- **Lazy imports only:** Import warehouse SDKs (`snowflake.connector`, `google.cloud.bigquery`, `clickhouse_connect`, etc.) inside `_read()`, `list_tables()`, or `execute_pushdown_plan()`.
+- **Lazy imports only:** Import warehouse SDKs (`snowflake.connector`, `google.cloud.bigquery`, `clickhouse_connect`, etc.) inside `_read()`, `list_tables()` or `execute_pushdown_plan()`.
 - **Redact errors:** Always wrap driver exceptions with `_redact(...)` from `services.data_source` before raising `DataSourceError`.
-- **Read-only intent:** Never emit DDL/DML statements; prefer `build_safe_where(filters)` for pushdown predicates, validate identifiers before SQL interpolation, and keep connections read-only (`_enforce_readonly_connection()`).
+- **Read-only intent:** Never emit DDL/DML statements; prefer `build_safe_where(filters)` for pushdown predicates, validate identifiers before SQL interpolation and keep connections read-only (`_enforce_readonly_connection()`).
 - **External plugin opt-in:** If loading warehouse plugins from `$LYTRIZE_PLUGINS_DIR`, set `LYTRIZE_ALLOW_CUSTOM_PLUGINS=1` and ensure plugin files/directories are owner-writable only (not world-writable on POSIX).
 
 ---
 
 ## 3. Recommended `.gitignore` Entries
 
-Add these entries to your repository `.gitignore` so local secrets, caches, test artifacts, and future cloud-warehouse credentials are never committed:
+Add these entries to your repository `.gitignore` so local secrets, caches, test artifacts and future cloud-warehouse credentials are never committed:
 
 ```gitignore
 # --- Secrets & OAuth Credentials (CRITICAL) ---

@@ -2261,8 +2261,11 @@ class TestRecipeMultiTableReplayR22(unittest.TestCase):
     """Patch r22: lytrize_recipe.json default name + per-table scoped replay_pipeline()."""
 
     def test_applied_steps_panel_uses_lytrize_recipe_filename(self) -> None:
+        from services.export_filenames import suggest_export_filename
+
         asp = (REPO_ROOT / "desktop" / "widgets" / "applied_steps_panel.py").read_text(encoding="utf-8")
-        self.assertIn("lytrize_recipe.json", asp)
+        self.assertIn('suggest_export_filename("recipe", self.bridge)', asp)
+        self.assertEqual(suggest_export_filename("recipe", None), "lytrize_recipe.json")
         self.assertNotIn("lytrize_pipeline.json", asp)
 
     def test_session_bridge_replay_pipeline_scopes_each_model_table(self) -> None:

@@ -1,6 +1,6 @@
 # Writing a Database Connector Plugin for Lytrize
 
-One connector = one `.py` file. Drop it into a plugin directory, restart Lytrize, and it appears automatically in **Data Studio → Database** inside the **Connector** dropdown. No core edits, no registration calls, and no rebuild required.
+One connector = one `.py` file. Drop it into a plugin directory, restart Lytrize and it appears automatically in **Data Studio → Database** inside the **Connector** dropdown. No core edits, no registration calls and no rebuild required.
 
 ---
 
@@ -24,10 +24,10 @@ One connector = one `.py` file. Drop it into a plugin directory, restart Lytrize
 
 ## 2. Minimal Worked Example (SQL Engine via `uri_template`)
 
-For standard SQL databases supported by `connectorx` or ADBC (like MySQL, MariaDB, MSSQL, or PostgreSQL — see `plugins/postgres.py`), subclass `SqlSource` and export `CONNECTOR`:
+For standard SQL databases supported by `connectorx` (bundled in Lytrize installers) or ADBC (like MySQL, MariaDB, MSSQL or PostgreSQL; see `plugins/postgres.py`), subclass `SqlSource` and export `CONNECTOR`:
 
 ```python
-"""MySQL / MariaDB connector — minimal worked example."""
+"""MySQL / MariaDB connector, minimal worked example."""
 
 from __future__ import annotations
 
@@ -54,19 +54,42 @@ CONNECTOR = ConnectorSpec(
 ```
 
 ### What `SqlSource` Gives You Automatically
-- Background loading via `DatabaseLoadWorker` (`desktop/workers.py`) and **Test connection** probing (`LIMIT 1`).
+- Background loading via `DatabaseLoadWorker` (`desktop/workers.py`), empty-table **Test connection** (`SELECT 1`) and table/query probing (`LIMIT 1`).
 - Identifier quoting/validation for `table=` and server-side outer `LIMIT` wrapping (`effective_query()`).
-- Automatic credential redaction in logs, error messages, `fingerprint()`, and `describe()`.
-- Structured pushdown predicate compilation (`build_safe_where(filters)`), DDL/DML validation on raw `where` strings, and best-effort read-only session enforcement (`_enforce_readonly_connection()`) for DBAPI2 connections.
+- Automatic credential redaction in logs, error messages, `fingerprint()` and `describe()`.
+- Structured pushdown predicate compilation (`build_safe_where(filters)`), DDL/DML validation on raw `where` strings and best-effort read-only session enforcement (`_enforce_readonly_connection()`) for DBAPI2 connections.
 - Lazy `__ly_row_id` attachment and full `PolarsDataset` integration (including session refresh).
 
 ---
 
-## 3. Custom Readers, `compose_uri` & Pushdown (File/API/DBAPI Engines)
+## 3. GUI Table Explorer Support (`supports_schema_browse` & `list_tables`)
 
-If your engine uses a custom URI format (such as local file paths or cloud endpoints with query parameters) or a native Python/Arrow driver, provide `compose_uri` and override `_read()` — and optionally `supports_pushdown()` + `aggregate_frame()` for server-side `GROUP BY` execution.
+**Data Studio → Database** includes a built-in **GUI Table Explorer (`Browse Tables`)** so users can browse schemas, tables and views and click a table to select it without typing raw SQL or remembering exact names.
 
-The bundled **`plugins/duckdb.py`** is a complete reference example:
+To enable the Table Explorer for your connector, override `supports_schema_browse()` and `list_tables(schema=None)` on your `SqlSource` subclass:
+
+```python
+class PostgresSource(SqlSource):
+    kind = "postgres"
+
+    def supports_schema_browse(self) -> bool:
+        return True
+
+    def list_tables(self, schema: str | None = None) -> list[dict]:
+        # Query information_schema.tables via connectorx/ADBC or driver
+        # Return [{"schema": "public", "name": "orders", "type": "table"}, ...]
+        ...
+```
+
+See the bundled **`plugins/postgres.py`** (catalog query via `information_schema.tables`) and **`plugins/duckdb.py`** (DuckDB 2.x-compatible `information_schema.tables` query) for complete reference implementations.
+
+---
+
+## 4. Custom Readers, `compose_uri` & Pushdown (File/API/DBAPI Engines)
+
+If your engine uses a custom URI format (such as local file paths or cloud endpoints with query parameters) or a native Python/Arrow driver, provide `compose_uri` and override `_read()`, and optionally `supports_pushdown()` + `aggregate_frame()` for server-side `GROUP BY` execution.
+
+The bundled **`plugins/duckdb.py`** is a complete reference example (compatible with DuckDB 1.x and 2.x):
 
 ```python
 """Custom local/embedded engine example (modeled on plugins/duckdb.py)."""
@@ -143,15 +166,15 @@ CONNECTOR = ConnectorSpec(
 
 ---
 
-## 4. `ConnectorSpec` Field Reference
+## 5. `ConnectorSpec` Field Reference
 
 | Field | Type | Required | Description |
 | :--- | :--- | :--- | :--- |
 | `kind` | `str` | Yes | Unique registry key matching `^[a-z][a-z0-9_-]{0,31}$`. |
 | `display_name` | `str` | Yes | Human-readable label shown in the **Connector** combo. |
-| `factory` | `Callable[..., DataSource]` | Yes | Called with `uri`, one of `table` or `query`, `limit` (`int \| None`), and `engine` (`""`, `"connectorx"`, or `"adbc"`). |
-| `uri_template` | `str` | Unless `compose_uri` is set | Fields-mode template supporting `{auth}`, `{host}`, `{port}`, `{database}`, and `{sslmode}`. Ignored if `compose_uri` is provided. |
-| `compose_uri` | `Callable` | Optional | `(host, port, database, user, password, sslmode) -> str`. Receives **plain** `user`/`password` — percent-encode them with `urllib.parse.quote`. |
+| `factory` | `Callable[..., DataSource]` | Yes | Called with `uri`, one of `table` or `query`, `limit` (`int \| None`) and `engine` (`""`, `"connectorx"` or `"adbc"`). |
+| `uri_template` | `str` | Unless `compose_uri` is set | Fields-mode template supporting `{auth}`, `{host}`, `{port}`, `{database}` and `{sslmode}`. Ignored if `compose_uri` is provided. |
+| `compose_uri` | `Callable` | Optional | `(host, port, database, user, password, sslmode) -> str`. Receives **plain** `user`/`password`; percent-encode them with `urllib.parse.quote`. |
 | `default_port` | `int` | Optional (`0`) | Pre-filled Port spinbox value (`0` for file-based engines). |
 | `ssl_modes` | `tuple[str, ...]` | Optional (`()`) | Choices for the SSL dropdown. An empty tuple hides the SSL row. |
 | `default_ssl` | `str` | Optional (`""`) | Pre-selected SSL mode (must exist in `ssl_modes` when `ssl_modes` is non-empty). |
@@ -170,45 +193,43 @@ CONNECTOR = ConnectorSpec(
 
 ---
 
-## 5. Rules & Best Practices for Plugin Authors
+## 6. Rules & Best Practices for Plugin Authors
 
-1. **Keep imports cheap and lazy:** `load_connector_plugins()` imports every discovered plugin file. Never import heavy drivers (`psycopg2`, `duckdb`, `pyodbc`, `sqlalchemy`) or open network sockets at module scope — import them inside `_read()` or `factory`.
-2. **Return Polars natively:** Prefer Arrow zero-copy (`.pl()`, `pl.from_arrow(...)`, or `pl.read_database_uri(...)`). If a DBAPI driver only yields rows or pandas, convert at a single boundary (`pl.DataFrame(...)` / `pl.from_pandas(...)`) inside `_read()`.
-3. **Never leak credentials:** Never include passwords or tokens in exception messages, `describe()`, or `fingerprint()`. Wrap engine errors in `DataSourceError` with redacted details.
-4. **Always close connections:** Use `try ... finally: con.close()` inside `_read()` and `aggregate_frame()` — never hold open connections at module scope.
-5. **Failure isolation:** A plugin that raises at import, omits `CONNECTOR`, or fails `ConnectorSpec` validation is logged and skipped; Lytrize displays a banner in the Database dialog naming the offending file without crashing the app.
+1. **Keep imports cheap and lazy:** `load_connector_plugins()` imports every discovered plugin file. Never import heavy drivers (`psycopg2`, `duckdb`, `pyodbc`, `sqlalchemy`) or open network sockets at module scope; import them inside `_read()`, `list_tables()` or `factory`.
+2. **Return Polars natively:** Prefer Arrow zero-copy (`.pl()`, `pl.from_arrow(...)` or `pl.read_database_uri(...)`). If a DBAPI driver only yields rows or pandas, convert at a single boundary (`pl.DataFrame(...)` / `pl.from_pandas(...)`) inside `_read()`.
+3. **Never leak credentials:** Never include passwords or tokens in exception messages, `describe()` or `fingerprint()`. Wrap engine errors in `DataSourceError` with redacted details.
+4. **Always close connections:** Use `try ... finally: con.close()` inside `_read()`, `list_tables()` and `aggregate_frame()`; never hold open connections at module scope.
+5. **Failure isolation:** A plugin that raises at import, omits `CONNECTOR` or fails `ConnectorSpec` validation is logged and skipped; Lytrize displays a banner in the Database dialog naming the offending file without crashing the app.
 
 ---
 
-## 6. Testing Your Plugin
+## 7. Testing Your Plugin
 
 ### Manual Check in Lytrize
 1. Copy `plugins/postgres.py` or `plugins/duckdb.py` to `~/.lytrize/plugins/myengine.py` and edit it.
 2. Restart Lytrize and open **Data Studio → Database**.
 3. Select your connector from the **Connector** dropdown and verify the driver status line.
-4. Click **Test connection** (executes your table/query wrapped in `LIMIT 1`), then load with the row limit spinbox (default `500,000`).
+4. Click **Test connection** (runs `SELECT 1` when no table is entered, or `LIMIT 1` on a selected table/query), click **Browse Tables** to verify Table Explorer listing and load with the row limit spinbox (default `500,000`).
 
 ### Automated Verification (Source Checkout)
 ```bash
 # Quick syntax check
 python3 -m py_compile ~/.lytrize/plugins/myengine.py
 
-# Headless plugin discovery, validation, redaction & round-trip suite
-QT_QPA_PLATFORM=offscreen .venv/bin/python scripts/smoke_test_fixes.py
+# Headless plugin discovery, validation, redaction and Table Explorer tests
+python3 -m unittest tests/test_r155_database_explorer_and_postgres.py -v
 ```
-- Sections `[55]` and `[56]` exercise `SqlSource`, `DatabaseDialog`, plugin discovery, conflict overrides, failure isolation, and credential redaction.
-- Set `LYTRIZE_TEST_PG_URI=postgresql://...` to include a live PostgreSQL round-trip test.
 
 ---
 
-## 7. Future Cloud Warehouse Hooks (Dormant in v2.0.0)
+## 8. Future Cloud Warehouse Hooks (Dormant in v2.0.0)
 
-`ConnectorSpec`, `SqlSource`, and `semantic_query_planner.py` include backward-compatible extension points so future versions can add cloud data warehouse connectors (Snowflake, BigQuery, Redshift, ClickHouse, Trino) as drop-in plugins without refactoring core code:
+`ConnectorSpec`, `SqlSource` and `semantic_query_planner.py` include backward-compatible extension points so future versions can add cloud data warehouse connectors (Snowflake, BigQuery, Redshift, ClickHouse, Trino) as drop-in plugins without refactoring core code:
 
-- **`ConnectorSpec.auth_mode`**: `"basic"` (default), `"none"`, `"oauth"`, `"token"`, or `"keypair"`.
-- **`ConnectorSpec.capabilities`**: optional tuple of capability flags (e.g. `("schema_browse", "sql_pushdown", "direct_query")`).
-- **`ConnectorSpec.experimental`**: set `experimental=True` to keep a connector hidden in **Data Studio → Database** until explicitly opted in via `LYTRIZE_ENABLE_EXPERIMENTAL_CONNECTORS=1`.
-- **Schema browsing (`SqlSource`)**: override `supports_schema_browse() -> bool`, `list_schemas() -> list[str]`, and `list_tables(schema=None) -> list[dict]` (see `plugins/duckdb.py` and read-only SQLite in `backend/services/data_source.py` for reference implementations).
-- **Multi-grain DirectQuery pushdown**: override `supports_direct_query() -> bool` and `execute_pushdown_plan(plan: dict)` on a `SqlSource` subclass. `semantic_query_planner.execute_semantic_query()` checks this seam only when `AnalyticalQuery.allow_source_pushdown=True`, falling back cleanly to local Polars otherwise.
+- **`ConnectorSpec.auth_mode`:** `"basic"` (default), `"none"`, `"oauth"`, `"token"` or `"keypair"`.
+- **`ConnectorSpec.capabilities`:** optional tuple of capability flags (e.g., `("schema_browse", "sql_pushdown", "direct_query")`).
+- **`ConnectorSpec.experimental`:** set `experimental=True` to keep a connector hidden in **Data Studio → Database** until explicitly opted in via `LYTRIZE_ENABLE_EXPERIMENTAL_CONNECTORS=1`.
+- **Schema browsing (`SqlSource`):** override `supports_schema_browse() -> bool`, `list_schemas() -> list[str]` and `list_tables(schema=None) -> list[dict]` (see `plugins/postgres.py`, `plugins/duckdb.py` and read-only SQLite in `backend/services/data_source.py`).
+- **Multi-grain DirectQuery pushdown:** override `supports_direct_query() -> bool` and `execute_pushdown_plan(plan: dict)` on a `SqlSource` subclass. `semantic_query_planner.execute_semantic_query()` checks this seam only when `AnalyticalQuery.allow_source_pushdown=True`, falling back cleanly to local Polars otherwise.
 
 See [CLOUD_WAREHOUSE_EXTENSION_GUIDE.md](./CLOUD_WAREHOUSE_EXTENSION_GUIDE.md) for full enablement instructions and `.gitignore` rules.

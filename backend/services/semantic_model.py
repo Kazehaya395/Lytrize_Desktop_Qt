@@ -364,6 +364,12 @@ class SemanticCatalog:
         fmt = raw.get("format")
         if fmt and fmt != cls.PACK_FORMAT:
             warnings.append(f"Unexpected pack format '{fmt}'; attempting best-effort import.")
+        ver = raw.get("version", 1)
+        if isinstance(ver, int) and not isinstance(ver, bool) and ver > cls.PACK_VERSION:
+            warnings.append(
+                f"Metrics pack was created by a newer Lytrize version (schema v{ver}, "
+                f"supported up to v{cls.PACK_VERSION}); some fields may be ignored."
+            )
         raw_metrics = raw.get("metrics")
         if not isinstance(raw_metrics, list):
             raise ValueError("Invalid semantic pack: missing 'metrics' list.")

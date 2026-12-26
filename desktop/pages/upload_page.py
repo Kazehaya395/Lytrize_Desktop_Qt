@@ -94,6 +94,9 @@ class UploadPage(QWidget):
             log.exception("connector plugin discovery failed")
         self._model = DataFrameModel()
         self._current_file: Optional[str] = None
+        self._pending_import_mode: str = "replace"
+        self._pending_import_file: Optional[str] = None
+        self._pending_import_cloud_ref = None
 
         # Debounce timers: search-across-all-columns and per-column filters
         # both scan the full DataFrame (149k+ rows is common), so running
@@ -561,17 +564,177 @@ class UploadPage(QWidget):
 
     # -- Slots ---------------------------------------------------------------
 
+    def _has_loaded_data(self) -> bool:
+        """Return True when the current session already holds a DataFrame or RelationshipModel."""
+        if getattr(self.bridge, "df", None) is not None:
+            return True
+        model = getattr(self.bridge, "data_model", None)
+        return bool(model is not None and getattr(model, "tables", None))
+
+    def _choose_import_mode(self, source_kind: str = "file") -> Optional[str]:
+        """Prompt to Add as New Table or Replace Current Data when a dataset is already loaded."""
+        if not self._has_loaded_data():
+            return "replace"
+        noun = "database table/query" if source_kind == "database" else "file"
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Question)
+        box.setWindowTitle("Import Mode")
+        box.setText(f"Data is already loaded in this session.")
+        box.setInformativeText(
+            f"Add this {noun} as a new table (preserving existing tables, metrics, cleaning steps, and charts), "
+            f"or replace the current dataset?"
+        )
+        btn_add = box.addButton("Add as New Table", QMessageBox.AcceptRole)
+        btn_replace = box.addButton("Replace Current Data", QMessageBox.DestructiveRole)
+        box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(btn_add)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked == btn_add:
+            return "append"
+        if clicked == btn_replace:
+            return "replace"
+        return None
+
+    def _append_loaded_table(
+        self,
+        df: pl.DataFrame,
+        *,
+        table_name: str,
+        source_path: str = "",
+        sheet_name: Optional[str] = None,
+        cloud_ref=None,
+    ) -> None:
+        """Append *df* into the session's RelationshipModel without clearing charts or metrics."""
+        from services.derived_table_service import append_table_to_session_model
+
+        prev_table = self._current_table_key()
+        self._save_current_classification_for_table(prev_table)
+
+        existing_model = getattr(self.bridge, "data_model", None)
+        existing_df = getattr(self.bridge, "df", None)
+        src_spec = self.bridge.get("source_spec")
+        raw_existing_name = str(self.bridge.get("file_name") or "Dataset")
+        existing_table_name = Path(raw_existing_name).stem or "Dataset"
+        existing_source_path = str(
+            self.bridge.get("source_path")
+            or (src_spec.get("source_path") if isinstance(src_spec, dict) else "")
+            or getattr(self, "_current_file", "")
+            or ""
+        )
+        existing_sheet_name = src_spec.get("sheet_name") if isinstance(src_spec, dict) else None
+        existing_cloud_ref = None
+        if getattr(self, "_active_cloud_ref", None) is not None:
+            try:
+                existing_cloud_ref = self._active_cloud_ref.to_dict()
+            except Exception:
+                existing_cloud_ref = None
+        elif isinstance(src_spec, dict) and isinstance(src_spec.get("cloud_ref"), dict):
+            existing_cloud_ref = dict(src_spec["cloud_ref"])
+        existing_sem_cat = getattr(self.bridge, "semantic_catalog", None)
+
+        new_cloud_dict = None
+        if cloud_ref is not None:
+            try:
+                new_cloud_dict = cloud_ref.to_dict() if hasattr(cloud_ref, "to_dict") else dict(cloud_ref)
+            except Exception:
+                new_cloud_dict = None
+
+        model, added_name, _promoted = append_table_to_session_model(
+            existing_model=existing_model,
+            existing_df=existing_df,
+            existing_table_name=existing_table_name,
+            existing_source_path=existing_source_path,
+            existing_sheet_name=existing_sheet_name,
+            existing_cloud_ref=existing_cloud_ref,
+            existing_semantic_catalog=existing_sem_cat,
+            new_df=df,
+            new_table_name=table_name or "Table",
+            new_source_path=source_path,
+            new_sheet_name=sheet_name,
+            new_cloud_ref=new_cloud_dict,
+        )
+
+        self.bridge.set_data_model(model)
+        self.bridge.set("active_model_table", added_name)
+        self._switching_model_table = True
+        try:
+            if hasattr(self.bridge, "switch_table_pipeline"):
+                self.bridge.switch_table_pipeline(prev_table, added_name, df)
+            else:
+                self.bridge.set_df(df, reset_pipeline=False)
+        finally:
+            self._switching_model_table = False
+
+        # Keep compose_spec.cloud_sources aligned when any table in the model is cloud-backed
+        cloud_map = {
+            tn: dict(tm.cloud_ref)
+            for tn, tm in model.tables.items()
+            if isinstance(getattr(tm, "cloud_ref", None), dict) and tm.cloud_ref.get("file_id")
+        }
+        if cloud_map:
+            spec_copy = dict(src_spec) if isinstance(src_spec, dict) else {}
+            cspec = dict(spec_copy.get("compose_spec") or {}) if isinstance(spec_copy.get("compose_spec"), dict) else {}
+            cspec["mode"] = "model"
+            cspec["cloud_sources"] = cloud_map
+            cspec["sources"] = [
+                {
+                    "name": tn,
+                    "path": str(getattr(tm, "source_path", "") or ""),
+                    "sheet_name": getattr(tm, "sheet_name", None),
+                    "separator": getattr(tm, "separator", None),
+                    **(
+                        {"cloud_ref": dict(tm.cloud_ref)}
+                        if isinstance(getattr(tm, "cloud_ref", None), dict) and tm.cloud_ref.get("file_id")
+                        else {}
+                    ),
+                }
+                for tn, tm in model.tables.items()
+                if not getattr(tm, "is_derived", False)
+            ]
+            spec_copy["kind"] = "compose"
+            spec_copy["compose_mode"] = "model"
+            spec_copy["compose_spec"] = cspec
+            self.bridge.set("source_spec", spec_copy)
+            self._active_cloud_ref = None
+            self._active_compose_cloud_spec = cspec
+            self._update_cloud_sync_bar(None, compose_spec=cspec, synced_note="Connected")
+
+        self._sync_model_bar(model)
+
+        user_id = self.bridge.get("user_id")
+        if user_id:
+            self.bridge.save_df_snapshot_async(user_id)
+
+        self.progress.setValue(100)
+        self.progress.setVisible(False)
+        self.btn_import.setEnabled(True)
+        self.btn_combine.setEnabled(True)
+        self.btn_db.setEnabled(True)
+        self.btn_sync_now.setEnabled(True)
+        self.lbl_file.setText(
+            f"Added table '{added_name}' ({df.shape[0]:,} rows × {df.shape[1]} columns)"
+        )
+
     def _on_import(self) -> None:
         """Open unified Import Source dialog (Local File or Cloud Drive)."""
         from desktop.widgets.cloud_import_dialog import ImportSourceDialog
 
+        mode = self._choose_import_mode(source_kind="file")
+        if mode is None:
+            return
+        self._pending_import_mode = mode
+
         dlg = ImportSourceDialog(self)
         if dlg.exec() != QDialog.Accepted:
+            self._pending_import_mode = "replace"
             return
         if dlg.choice == "local":
             self._on_import_local()
         elif dlg.choice == "cloud" and dlg.local_cache_path:
             self._start_file_import(dlg.local_cache_path, cloud_ref=dlg.cloud_ref)
+        else:
+            self._pending_import_mode = "replace"
 
     def _on_import_local(self) -> None:
         """Open the native local file picker for CSV/Parquet/Excel."""
@@ -582,14 +745,21 @@ class UploadPage(QWidget):
             "Data Files (*.csv *.parquet *.pq *.xlsx *.xls);;CSV Files (*.csv);;Parquet Files (*.parquet *.pq);;Excel Files (*.xlsx *.xls)",
         )
         if not file_path:
+            self._pending_import_mode = "replace"
             return
         self._start_file_import(file_path, cloud_ref=None)
 
     def _start_file_import(self, file_path: str, *, cloud_ref=None) -> None:
         """Load a local or cloud-cached file via the background ImportWorker."""
-        self._current_file = file_path
-        self._active_cloud_ref = cloud_ref
-        self._active_compose_cloud_spec = None
+        if self._pending_import_mode == "append":
+            self._pending_import_file = file_path
+            self._pending_import_cloud_ref = cloud_ref
+        else:
+            self._current_file = file_path
+            self._active_cloud_ref = cloud_ref
+            self._active_compose_cloud_spec = None
+            self._pending_import_file = None
+            self._pending_import_cloud_ref = None
         self.progress.setVisible(True)
         self.progress.setValue(10)
         self.btn_import.setEnabled(False)
@@ -599,12 +769,33 @@ class UploadPage(QWidget):
 
         self._import_worker = ImportWorker(file_path, self)
         self._import_worker.finished_ok.connect(self._on_import_finished)
-        self._import_worker.polars_ready.connect(self.bridge.set_polars_dataset)
+        if self._pending_import_mode == "replace":
+            self._import_worker.polars_ready.connect(self.bridge.set_polars_dataset)
         self._import_worker.failed.connect(self._on_import_failed)
         self._import_worker.start()
 
     def _on_import_finished(self, df: pl.DataFrame) -> None:
         """Handle successful import from the worker thread."""
+        mode = getattr(self, "_pending_import_mode", "replace") or "replace"
+        self._pending_import_mode = "replace"
+        if mode == "append":
+            file_path = getattr(self, "_pending_import_file", None) or ""
+            cloud_ref = getattr(self, "_pending_import_cloud_ref", None)
+            self._pending_import_file = None
+            self._pending_import_cloud_ref = None
+            path = Path(file_path)
+            display_name = cloud_ref.effective_filename() if cloud_ref is not None else (path.name or "Table")
+            try:
+                resolved_path = str(path.expanduser().resolve()) if file_path else ""
+            except OSError:
+                resolved_path = str(file_path)
+            self._append_loaded_table(
+                df,
+                table_name=Path(display_name).stem or "Table",
+                source_path=resolved_path,
+                cloud_ref=cloud_ref,
+            )
+            return
         if hasattr(self.bridge, "set_data_model") and self.bridge.data_model is not None:
             self.bridge.set_data_model(None)
         path = Path(self._current_file or "")
@@ -1313,11 +1504,18 @@ class UploadPage(QWidget):
         """Open the database connection dialog and load the chosen view."""
         from desktop.widgets.database_dialog import DatabaseDialog
 
+        mode = self._choose_import_mode(source_kind="database")
+        if mode is None:
+            return
+        self._pending_import_mode = mode
+
         dialog = DatabaseDialog(self)
         if dialog.exec() != QDialog.Accepted:
+            self._pending_import_mode = "replace"
             return
         spec = dialog.load_spec()
         if not spec:
+            self._pending_import_mode = "replace"
             return
         self._db_spec = dict(spec)
         self.progress.setVisible(True)
@@ -1327,13 +1525,26 @@ class UploadPage(QWidget):
         self.lbl_file.setText("Loading from database…")
         worker = DatabaseLoadWorker(spec, self)
         worker.finished_ok.connect(self._on_db_loaded)
-        worker.polars_ready.connect(self.bridge.set_polars_dataset)
+        if mode == "replace":
+            worker.polars_ready.connect(self.bridge.set_polars_dataset)
         worker.failed.connect(self._on_db_failed)
         self._db_worker = worker
         worker.start()
 
     def _on_db_loaded(self, df: pl.DataFrame) -> None:
         """Handle the db loaded event."""
+        mode = getattr(self, "_pending_import_mode", "replace") or "replace"
+        self._pending_import_mode = "replace"
+        if mode == "append":
+            spec = getattr(self, "_db_spec", {}) or {}
+            raw_name = str(spec.get("table") or "").strip() or self._db_label(spec) or "db_table"
+            self._append_loaded_table(
+                df,
+                table_name=raw_name,
+                source_path="",
+                cloud_ref=None,
+            )
+            return
         if hasattr(self.bridge, "set_data_model") and self.bridge.data_model is not None:
             self.bridge.set_data_model(None)
         """Route a successful database load through the common ingest path."""
@@ -1373,6 +1584,7 @@ class UploadPage(QWidget):
 
     def _on_db_failed(self, error: str) -> None:
         """Handle the db failed event."""
+        self._pending_import_mode = "replace"
         from services.data_source import _redact
         log.error("database load failed: %s", _redact(str(error)))
         QMessageBox.critical(self, "Database Error",
@@ -1471,6 +1683,9 @@ class UploadPage(QWidget):
 
     def _on_import_failed(self, error: str) -> None:
         """Handle import failure from the worker thread."""
+        self._pending_import_mode = "replace"
+        self._pending_import_file = None
+        self._pending_import_cloud_ref = None
         log.error("Import failed: %s", error)
         QMessageBox.critical(self, "Import Error", f"Failed to import file:\n{error}")
         self.lbl_file.setText("Import failed")

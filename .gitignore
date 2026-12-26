@@ -1,72 +1,36 @@
-# ── Python ──────────────────────────────────────────────────────────────────
+# Python caches & build outputs
 __pycache__/
 *.py[cod]
 *$py.class
 *.so
-*.egg-info/
-dist/
+.Python
 build/
-*.egg
+dist/
+*.egg-info/
+.eggs/
 
-# ── Virtual environments ──────────────────────────────────────────────────
-venv/
+# Virtual environments
 .venv/
+venv/
 env/
-my_venv/
 uv.lock
+.agent-skills
 
-# ── IDE ────────────────────────────────────────────────────────────────────
-.vscode/
-.idea/
-*.swp
-*.swo
-*~
-# ________ Change logs ─────────────────────────────────────────────────────
-Change Logs.md
+# Test & coverage caches (tests/ itself is intentionally tracked)
+.pytest_cache/
+.coverage
+htmlcov/
+CHANGELOG.md
+docs/website
 
-# ── OS ─────────────────────────────────────────────────────────────────────
+
+# OS & temporary files
 .DS_Store
 Thumbs.db
-desktop.ini
-
-# ── Local data (never commit user data) ───────────────────────────────────
-*.db
-*.parquet
-session.token
-launcher_prefs.json
-browser-profiles/
-backend/services/cloud_connectors/app_credentials.py
-docs/AI_AGENT_CODEBASE_CONTEXT.md
-.agent
-*.zip
-AGENTS.md
-docs/website
-# ── Build artifacts ────────────────────────────────────────────────────────
-*.deb
-*.rpm
-
-
-# ── Temporary / scratch files ─────────────────────────────────────────────
-extra/
-Old codebase(Do not delete)/
+*.tmp
+*.bak
 extra(Do Not read⁄touch this folder)
 log-journal
 
-# --- Secrets & OAuth Credentials (CRITICAL) ---
-*.pem
-*.key
-*.p8
-*service_account*.json
-tokens.enc
-
-# --- Local Engineering Journal & Personal Data ---
-log-journal/
-*.lybackup
-lytrize.db*
-
-# --- Python / Pytest / Build Artifacts ---
-.pytest_cache/
-*.spec.bak
-
-
-# --- OS / IDE ---
+# Local secrets (never commit OAuth client credentials)
+backend/services/cloud_connectors/app_credentials.py

@@ -1,8 +1,8 @@
 # Lytrize UI Icon Inventory
 
-Lytrize uses a bundled **62-icon PNG pack** (64 PNG files on disk; 62 registered in `icon_registry.py`) stored under `backend/assets/Icons/` and loaded through `desktop/widgets/icon_registry.py`.
+Lytrize uses a bundled **PNG icon pack** (**82 PNG files on disk**, **83 registered logical keys** across **80 unique PNG paths** in `icon_registry.py`) stored under `backend/assets/Icons/` and loaded through `desktop/widgets/icon_registry.py`.
 
-`icon_registry.py` automatically trims excess outer transparent padding around each high-resolution PNG (preserving a centered square aspect ratio with a ~2% visual margin), scales smoothly for HiDPI displays (`devicePixelRatio = 2.0`), and caches `QIcon` / `QPixmap` instances in memory.
+`icon_registry.py` automatically trims excess outer transparent padding around each high-resolution PNG (preserving a centered square aspect ratio with a ~2% visual margin), scales smoothly for HiDPI displays (`devicePixelRatio = 2.0`) and caches `QIcon` / `QPixmap` instances in memory.
 
 ---
 
@@ -11,15 +11,15 @@ Lytrize uses a bundled **62-icon PNG pack** (64 PNG files on disk; 62 registered
 1. Drop a transparent PNG into the appropriate folder under `backend/assets/Icons/`.
 2. Register its logical key in `ICON_PATHS` inside `desktop/widgets/icon_registry.py` (and `_ANALYSIS_ALIASES` if it is a Visual Lab analysis type).
 3. Load it in Qt widgets via:
-   - `get_icon("key")` — returns a multi-size `QIcon` (`20px`–`64px`).
-   - `get_pixmap("key", size=28)` — returns a HiDPI `QPixmap`.
-   - `make_icon_title("key", "Header Text")` — builds an `[icon] + [QLabel]` page or section header.
+   - `get_icon("key")`: returns a multi-size `QIcon` (`20px`–`64px`).
+   - `get_pixmap("key", size=28)`: returns a HiDPI `QPixmap`.
+   - `make_icon_title("key", "Header Text")`: builds an `[icon] + [QLabel]` page or section header.
 
 ---
 
-## Complete Icon Inventory (62 Registered PNGs)
+## Complete Icon Inventory (83 Registered Keys)
 
-### 1. Sidebar & Main Workspaces (`Lytrize main pages left bar/` — 6 icons)
+### 1. Sidebar, Main Workspaces & Global Actions (`Lytrize main pages left bar/`, 8 keys)
 | Logical Key | File Path (under `backend/assets/Icons/`) | Used For |
 | :--- | :--- | :--- |
 | `nav.home` | `Lytrize main pages left bar/Lytrize Hub.png` | Lytrize Hub nav & page header |
@@ -28,8 +28,9 @@ Lytrize uses a bundled **62-icon PNG pack** (64 PNG files on disk; 62 registered
 | `nav.dashboard` | `Lytrize main pages left bar/Board Canvas.png` | Board Canvas nav & page header |
 | `nav.profile` / `vault.sync` | `Lytrize main pages left bar/Sync.png` | Vault & Sync nav, Cloud Sync header |
 | `vault.save` | `Lytrize main pages left bar/Save.png` | Save / Backup actions |
+| `hardware.acceleration` | `Lytrize main pages left bar/Hardware Acceleration.png` | Hardware acceleration badge |
 
-### 2. Lytrize Hub KPIs & Saved Session Actions (7 icons)
+### 2. Lytrize Hub KPIs & Saved Session Actions (7 keys)
 | Logical Key | File Path (under `backend/assets/Icons/`) | Used For |
 | :--- | :--- | :--- |
 | `hub.kpi_sessions` | `Lytrize Hub page KPIs/Session Saved.png` | Sessions Saved KPI card |
@@ -42,7 +43,7 @@ Lytrize uses a bundled **62-icon PNG pack** (64 PNG files on disk; 62 registered
 
 *(Note: the 3 Saved Session filenames use Unicode fraction slash `U+2044` `⁄` rather than ASCII `/`.)*
 
-### 3. Data Studio — Import, Unify & Database (`Data Studio/` — 12 icons)
+### 3. Data Studio: Import, Unify & Database (`Data Studio/`, 15 keys)
 | Logical Key | File Path (under `backend/assets/Icons/`) | Used For |
 | :--- | :--- | :--- |
 | `data.database` | `Data Studio/Database.png` | Database connector button |
@@ -57,11 +58,33 @@ Lytrize uses a bundled **62-icon PNG pack** (64 PNG files on disk; 62 registered
 | `unify.join` | `Data Studio/Unify/Merge Columns (Join).png` | Merge Columns (Join) mode |
 | `unify.model` | `Data Studio/Unify/Relationship Model (Star Schema).png` | Relationship Model (Star Schema) mode |
 | `unify.preview` | `Data Studio/Unify/Test & Preview Schema (50 rows).png` | Test & Preview Schema button |
+| `unify.auto_detect_keys` | `Data Studio/Unify/Auto-Detect Keys.png` | Auto-Detect relationship keys |
+| `unify.add_link` | `Data Studio/Unify/Add Link.png` | Add relationship link |
+| `unify.remove_link` | `Data Studio/Unify/Remove Link.png` | Remove relationship link |
 
-### 4. Visual Lab — 20 Analysis Types (`Visual Lab/` — 20 icons)
+### 4. Data Studio: Prep Tabs & Data Cleaner (`Data Studio/Tabs/` & `Data Studio/Data Cleaner/`, 15 keys)
+| Logical Key | File Path (under `backend/assets/Icons/`) | Used For |
+| :--- | :--- | :--- |
+| `studio.excel_sheets` | `Data Studio/Tabs/Excel Sheets.png` | Excel Sheets tab |
+| `studio.column_classification` | `Data Studio/Tabs/Column Classification.png` | Column Classification tab |
+| `studio.descriptive_overview` | `Visual Lab/Descriptive.png` | Descriptive Overview tab |
+| `studio.column_manager` | `Data Studio/Tabs/Column Manager.png` | Column Manager tab |
+| `studio.metrics` | `Data Studio/Tabs/Metrics.png` | Metrics Studio tab |
+| `studio.data_cleaner` | `Data Studio/Tabs/Data Cleaner.png` | Data Cleaner tab |
+| `studio.dtype_transformer` | `Data Studio/Tabs/Dtype Transformer.png` | Dtype Transformer tab |
+| `studio.applied_steps` | `Data Studio/Tabs/Applied Steps.png` | Applied Steps tab |
+| `cleaner.text_clean` | `Data Studio/Data Cleaner/Text Clean.png` | Text Clean sub-tab |
+| `cleaner.find_replace` | `Data Studio/Data Cleaner/Find & Replace.png` | Find & Replace sub-tab |
+| `cleaner.validate` | `Data Studio/Data Cleaner/Validate.png` | Validate sub-tab |
+| `cleaner.string_ops` | `Data Studio/Data Cleaner/String Ops.png` | String Ops sub-tab |
+| `cleaner.numeric_clean` | `Data Studio/Data Cleaner/Numeric Clean.png` | Numeric Clean sub-tab |
+| `cleaner.profile` | `Data Studio/Data Cleaner/Profile.png` | Profile sub-tab |
+| `cleaner.duplicates_rows` | `Data Studio/Data Cleaner/Duplicates & Rows.png` | Duplicates & Rows sub-tab |
+
+### 5. Visual Lab Analysis Icons (`Visual Lab/`, 20 keys)
 | Logical Key | File Path (under `backend/assets/Icons/`) | Analysis Type |
 | :--- | :--- | :--- |
-| `analysis.descriptive` | `Visual Lab/Descriptive.png` | Descriptive |
+| `analysis.descriptive` | `Visual Lab/Descriptive.png` | Descriptive (reused in Data Studio Descriptive Overview) |
 | `analysis.statistical` | `Visual Lab/Statistical.png` | Statistical |
 | `analysis.distribution` | `Visual Lab/Distribution.png` | Distribution |
 | `analysis.correlation` | `Visual Lab/Correlation.png` | Correlation |
@@ -82,8 +105,8 @@ Lytrize uses a bundled **62-icon PNG pack** (64 PNG files on disk; 62 registered
 | `analysis.funnel` | `Visual Lab/Funnel.png` | Funnel |
 | `analysis.radial_gauge` | `Visual Lab/Radial Gauge.png` | Radial Gauge |
 
-### 5. Board Canvas — Inspector & Action Toolbar (`Board Canvas/` — 15 icons)
-| Logical Key | File Path (under `backend/assets/Icons/`) | Inspector Section |
+### 6. Board Canvas: Inspector & Action Toolbar (`Board Canvas/`, 16 keys)
+| Logical Key | File Path (under `backend/assets/Icons/`) | Inspector Section / Action |
 | :--- | :--- | :--- |
 | `canvas.session_info` / `canvas.dashboard_info` | `Board Canvas/Dashboard Info.png` | Session Info |
 | `canvas.title_typography` | `Board Canvas/Title Typography.png` | Title Typography |
@@ -101,8 +124,8 @@ Lytrize uses a bundled **62-icon PNG pack** (64 PNG files on disk; 62 registered
 | `canvas.export_png` | `Board Canvas/Export PNG.png` | Export PNG Snapshot |
 | `canvas.export_pdf` | `Board Canvas/Export PDF.png` | Export PDF Report |
 
-### 6. Vault & Sync (`Vault & Sync/` — 2 icons)
+### 7. Vault & Sync (`Vault & Sync/`, 2 keys)
 | Logical Key | File Path (under `backend/assets/Icons/`) | Used For |
 | :--- | :--- | :--- |
-| `vault.session_packages` | `Vault & Sync/Session Packages.png` | Session Packages (.lybackup) |
+| `vault.session_packages` | `Vault & Sync/Session Packages.png` | Session Packages (`.lybackup`) |
 | `vault.data_location` | `Vault & Sync/Data Location.png` | Local Database Location |

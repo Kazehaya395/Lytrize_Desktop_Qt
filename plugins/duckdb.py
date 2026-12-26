@@ -1,7 +1,7 @@
 """DuckDB (.duckdb file) connector — bundled local analytical database plugin.
 
 Opens local DuckDB database files in read-only mode and returns Polars
-DataFrames directly via Arrow zero-copy (``con.execute(...).pl()``).
+DataFrames directly via Arrow zero-copy (``con.sql(...).pl()``).
 DuckDB is already included in Lytrize's ``requirements.txt``, so no extra
 driver installation is required.
 
@@ -109,7 +109,7 @@ class DuckDBSource(SqlSource):
             timer.start()
         try:
             _harden_duckdb_con(con)
-            return con.execute(query).pl()
+            return con.sql(query).pl()
         except DataSourceError:
             raise
         except Exception as exc:
@@ -226,7 +226,7 @@ class DuckDBSource(SqlSource):
             timer.start()
         try:
             _harden_duckdb_con(con)
-            return con.execute(sql).pl().lazy()
+            return con.sql(sql).pl().lazy()
         except DataSourceError:
             raise
         except Exception as exc:

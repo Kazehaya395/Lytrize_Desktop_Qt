@@ -1,9 +1,9 @@
 # Lytrize Formula, Derived Tables & Semantic Metrics Reference Guide (v2.0.0)
 
 This guide is the complete, verified reference for all three calculation layers in Lytrize Analytics Desktop:
-1. **Calculated Columns** (`Data Studio -> Column Manager` — `backend/services/expression_engine.py`)
-2. **Derived / Calculated Tables** (`Data Studio -> New Table` — `backend/services/derived_table_service.py`)
-3. **Semantic Metric Measures** (`Data Studio -> Metrics` — `backend/services/metric_engine.py`)
+1. **Calculated Columns** (`Data Studio -> Column Manager`, `backend/services/expression_engine.py`)
+2. **Derived / Calculated Tables** (`Data Studio -> New Table`, `backend/services/derived_table_service.py`)
+3. **Semantic Metric Measures** (`Data Studio -> Metrics`, `backend/services/metric_engine.py`)
 
 All three engines use safe AST / Polars expression compilation with **zero `eval()` or arbitrary Python execution**.
 
@@ -13,16 +13,16 @@ All three engines use safe AST / Polars expression compilation with **zero `eval
 
 | Aspect | Calculated Column (`Column Manager`) | Derived / Calculated Table (`New Table`) | Semantic Metric Measure (`Metrics`) |
 | :--- | :--- | :--- | :--- |
-| **Evaluation Time** | Computed once per row and materialized as a column on an existing table | Materialized as a new `ModelTable` (auto-recomputed in dependency order on data refresh) | Computed dynamically at query/render time whenever slicers, cross-filters, or chart axes change |
-| **Granularity** | Row-level on a single table (can look up parent dimensions via `RELATED()`) | Any target grain — summarized entity table (e.g., 1 row per `City`), distinct lookup table, filtered subset, join, union, calendar, or read-only SQL | Aggregate-level across one or multiple tables (zero fan-out multi-grain evaluation) |
+| **Evaluation Time** | Computed once per row and materialized as a column on an existing table | Materialized as a new `ModelTable` (auto-recomputed in dependency order on data refresh) | Computed dynamically at query/render time whenever slicers, cross-filters or chart axes change |
+| **Granularity** | Row-level on a single table (can look up parent dimensions via `RELATED()`) | Any target grain: summarized entity table (e.g., 1 row per `City`), distinct lookup table, filtered subset, join, union, calendar or read-only SQL | Aggregate-level across one or multiple tables (zero fan-out multi-grain evaluation) |
 | **Best Use Cases** | Row-level profit (`Revenue - Cost`), bucketing/tiers, text parsing, date parts | Executive scorecards (`EU Energy Insights`), normalized lookup dimensions (`Customers`), multi-stage KPI tables with hidden helper metrics, Calendar tables | Ratios (`Margin %`, `Churn Rate`), YoY/YTD comparisons, `% of Total`, weighted averages |
-| **Where Used** | Slicers, chart axes, filters, and inside Metrics | Displayed directly via **Data Table** / **Pivot Table** / charts, auto-linked to source tables for slicer cross-filtering | Chart metrics (Y/value/dual-axis), KPI cards, Pivot values, and exported HTML |
+| **Where Used** | Slicers, chart axes, filters and inside Metrics | Displayed directly via **Data Table** / **Pivot Table** / charts, auto-linked to source tables for slicer cross-filtering | Chart metrics (Y/value/dual-axis), KPI cards, Pivot values and exported HTML |
 
 ---
 
 ## 2. Calculated Column & Row Formula Language (`expression_engine.py`)
 
-Used in **Column Manager** (Calculated Columns) and inside **New Table** (pre-group helpers, conditional aggregation predicates, and chained post-aggregation formulas).
+Used in **Column Manager** (Calculated Columns) and inside **New Table** (pre-group helpers, conditional aggregation predicates and chained post-aggregation formulas).
 
 ### 2.1 Column References & Literals
 - **Simple identifier column:** `Revenue`, `mean_temp_c`, `avg_solar`
@@ -42,7 +42,7 @@ Used in **Column Manager** (Calculated Columns) and inside **New Table** (pre-gr
 5. Comparison: `==`, `!=`, `<`, `<=`, `>`, `>=`
 6. Logical functions: `AND(c1, c2, ...)`, `OR(c1, c2, ...)`, `NOT(c)`
 
-> **Currency Auto-Coercion:** String columns formatted with currency symbols and thousands separators (e.g. `$1,250.50`, `€99.00`, `₹12,000`) are automatically parsed to numeric values when used in arithmetic or numeric functions.
+> **Currency Auto-Coercion:** String columns formatted with currency symbols and thousands separators (e.g., `$1,250.50`, `€99.00`, `₹12,000`) are automatically parsed to numeric values when used in arithmetic or numeric functions.
 
 ### 2.3 Complete Function Reference (All 42 Verified Functions)
 
@@ -121,7 +121,7 @@ Accessible via **Data Studio -> New Table** (and **Edit Definition** on any deri
 ### 3.1 Supported Modes (7)
 1. **Summarize & Score (`summarize`):** Multi-stage analytical rollup: Pre-Filter → Group By → Standard & Conditional Aggregations → Chained Post-Agg Formulas (with table-wide macros) → Post-Filter (`HAVING`) → Sort/Limit → Output Column Selection (hide intermediate helper metrics).
 2. **Distinct / Lookup (`distinct`):** Extract unique keys + optional lookup attributes (Power BI `VALUES`/`DISTINCT` equivalent) to normalize a flat dataset into a star schema.
-3. **Filter & Computed (`filter_project`):** Filter rows, attach `RELATED()` columns, compute sequential formula columns, and project/rename the final schema.
+3. **Filter & Computed (`filter_project`):** Filter rows, attach `RELATED()` columns, compute sequential formula columns and project/rename the final schema.
 4. **Relational Join (`join`):** Materialize a denormalized table across 2+ linked tables via `RelationshipModel.resolve_query_frame()` or explicit join keys (`left`, `inner`, `full`).
 5. **Union / Append (`union`):** Vertically stack 2+ compatible model tables with optional deduplication.
 6. **Date / Calendar (`calendar`):** Generate a complete Date dimension table (`CALENDARAUTO` equivalent) inferred from a source date column or explicit start/end dates.
@@ -136,10 +136,10 @@ Every filter row includes a **Pick…** button that loads up to 500 sorted uniqu
 ### 3.3 Aggregations in Summarize & Score
 - **Standard Aggregations:** `sum`, `avg` (or `mean`), `median`, `min`, `max`, `count`, `count_distinct`, `stddev`, `first`, `last`.
 - **Conditional Aggregations** (evaluate a boolean `Condition Formula` per row before aggregating):
-  - `count_if` — count of rows in the group where `condition` is `TRUE`
-  - `pct_if` — percentage (`0.0`–`100.0`) of rows in the group where `condition` is `TRUE`
-  - `sum_if` — sum of `column` for rows where `condition` is `TRUE`
-  - `avg_if` — mean of `column` for rows where `condition` is `TRUE`
+  - `count_if`: count of rows in the group where `condition` is `TRUE`
+  - `pct_if`: percentage (`0.0`–`100.0`) of rows in the group where `condition` is `TRUE`
+  - `sum_if`: sum of `column` for rows where `condition` is `TRUE`
+  - `avg_if`: mean of `column` for rows where `condition` is `TRUE`
 
 ### 3.4 Table-Wide / Window Macros (Post-Aggregation Formulas)
 Inside **Chained Post-Agg Formulas** (and **Filter & Computed**), all 42 functions in Section 2.3 are available **plus** these 10 table-wide macros:
@@ -165,35 +165,35 @@ Inside **Chained Post-Agg Formulas** (and **Filter & Computed**), all 42 functio
 ### 4.1 References & Syntax
 - **Qualified column:** `Sales.Revenue` or ``Sales.`Net Revenue` `` (recommended in multi-table models)
 - **Unqualified column:** `Revenue` (resolves against the model's default fact table)
-- **Saved Measure Composition:** Reference another saved metric by `[Metric Name]` (e.g. `DIVIDE([Gross Profit], [Total Revenue])`). Circular references are automatically detected and blocked at compile time.
+- **Saved Measure Composition:** Reference another saved metric by `[Metric Name]` (e.g., `DIVIDE([Gross Profit], [Total Revenue])`). Circular references are automatically detected and blocked at compile time.
 
 ### 4.2 Base Aggregate Functions
 | Function | Description |
 | :--- | :--- |
-| `SUM(col)` | Sum of non-null numeric values |
+| `SUM(col)` | Sum of non-null numeric values (`NaN` excluded cleanly) |
 | `AVG(col)` / `AVERAGE(col)` / `MEAN(col)` | Arithmetic mean |
 | `MEDIAN(col)` | 50th percentile |
 | `MIN(col)` / `MAX(col)` | Minimum / Maximum |
 | `COUNT(col)` | Count of non-null values |
 | `COUNT_ROWS(Table)` / `COUNTROWS(Table)` | Total row count of table |
-| `COUNT_DISTINCT(col)` / `DISTINCTCOUNT(col)` | Unique non-null values |
+| `COUNT_DISTINCT(col)` / `DISTINCTCOUNT(col)` | Unique non-null, non-`NaN` values |
 | `STD(col)` / `STDEV(col)` / `VAR(col)` | Standard deviation / Variance |
 | `SUM_IF(col, cond)` / `COUNT_IF(cond)` / `AVG_IF(col, cond)` | Conditional single-pass aggregates |
 
 ### 4.3 Row-Iterator Functions (Power BI-Compatible)
 Evaluate a row-level expression (including `RELATED(Dim.Col)`) over a table before aggregating:
-- `SUMX(Table, expr)` — e.g. `SUMX(Sales, Sales.Qty * RELATED(Products.UnitCost))`
+- `SUMX(Table, expr)`: e.g., `SUMX(Sales, Sales.Qty * RELATED(Products.UnitCost))`
 - `AVERAGEX(Table, expr)`
 - `MINX(Table, expr)`
 - `MAXX(Table, expr)`
 - `COUNTX(Table, expr)`
 
 ### 4.4 Filter Context Control
-- `CALCULATE(expr, filter1, filter2, ...)` — Evaluates `expr` under modified filter context (overrides conflicting slicer filters on the same column).
-- `KEEPFILTERS(cond)` — Inside `CALCULATE`, intersects `cond` with active slicers instead of overriding them.
-- `ALL(Table)` / `ALL(Table.Col)` — Removes all filters from a table or column (ideal for `% of Grand Total`).
-- `ALLSELECTED(Table.Col)` — Removes visual axis grouping while preserving external slicer selections (ideal for `% of Selected Total`).
-- `USERELATIONSHIP(From.Col, To.Col)` — Temporarily activates an inactive relationship for the duration of a `CALCULATE` expression (e.g., Ship Date vs. Order Date).
+- `CALCULATE(expr, filter1, filter2, ...)`: evaluates `expr` under modified filter context (overrides conflicting slicer filters on the same column).
+- `KEEPFILTERS(cond)`: inside `CALCULATE`, intersects `cond` with active slicers instead of overriding them.
+- `ALL(Table)` / `ALL(Table.Col)`: removes all filters from a table or column (ideal for `% of Grand Total`).
+- `ALLSELECTED(Table.Col)`: removes visual axis grouping while preserving external slicer selections (ideal for `% of Selected Total`).
+- `USERELATIONSHIP(From.Col, To.Col)`: temporarily activates an inactive relationship for the duration of a `CALCULATE` expression (e.g., Ship Date vs. Order Date).
 
 ### 4.5 Time Intelligence Functions
 Requires a marked Date Table (or auto-detected date column):
@@ -211,7 +211,7 @@ Any aggregate or measure result can be combined using:
 
 ## 5. Worked Examples
 
-### 5.1 EU Energy Insights Scorecard Table (Derived Table — Summarize & Score)
+### 5.1 EU Energy Insights Scorecard Table (Derived Table: Summarize & Score)
 From `historical_weather_data.csv`, build an 8-city executive scorecard table:
 - **Group By:** `city`
 - **Pre-Filter:** `city` `in` `Athens, Berlin, London, Madrid, Oslo, Paris, Rome, Warsaw` *(use **Pick…**)*
@@ -274,5 +274,5 @@ DIVIDE(
 ---
 
 ## 6. Known Limitations & In-App vs. HTML Export Notes
-- **Standalone HTML Export:** Interactive slicers in exported HTML dashboards dynamically re-aggregate standard metrics, Data Tables, and Pivot Tables in-browser. Complex multi-table `USERELATIONSHIP` or Time Intelligence measures export with their current computed values and respond to single-table filters.
+- **Standalone HTML Export:** Interactive slicers in exported HTML dashboards dynamically re-aggregate standard metrics, Data Tables and Pivot Tables in-browser with `NaN`/`Infinity`-safe missing-value parity and consistent KPI unit scaling. Complex multi-table `USERELATIONSHIP` or Time Intelligence measures export with their current computed values and respond to single-table filters.
 - **SQL Mode Scope:** Derived Table SQL queries execute strictly in-memory against loaded model tables via Polars `SQLContext`; they cannot read external files or mutate database connections.

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QComboBox,
@@ -275,14 +277,24 @@ class AppliedStepsPanel(QWidget):
         pipe = getattr(self.bridge, "pipeline", None)
         if pipe is None or not pipe.steps:
             return
+        from services.export_filenames import suggest_export_filename
+
+        default_path = str(Path.home() / suggest_export_filename("recipe", self.bridge))
         path, _ = QFileDialog.getSaveFileName(
-            self, "Export Lytrize Recipe", "lytrize_recipe.json", "Lytrize Recipe (*.json)"
+            self, "Export Lytrize Recipe", default_path, "Lytrize Recipe (*.json)"
         )
         if not path:
             return
+        if not path.lower().endswith(".json"):
+            path += ".json"
         try:
+            payload = (
+                pipe.to_recipe_json()
+                if hasattr(pipe, "to_recipe_json")
+                else pipe.to_json()
+            )
             with open(path, "w", encoding="utf-8") as f:
-                f.write(pipe.to_json())
+                f.write(payload)
         except OSError as exc:
             QMessageBox.warning(self, "Export Failed", f"Could not write recipe file:\n{exc}")
             return
@@ -312,6 +324,13 @@ class AppliedStepsPanel(QWidget):
             with open(path, "r", encoding="utf-8") as f:
                 raw = f.read()
             pipe.load_json(raw, replace=True)
+            import_warnings = list(getattr(pipe, "last_import_warnings", None) or [])
+            if import_warnings:
+                QMessageBox.warning(
+                    self,
+                    "Recipe Compatibility Note",
+                    "Imported with compatibility warnings:\n\n• " + "\n• ".join(import_warnings),
+                )
             ok, err = self.bridge.replay_pipeline()
             if not ok and err:
                 QMessageBox.warning(self, "Replay Warning", f"Recipe loaded, replay stopped at:\n{err}")

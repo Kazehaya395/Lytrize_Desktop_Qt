@@ -24,6 +24,19 @@ class _DeletedWidget:
 
 
 class TestDeletedWidgetGuardsR128(unittest.TestCase):
+    _app = None
+
+    @classmethod
+    def setUpClass(cls):
+        if HAS_PYSIDE6:
+            from PySide6.QtWidgets import QApplication
+
+            cls._app = QApplication.instance() or QApplication([])
+
+    def tearDown(self):
+        if self._app is not None:
+            self._app.processEvents()
+
     def test_source_guards_present(self):
         pie = (ROOT / "desktop/widgets/analysis_settings/pie_chart.py").read_text(encoding="utf-8")
         adv = (ROOT / "desktop/widgets/analysis_settings/advanced.py").read_text(encoding="utf-8")
@@ -31,6 +44,7 @@ class TestDeletedWidgetGuardsR128(unittest.TestCase):
 
         self.assertIn("except (TypeError, ValueError, RuntimeError):", pie)
         self.assertIn("center_checked = bool(checkbox.isChecked())", pie)
+        self.assertIn("class RoseSettings(PieChartSettings):", adv)
         self.assertIn("self._dh_spin = None", adv)
         self.assertIn("self._cb_center_total = None", adv)
         self.assertIn("self._sb_center_prec = None", adv)
@@ -39,11 +53,9 @@ class TestDeletedWidgetGuardsR128(unittest.TestCase):
 
     @unittest.skipUnless(HAS_PYSIDE6, "PySide6 not installed in headless sandbox")
     def test_nightingale_rose_layout_typo_and_prefill_do_not_crash(self):
-        from PySide6.QtWidgets import QApplication
-        from desktop.widgets.analysis_settings.advanced import NightingaleRoseSettings
+        from desktop.widgets.analysis_settings.advanced import RoseSettings
 
-        app = QApplication.instance() or QApplication([])
-        s = NightingaleRoseSettings()
+        s = RoseSettings()
         layout_w = s.build_layout()
         self.assertIsNone(getattr(s, "_dh_spin", None))
         self.assertIsNone(getattr(s, "_cb_center_total", None))

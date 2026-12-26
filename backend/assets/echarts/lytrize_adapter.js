@@ -2677,6 +2677,22 @@
       option.graphic = undefined;
       option.grid = undefined;
     }
+    // Keep emphasis.label.show explicitly in sync with label.show on every
+    // series that does not intentionally override hover label visibility (such
+    // as map hover tooltips). In Apache ECharts 5/6 (#20282), toggling
+    // label.show via setOption() merge leaves the prior emphasis.ignore cached
+    // on existing bar/line elements, making hovered data labels vanish after
+    // turning labels ON (or ghost-appear on hover after turning labels OFF).
+    if (Array.isArray(option.series)) {
+      option.series.forEach(function (s) {
+        if (!s || !s.label || typeof s.label.show !== "boolean") return;
+        if (s.emphasis && s.emphasis.disabled === true) return;
+        if (s.emphasis && s.emphasis.label && typeof s.emphasis.label.show === "boolean") return;
+        s.emphasis = Object.assign({}, s.emphasis, {
+          label: Object.assign({}, (s.emphasis && s.emphasis.label) || {}, {show: s.label.show})
+        });
+      });
+    }
     Object.keys(option).forEach(function (key) { if (option[key] === undefined) delete option[key]; });
     return option;
   }
