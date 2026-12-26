@@ -1,11 +1,11 @@
-"""Developer-configured OAuth app identifiers for Lytrize cloud connectors.
+"""OAuth app identifiers for Lytrize cloud connectors.
 
-End users NEVER see or enter API keys or Client IDs — they only click
+End users never enter API keys or Client IDs. They only click
 "Sign in with Google" or "Sign in with Microsoft".
 
-As the Lytrize developer, paste your one-time public app identifiers below
-before building the Linux .deb / Windows installer, OR set the matching
-environment variables during local development:
+Fill in the public app identifiers below before building the Linux .deb
+or Windows installer, or override them with environment variables during
+local development:
 
   - LYTRIZE_GOOGLE_CLIENT_ID
   - LYTRIZE_GOOGLE_CLIENT_SECRET
