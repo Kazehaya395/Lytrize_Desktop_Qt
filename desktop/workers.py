@@ -1085,17 +1085,30 @@ class ReportInputsWorker(QThread):
                                    if rebuilt else chart)
                     charts = out
 
-            if not has_live_data and kpis and active_slicers(slicers) and has_df:
+            if kpis and (has_df or data_model is not None):
                 try:
-                    kpi_slicers = slicers_for_kpi(slicers)
-                    if kpi_slicers:
-                        if data_model is not None:
-                            kpis = data_model.recompute_kpis_for_model(kpis, slicers)
-                        else:
-                            from services import kpi_service as kpi_svc
-                            kpis = kpi_svc.recompute_all(kpis, filter_frame(df, kpi_slicers))
+                    kpi_slicers = slicers_for_kpi(slicers) if active_slicers(slicers) else []
+                    if data_model is not None:
+                        kpis = data_model.recompute_kpis_for_model(kpis, slicers if kpi_slicers else [])
+                    elif has_df:
+                        from services import kpi_service as kpi_svc
+                        target_df = filter_frame(df, kpi_slicers) if kpi_slicers else df
+                        kpis = kpi_svc.recompute_all(kpis, target_df)
                 except Exception:
-                    log.debug("ReportInputsWorker: static KPI recompute skipped", exc_info=True)
+                    log.debug("ReportInputsWorker: KPI recompute skipped", exc_info=True)
+
+            story_cards = self._snapshot.get("story_cards")
+            if story_cards and (has_df or data_model is not None):
+                try:
+                    from services.story_dynamic_service import resolve_story_cards
+                    story_cards = resolve_story_cards(
+                        story_cards,
+                        df=df,
+                        data_model=data_model,
+                        semantic_catalog=self._snapshot.get("semantic_catalog"),
+                    )
+                except Exception:
+                    log.debug("ReportInputsWorker: story dynamic resolve skipped", exc_info=True)
 
             if self.isInterruptionRequested():
                 return
@@ -1141,6 +1154,7 @@ class ReportInputsWorker(QThread):
             self.ready.emit(self._token, {
                 "charts": charts,
                 "kpis": kpis,
+                "story_cards": story_cards,
                 "export_charts": export_charts,
                 "slicer_values": slicer_values,
                 "report_payload": report_payload,

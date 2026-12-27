@@ -116,7 +116,8 @@ body{font-family:Inter,'Noto Sans','Noto Emoji',sans-serif}
     const themeMode = String((model.display && model.display.theme_mode) || 'light').toLowerCase();
     if(chart && (renderer!==requested || activeThemeMode!==themeMode)){chart.dispose();chart=null;hasPainted=false;lastStructSig='';}
     if(!chart){const initOpts={renderer:requested};chart=echarts.init(root,null,initOpts);renderer=requested;activeThemeMode=themeMode;hasPainted=false;lastStructSig='';}
-    const nextSig = structSigOf(model);
+    const respTier = (w < 400 || h < 245 ? "c" : "f") + (w < 310 || h < 205 ? "t" : "") + (w < 235 || h < 165 ? "u" : "");
+    const nextSig = structSigOf(model) + "@@" + respTier;
     const canMerge = hasPainted && lastStructSig === nextSig;
     try{
       if(!canMerge && hasPainted){ chart.clear(); }

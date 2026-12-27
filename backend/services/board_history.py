@@ -207,6 +207,7 @@ def capture_board_snapshot(bridge: Any) -> dict[str, Any]:
         "pages": copy.deepcopy(pages_obj),
         "kpis": copy.deepcopy(bridge.get("kpis", []) or []),
         "slicers": copy.deepcopy(bridge.get("slicers", []) or []),
+        "story_cards": copy.deepcopy(bridge.get("story_cards", []) or []),
         "chart_notes": copy.deepcopy(bridge.get("chart_notes", {}) or {}),
         "charts": charts_snap,
     }
@@ -216,7 +217,7 @@ def is_geometry_only_delta(a: dict[str, Any], b: dict[str, Any]) -> bool:
     """Return True if *a* and *b* differ only in tile_geometry / page_geometry."""
     if not isinstance(a, dict) or not isinstance(b, dict):
         return False
-    for key in ("kpis", "slicers", "chart_notes"):
+    for key in ("kpis", "slicers", "story_cards", "chart_notes"):
         if a.get(key) != b.get(key):
             return False
     a_uids = [c.get("uid") for c in (a.get("charts") or [])]

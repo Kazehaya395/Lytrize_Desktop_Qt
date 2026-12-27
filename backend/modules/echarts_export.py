@@ -988,9 +988,9 @@ def _chart_image_config(override):
         return None, False
     image = override.get("image") or ""
     try:
-        opacity = max(0, min(100, int(override.get("opacity", 35)))) / 100
+        opacity = max(0, min(100, int(override.get("opacity", 100)))) / 100
     except (TypeError, ValueError):
-        opacity = 0.35
+        opacity = 1.0
     blend = str(override.get("blend", "normal"))
     return {
         "image": _optional_image_uri(image, "Card background") if image else "",
@@ -1038,8 +1038,8 @@ def _story_card_render(obj_id: str, props: dict, style_attr: str,
                        text_color: str, color_fn,
                        card_bg: str = "#ffffff") -> tuple[str, str, str]:
     """Build style_attr additions, data attributes, and inner HTML for a story card."""
-    title = str(props.get("title") or "").strip()
-    body = str(props.get("text") or "")
+    title = str(props.get("_resolved_title") if props.get("_resolved_title") is not None else (props.get("title") or "")).strip()
+    body = str(props.get("_resolved_text") if props.get("_resolved_text") is not None else (props.get("text") or ""))
     bg_color = str(props.get("bg_color") or "").strip()
     accent_color = str(props.get("accent_color") or "").strip()
     txt_color = str(props.get("text_color") or "").strip()
@@ -1079,7 +1079,7 @@ def _story_card_render(obj_id: str, props: dict, style_attr: str,
     except (TypeError, ValueError):
         title_size = 18
     try:
-        img_op = max(0, min(100, int(props.get("image_opacity", 85) if props.get("image_opacity") is not None else 85))) / 100.0
+        img_op = max(0, min(100, int(props.get("image_opacity", 100) if props.get("image_opacity") is not None else 100))) / 100.0
     except (TypeError, ValueError):
         img_op = 0.85
 
@@ -1128,18 +1128,31 @@ def _story_card_render(obj_id: str, props: dict, style_attr: str,
     fg_body = color_fn(txt_color, text_color) if has_custom_fg else text_color
     has_custom_title = bool(title_color and title_color.lower() != "auto")
     fg_title = color_fn(title_color, fg_body) if has_custom_title else fg_body
+    def _fstyle_css(code: str) -> str:
+        c = str(code or "").strip().lower()
+        if not c:
+            return ""
+        fw = "700" if "bold" in c else "400"
+        fs = "italic" if "italic" in c else "normal"
+        return f";font-weight:{fw};font-style:{fs}"
+
+    raw_ff = re.sub(r"[^A-Za-z0-9 _,-]", "", str(props.get("font_family") or "")).strip()
+    ff_css = f";font-family:'{escape(raw_ff)}',sans-serif" if raw_ff else ""
+    tfs_css = _fstyle_css(props.get("title_font_style") or "")
+    bfs_css = _fstyle_css(props.get("font_style") or "")
+
     text_fragments: list[str] = []
     if title:
         title_color_css = f";color:{escape(fg_title)}" if (has_custom_title or has_custom_fg) else ""
         text_fragments.append(
-            f'<div class="story-heading" style="font-size:{title_size}px{title_color_css}">'
+            f'<div class="story-heading" style="font-size:{title_size}px{title_color_css}{ff_css}{tfs_css}">'
             f'{escape(title)}</div>'
         )
     if body.strip():
         body_html = escape(body).replace("\n", "<br>")
         body_color_css = f";color:{escape(fg_body)}" if has_custom_fg else ""
         text_fragments.append(
-            f'<div class="story-body" style="font-size:{font_size}px{body_color_css}">'
+            f'<div class="story-body" style="font-size:{font_size}px{body_color_css}{ff_css}{bfs_css}">'
             f'{body_html}</div>'
         )
     content_html = (
@@ -1149,6 +1162,67 @@ def _story_card_render(obj_id: str, props: dict, style_attr: str,
         + '</div>'
     )
     parts.append(content_html)
+
+    # Hover tooltip (text with BG opacity OR Visual from Visual Lab)
+    tip = props.get("tooltip") if isinstance(props.get("tooltip"), dict) else None
+    if tip:
+        tip_mode = str(tip.get("mode") or "off").strip().lower()
+        if tip_mode in ("text", "chart"):
+            try:
+                tip_op = max(0, min(100, int(tip.get("bg_opacity", 92) if tip.get("bg_opacity") is not None else 92)))
+            except (TypeError, ValueError):
+                tip_op = 92
+            raw_tbg = str(tip.get("bg_color") or "").strip()
+            safe_tbg = _safe_color(raw_tbg, "") if raw_tbg.lower() not in ("", "auto", "transparent") else _safe_color(card_bg, "#1e293b")
+            if tip_op <= 0 or raw_tbg.lower() == "transparent":
+                tip_bg_css = "transparent"
+            elif tip_op < 100 and safe_tbg:
+                tip_bg_css = _hex_to_rgba(safe_tbg, tip_op / 100.0)
+            else:
+                tip_bg_css = safe_tbg or "#1e293b"
+            if tip_mode == "text":
+                raw_tip_txt = str(
+                    tip.get("_resolved_text")
+                    if tip.get("_resolved_text") is not None
+                    else (tip.get("text") or "")
+                ).strip()
+                if raw_tip_txt:
+                    tip_html = escape(raw_tip_txt).replace("\n", "<br>")
+                    tip_ff = re.sub(r"[^A-Za-z0-9 _,-]", "", str(tip.get("font_family") or "")).strip()
+                    tip_ff_css = f";font-family:'{escape(tip_ff)}',sans-serif" if tip_ff else ""
+                    tip_fs_css = _fstyle_css(tip.get("font_style") or "")
+                    try:
+                        tip_sz = max(9, min(36, int(tip.get("font_size") or 13)))
+                    except (TypeError, ValueError):
+                        tip_sz = 13
+                    parts.append(
+                        f'<div class="ly-story-tooltip ly-story-tooltip-text" '
+                        f'data-ly-tip-mode="text" '
+                        f'style="background:{escape(tip_bg_css)};color:{escape(text_color)};font-size:{tip_sz}px{tip_ff_css}{tip_fs_css}">'
+                        f'{tip_html}</div>'
+                    )
+                    extra_attrs += ' data-ly-has-tooltip="text"'
+            elif tip_mode == "chart":
+                c_uid = str(tip.get("chart_uid") or "").strip()
+                c_model = tip.get("_chart_model")
+                try:
+                    tw = max(240, min(900, int(tip.get("width") or 460)))
+                except (TypeError, ValueError):
+                    tw = 460
+                try:
+                    th = max(180, min(640, int(tip.get("height") or 300)))
+                except (TypeError, ValueError):
+                    th = 300
+                if c_uid and isinstance(c_model, dict):
+                    model_str = escape(json.dumps(c_model, ensure_ascii=False, separators=(",", ":")), quote=True)
+                    parts.append(
+                        f'<div class="ly-story-tooltip ly-story-tooltip-chart" '
+                        f'data-ly-tip-mode="chart" data-ly-tip-chart-uid="{escape(c_uid)}" '
+                        f'style="background:{escape(tip_bg_css)};width:{tw}px;height:{th}px">'
+                        f'<div class="ly-tip-chart" data-ly-tip-model="{model_str}"></div></div>'
+                    )
+                    extra_attrs += f' data-ly-has-tooltip="chart" data-ly-tip-chart="{escape(c_uid)}"'
+
     return style_attr, extra_attrs, "".join(parts)
 
 
@@ -2258,18 +2332,40 @@ window.__lytrizeApplyDashboardStyle=function(s,changed){
   document.querySelectorAll('.title-card .text-object').forEach(function(el){put(el,'color',s.ex_title_color||s.ex_text);put(el,'fontSize',Number(s.ex_title_size||28)+'px');put(el,'fontFamily',s.ex_title_font);var st=String(s.ex_title_style||'').toLowerCase();el.style.fontWeight=st.indexOf('bold')>=0?'700':'600';el.style.fontStyle=st.indexOf('italic')>=0?'italic':'normal';el.style.display='flex';el.style.flexDirection='column';el.style.alignItems='center';el.style.justifyContent='center';el.style.textAlign='center';el.style.lineHeight=titleGap>0?('calc(1em + '+titleGap+'px)'):'1';el.style.padding=titlePad+'px';});
   var changedSet=Object.create(null);(changed||[]).forEach(function(k){changedSet[k]=true;});
   var chartOverrideIds=Object.create(null);(s.ex_chart_image_override_ids||[]).forEach(function(id){chartOverrideIds[String(id)]=true;});
-  function cardImage(group,prefix){if(!boards.length)return; boards.forEach(function(board){var key=prefix+'_image',prop='--ly-'+group+'-tile-image';if(changedSet[key]){var uri=s[key]||'';board.style.setProperty(prop,uri?'url("'+uri+'")':'none');}key=prefix+'_image_opacity';if(changedSet[key])put(board,'--ly-'+group+'-tile-image-opacity',Number(s[key]||0)/100);key=prefix+'_blend';if(changedSet[key])put(board,'--ly-'+group+'-tile-image-blend',s[key]||'normal');key=prefix+'_image_fit';if(changedSet[key]){var rawFit=s[key]||(group==='title'?'stretch':'cover');var cssFit=rawFit==='stretch'?'100% 100%':(rawFit==='tile'?'auto':rawFit);put(board,'--ly-'+group+'-tile-image-fit',cssFit);put(board,'--ly-'+group+'-tile-image-repeat',rawFit==='tile'?'repeat':'no-repeat');}key=prefix+'_image_position';if(changedSet[key])put(board,'--ly-'+group+'-tile-image-position',String(s[key]||'center').replace(/-/g,' '));});}
+  function safeCssUrl(u){u=String(u||'').trim();if(!u)return 'none';var okData=/^data:image\\/(png|jpe?g|gif|webp|svg\\+xml);base64,[A-Za-z0-9+/=]+$/i.test(u);if(okData)return 'url("'+u+'")';if(/["'()\\\\;\\r\\n]/.test(u))return 'none';if(!/^(?:https?|file):\\/\\//i.test(u))return 'none';return 'url("'+u+'")';}
+  function cardImage(group,prefix){if(!boards.length)return; boards.forEach(function(board){var key=prefix+'_image',prop='--ly-'+group+'-tile-image';if(changedSet[key]){var uri=s[key]||'';board.style.setProperty(prop,safeCssUrl(uri));}key=prefix+'_image_opacity';if(changedSet[key])put(board,'--ly-'+group+'-tile-image-opacity',Number(s[key]||0)/100);key=prefix+'_blend';if(changedSet[key])put(board,'--ly-'+group+'-tile-image-blend',s[key]||'normal');key=prefix+'_image_fit';if(changedSet[key]){var rawFit=s[key]||(group==='title'?'stretch':'cover');var cssFit=rawFit==='stretch'?'100% 100%':(rawFit==='tile'?'auto':rawFit);put(board,'--ly-'+group+'-tile-image-fit',cssFit);put(board,'--ly-'+group+'-tile-image-repeat',rawFit==='tile'?'repeat':'no-repeat');}key=prefix+'_image_position';if(changedSet[key])put(board,'--ly-'+group+'-tile-image-position',String(s[key]||'center').replace(/-/g,' '));});}
   if(changedSet.ex_chart_image_overrides)document.querySelectorAll('.chart-card[data-ly-image-override]').forEach(function(el){var uid=String(el.getAttribute('data-uid')||'');if(chartOverrideIds[uid])return;['--tile-image','--tile-image-opacity','--tile-image-blend','--tile-image-fit','--tile-image-repeat','--tile-image-position'].forEach(function(key){el.style.removeProperty(key);});el.removeAttribute('data-ly-image-override');});
   cardImage('chart','ex_chart');cardImage('kpi','ex_kpi');cardImage('title','ex_title');
-  if(changedSet.ex_chart_image_overrides||changedSet.ex_chart_image_override_appearance){var target=String(s.ex_chart_image_target||''),override=s.ex_chart_image_override||{};if(chartOverrideIds[target])document.querySelectorAll('.chart-card[data-uid]').forEach(function(el){if(String(el.getAttribute('data-uid'))!==target)return;el.setAttribute('data-ly-image-override','true');if(changedSet.ex_chart_image_overrides){var uri=override.image||'';el.style.setProperty('--tile-image',uri?'url("'+uri+'")':'none');}put(el,'--tile-image-opacity',Number(override.opacity==null?35:override.opacity)/100);put(el,'--tile-image-blend',override.blend||'normal');put(el,'--tile-image-fit',override.fit==='tile'?'auto':(override.fit||'cover'));put(el,'--tile-image-repeat',override.fit==='tile'?'repeat':'no-repeat');put(el,'--tile-image-position',String(override.position||'center').replace(/-/g,' '));});}
+  if(changedSet.ex_chart_image_overrides||changedSet.ex_chart_image_override_appearance){var target=String(s.ex_chart_image_target||''),override=s.ex_chart_image_override||{};if(chartOverrideIds[target])document.querySelectorAll('.chart-card[data-uid]').forEach(function(el){if(String(el.getAttribute('data-uid'))!==target)return;el.setAttribute('data-ly-image-override','true');if(changedSet.ex_chart_image_overrides){var uri=override.image||'';el.style.setProperty('--tile-image',safeCssUrl(uri));}put(el,'--tile-image-opacity',Number(override.opacity==null?100:override.opacity)/100);put(el,'--tile-image-blend',override.blend||'normal');put(el,'--tile-image-fit',override.fit==='tile'?'auto':(override.fit||'cover'));put(el,'--tile-image-repeat',override.fit==='tile'?'repeat':'no-repeat');put(el,'--tile-image-position',String(override.position||'center').replace(/-/g,' '));});}
   document.querySelectorAll('.ly-bg-layer').forEach(function(bgLayer){
-    if(changedSet.ex_bg_image){var bgi=s.ex_bg_image||'';bgLayer.style.backgroundImage=bgi?('url("'+bgi+'")'):'none';}
+    if(changedSet.ex_bg_image){var bgi=s.ex_bg_image||'';bgLayer.style.backgroundImage=safeCssUrl(bgi);}
     if(changedSet.ex_bg_image_opacity)put(bgLayer,'opacity',Number(s.ex_bg_image_opacity||0)/100);
     if(changedSet.ex_bg_blend||changedSet.ex_bg_image_blend)put(bgLayer,'mixBlendMode',s.ex_bg_blend||'normal');
   });
   var banner=document.getElementById('ly-live-banner');if(banner){banner.hidden=!s.ex_meta;banner.style.display=s.ex_meta?'':'none';}
 };
 })();"""
+
+
+_SAFE_DATA_IMAGE_URI_RE = re.compile(
+    r"^data:image/(?:png|jpe?g|gif|webp|svg\+xml);base64,[A-Za-z0-9+/=]+$",
+    re.IGNORECASE,
+)
+
+
+def _safe_css_url(uri: str) -> str:
+    """Validate and wrap an image URI for safe CSS url('...') interpolation."""
+    raw = str(uri or "").strip()
+    if not raw:
+        return "none"
+    if _SAFE_DATA_IMAGE_URI_RE.match(raw):
+        return f"url('{raw}')"
+    if any(ch in raw for ch in ("'", '"', "(", ")", "\\", "\r", "\n", ";")):
+        return "none"
+    low = raw.lower()
+    if low.startswith(("https://", "http://", "file:///")):
+        return f"url('{raw}')"
+    return "none"
 
 
 # Print stylesheet: preserve the percentage-based multi-column dashboard canvas
@@ -2409,6 +2505,21 @@ def ensure_border_contrast(border, bg, *, minimum=1.35):
     return "#64748b"
 
 
+_SAFE_CSS_COLOR_RE = re.compile(
+    r"^(?:#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})"
+    r"|(?:rgba?|hsla?)\(\s*[0-9.%\s,/]+\s*\)"
+    r"|transparent)$"
+)
+
+
+def _safe_css_color(value, fallback=""):
+    """Validate a CSS color literal (hex, rgb/rgba, hsl/hsla, transparent) for <style> rules."""
+    if not isinstance(value, str):
+        return fallback
+    s = value.strip()
+    return s if s and _SAFE_CSS_COLOR_RE.fullmatch(s) else fallback
+
+
 def _safe_color(value, fallback):
     """Hex-colour sanitizer mirroring the inline one in board_to_html."""
     return value if isinstance(value, str) and re.fullmatch(
@@ -2537,6 +2648,7 @@ def _payload_distinct_values(report_payload, columns=None) -> dict:
 def _page_tiles(board, *, width, text_color, index_offset=0, page_id=None,
                 color=lambda v, fb: _safe_color(v, fb), live=False,
                 temporal_bounds=None, payload_values=None,
+                card_bg="#ffffff",
                 report_style=None):
     """Render one board's object list to tile markup.
 
@@ -2628,8 +2740,10 @@ def _page_tiles(board, *, width, text_color, index_offset=0, page_id=None,
                 _want_h = float(geom.get("h") or 0)
             except (TypeError, ValueError):
                 _want_h = 0.0
-            if _need_h > _want_h + 0.5:
+            if _want_h <= 0:
                 geom = dict(geom, h=_need_h)
+            elif _want_h < 28.0:
+                geom = dict(geom, h=28.0)
         style_attr = _tile_style_attr(geom, width, z_index)
         kpi_style = props.get("style") if isinstance(props.get("style"), dict) else {}
         kpi_value_color = _safe_color(kpi_style.get("value_color"), "")
@@ -2645,6 +2759,8 @@ def _page_tiles(board, *, width, text_color, index_offset=0, page_id=None,
         kpi_gap = kpi_style.get("gap")
         kpi_pad = kpi_style.get("pad")
         kpi_font = str(kpi_style.get("font_family") or "").strip()
+        kpi_val_fstyle = str(kpi_style.get("value_font_style") or "").strip().lower()
+        kpi_label_fstyle = str(kpi_style.get("label_font_style") or "").strip().lower()
 
         kpi_nostyle = ""
         if kpi_card_bg:
@@ -2779,6 +2895,10 @@ def _page_tiles(board, *, width, text_color, index_offset=0, page_id=None,
             fam = "'" + escape(kpi_font.replace("'", "").replace('"', "")) + "'"
             kv_css.append(f"font-family:{fam}")
             kv_flags += ' data-ly-nostyle-font="1"'
+        if kpi_val_fstyle:
+            kv_css.append(f"font-weight:{'700' if 'bold' in kpi_val_fstyle else '400'}")
+            kv_css.append(f"font-style:{'italic' if 'italic' in kpi_val_fstyle else 'normal'}")
+            kv_flags += ' data-ly-nostyle-fstyle="1"'
         value_attrs = (f' style="{";".join(kv_css)}"' if kv_css else "") + kv_flags
 
         kl_css, kl_flags = [], ""
@@ -2801,6 +2921,10 @@ def _page_tiles(board, *, width, text_color, index_offset=0, page_id=None,
         if kpi_font:
             fam = "'" + escape(kpi_font.replace("'", "").replace('"', "")) + "'"
             kl_css.append(f"font-family:{fam}")
+        if kpi_label_fstyle:
+            kl_css.append(f"font-weight:{'700' if 'bold' in kpi_label_fstyle else '400'}")
+            kl_css.append(f"font-style:{'italic' if 'italic' in kpi_label_fstyle else 'normal'}")
+            kl_flags += ' data-ly-nostyle-fstyle="1"'
             kl_flags += ' data-ly-nostyle-font="1"'
         label_attrs = (f' style="{";".join(kl_css)}"' if kl_css else "") + kl_flags
 
@@ -3256,7 +3380,7 @@ def _tab_ui(raw_style, board_style, board_background):
     height_css = f"{tab_h}px" if tab_h >= 24 else "auto"
 
     tab_image = _optional_image_uri(raw.get("ex_tab_image"), "tab background image")
-    tab_image_opacity = round(_int("ex_tab_image_opacity", 45, 0, 100) / 100.0, 3)
+    tab_image_opacity = round(_int("ex_tab_image_opacity", 100, 0, 100) / 100.0, 3)
 
     ui = {
         "style": style,
@@ -3311,12 +3435,16 @@ def _tabs_css(ui):
         "text-align:%(align)s;font-size:%(size)spx;"
         "transition:background-color .18s ease,color .18s ease,border-color .18s ease,box-shadow .18s ease,transform .18s ease;}"
         ".ly-tab-label{position:relative;z-index:1;display:block;width:100%%;text-align:%(align)s;}"
+        ".ly-tab.has-img{flex-direction:column;align-items:stretch;justify-content:space-between;padding:4px 6px;gap:2px;}"
+        ".ly-tab.has-img-top{flex-direction:column-reverse;}"
+        ".ly-tab-media{flex:1 1 auto;min-height:14px;width:100%%;background-size:contain;background-position:center;background-repeat:no-repeat;pointer-events:none;}"
+        ".ly-tab.has-img .ly-tab-label{flex:0 0 auto;width:100%%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;line-height:1.25;}"
     ) % ui
     img_css = ""
     if ui.get("image"):
         img_css = (
             '.ly-tab::before{content:"";position:absolute;inset:0;z-index:0;pointer-events:none;'
-            'background-image:url("%(image)s");background-size:cover;background-position:center;'
+            'background-image:url("%(image)s");background-size:contain;background-position:center;'
             'background-repeat:no-repeat;opacity:%(image_opacity)s;}'
         ) % ui
     if ui["style"] == "underline":
@@ -3372,7 +3500,17 @@ def _paged_boards_html(per_page, background_layer_css, *, raw_style, board_style
     get ``ly-page-<pid>``. Every page carries ``data-ly-page=<pid>``, which is
     what the tab JS and the print rules key off.
     """
-    ui = _tab_ui(raw_style, board_style, board_background)
+    has_any_page_themes = any(
+        isinstance(_pg.get("theme"), dict) and bool(_pg.get("theme"))
+        for _pg in per_page
+    )
+    # When per-page themes are present, do not emit a global .ly-tab::before
+    # background image from the active page's raw_style, or pages without an
+    # ex_tab_image key will inherit another page's tab image.
+    base_raw_style = dict(raw_style) if isinstance(raw_style, dict) else {}
+    if has_any_page_themes:
+        base_raw_style["ex_tab_image"] = ""
+    ui = _tab_ui(base_raw_style, board_style, board_background)
     css = _tabs_css(ui)
     # The shared background-layer rule targets #ly-bg-layer; every page gets its
     # own layer, so it is restyled onto the class form for the paged document.
@@ -3387,51 +3525,61 @@ def _paged_boards_html(per_page, background_layer_css, *, raw_style, board_style
         pid = escape(raw_pid)
         ptheme = _pg.get("theme") if isinstance(_pg.get("theme"), dict) else {}
         if ptheme:
-            p_acc = str(ptheme.get("ex_accent") or "").strip()
-            p_txt = str(ptheme.get("ex_tab_text") or "").strip()
-            p_atxt = str(ptheme.get("ex_tab_active_text") or "").strip()
-            p_abg = str(ptheme.get("ex_tab_active_bg") or p_acc).strip()
+            p_acc = _safe_css_color(ptheme.get("ex_accent"), "")
+            p_txt = _safe_css_color(ptheme.get("ex_tab_text"), "")
+            p_atxt = _safe_css_color(ptheme.get("ex_tab_active_text"), "")
+            p_abg = _safe_css_color(ptheme.get("ex_tab_active_bg") or p_acc, "")
             sel = f'#ly-tabs .ly-tab[data-ly-page="{pid}"]'
             if p_txt:
-                per_tab_css.append(f'{sel}{{color:{escape(p_txt)};}}')
+                per_tab_css.append(f'{sel}{{color:{p_txt};}}')
             if p_acc:
-                per_tab_css.append(f'{sel}:hover{{border-color:{escape(p_acc)};color:{escape(p_acc)};}}')
+                per_tab_css.append(f'{sel}:hover{{border-color:{p_acc};color:{p_acc};}}')
             on_rules = []
             if p_abg:
-                on_rules.append(f'border-color:{escape(p_abg)};')
+                on_rules.append(f'border-color:{p_abg};')
                 if ui.get("style") != "underline":
-                    on_rules.append(f'background:{escape(p_abg)};')
+                    on_rules.append(f'background:{p_abg};')
             if p_atxt:
-                on_rules.append(f'color:{escape(p_atxt)};')
+                on_rules.append(f'color:{p_atxt};')
             if on_rules:
                 per_tab_css.append(f'{sel}.on{{' + ''.join(on_rules) + '}')
-            if "ex_tab_image" in ptheme:
-                p_img = _optional_image_uri(ptheme.get("ex_tab_image"), "tab background image")
+            p_img = _optional_image_uri(ptheme.get("ex_tab_image"), "tab background image") if "ex_tab_image" in ptheme else ""
+            if p_img:
                 try:
-                    p_img_op = max(0, min(100, int(ptheme.get("ex_tab_image_opacity") if ptheme.get("ex_tab_image_opacity") is not None else 45))) / 100.0
+                    p_img_op = max(0, min(100, int(ptheme.get("ex_tab_image_opacity") if ptheme.get("ex_tab_image_opacity") is not None else 100))) / 100.0
                 except (TypeError, ValueError):
                     p_img_op = 0.45
-                if p_img:
-                    safe_p_img = p_img.replace('"', "").replace("'", "").replace(")", "")
-                    per_tab_css.append(
-                        f'{sel}::before{{content:"";position:absolute;inset:0;z-index:0;pointer-events:none;'
-                        f'background-image:url("{safe_p_img}");background-size:cover;'
-                        f'background-position:center;opacity:{round(p_img_op, 3)};}}'
-                    )
-                else:
-                    per_tab_css.append(f'{sel}::before{{background-image:none !important;opacity:0;}}')
+                safe_p_img = p_img.replace('"', "").replace("'", "").replace(")", "")
+                per_tab_css.append(
+                    f'{sel} .ly-tab-media{{background-image:url("{safe_p_img}");'
+                    f'background-size:contain;background-position:center;background-repeat:no-repeat;'
+                    f'opacity:{round(p_img_op, 3)};}}'
+                )
+            elif "ex_tab_image" in ptheme or has_any_page_themes:
+                per_tab_css.append(f'{sel}::before{{background-image:none !important;opacity:0;}}')
+        else:
+            p_img = ""
         raw_name = _pg.get("name")
+        is_blank_label = False
         if raw_name is None or str(raw_name) == "":
             label_html = escape("Page " + str(i + 1))
             aria_name = escape("Page " + str(i + 1))
         elif str(raw_name).strip() == "":
             label_html = "&nbsp;"
             aria_name = escape("Page " + str(i + 1))
+            is_blank_label = True
         else:
             label_html = escape(str(raw_name))
             aria_name = label_html
         on = " on" if i == 0 else ""
-        tabs.append(f'<button type="button" class="ly-tab{on}" role="tab" data-ly-page="{pid}" aria-label="{aria_name}" aria-selected="{"true" if i == 0 else "false"}"><span class="ly-tab-label">{label_html}</span></button>')
+        if p_img:
+            img_pos_cls = " has-img-top" if ui.get("valign") == "top" else " has-img-bottom"
+            inner = '<span class="ly-tab-media" aria-hidden="true"></span>'
+            if not is_blank_label:
+                inner += f'<span class="ly-tab-label">{label_html}</span>'
+            tabs.append(f'<button type="button" class="ly-tab has-img{img_pos_cls}{on}" role="tab" data-ly-page="{pid}" aria-label="{aria_name}" aria-selected="{"true" if i == 0 else "false"}">{inner}</button>')
+        else:
+            tabs.append(f'<button type="button" class="ly-tab{on}" role="tab" data-ly-page="{pid}" aria-label="{aria_name}" aria-selected="{"true" if i == 0 else "false"}"><span class="ly-tab-label">{label_html}</span></button>')
     if per_tab_css:
         css += "<style>" + "".join(per_tab_css) + "</style>"
     bar_html = f'<div id="ly-tabs" data-ly-tab-pos="{escape(ui["position"])}" role="tablist" aria-label="Report pages">{"".join(tabs)}</div>'
@@ -3545,13 +3693,13 @@ def board_to_html(document: dict = None, *, editor: bool = False,
             value) else fallback
 
     raw_style = dict(report_style or {})
-    _op = raw_style.get("ex_bg_image_opacity", 35)
+    _op = raw_style.get("ex_bg_image_opacity", 100)
     if _op is None:
-        _op = 35
+        _op = 100
     try:
         bg_opacity = max(0, min(100, int(_op))) / 100.0
     except (TypeError, ValueError):
-        bg_opacity = 0.35
+        bg_opacity = 1.0
     bg_blend = str(raw_style.get("ex_bg_blend", "normal") or "normal")
     if bg_blend not in {"normal", "multiply", "screen", "overlay", "soft-light",
                         "luminosity", "darken", "lighten"}:
@@ -3576,15 +3724,15 @@ def board_to_html(document: dict = None, *, editor: bool = False,
     for group in ("charts", "kpi", "title"):
         config = card_images.get(group) or {}
         image = config.get("image") or ""
-        opacity = config.get("opacity", style.get("card_image_opacity", 35))
+        opacity = config.get("opacity", style.get("card_image_opacity", 100))
         blend = str(config.get("blend", style.get("card_blend", "normal")))
         if not image and legacy_card_uri and group in card_image_groups:
-            image, opacity = legacy_card_uri, style.get("card_image_opacity", 35)
+            image, opacity = legacy_card_uri, style.get("card_image_opacity", 100)
             blend = str(style.get("card_blend", "normal"))
         try:
             opacity = max(0, min(100, int(opacity))) / 100
         except (TypeError, ValueError):
-            opacity = 0.35
+            opacity = 1.0
         if blend not in {"normal", "multiply", "screen", "overlay", "soft-light",
                          "luminosity", "darken", "lighten"}:
             blend = "normal"
@@ -3610,7 +3758,7 @@ def board_to_html(document: dict = None, *, editor: bool = False,
         config = prepared_card_images[group]
         # An image at zero opacity paints nothing; suppressing the URL keeps
         # its bytes out of the file entirely (same rule as the page layer).
-        image_value = (f"url('{config['image']}')"
+        image_value = (_safe_css_url(config["image"])
                        if config["image"] and config["opacity"] > 0 else "none")
         fit_value = ("100% 100%" if config["fit"] == "stretch"
                      else ("auto" if config["fit"] == "tile" else config["fit"]))
@@ -3646,7 +3794,7 @@ def board_to_html(document: dict = None, *, editor: bool = False,
     background_css = ""
     background_layer_css = (
         f"#ly-bg-layer{{content:'';position:absolute;inset:0;z-index:0;"
-        f"pointer-events:none;background-image:url('{bg_uri}');"
+        f"pointer-events:none;background-image:{_safe_css_url(bg_uri)};"
         f"background-size:cover;background-position:center;"
         f"opacity:{bg_opacity:.3f};mix-blend-mode:{bg_blend}}}"
         if has_bg_layer else "")
@@ -3917,7 +4065,7 @@ def board_to_html(document: dict = None, *, editor: bool = False,
 .chart-card{{--tile-image:var(--ly-chart-tile-image,none);--tile-image-opacity:var(--ly-chart-tile-image-opacity,0);--tile-image-blend:var(--ly-chart-tile-image-blend,normal);--tile-image-fit:var(--ly-chart-tile-image-fit,cover);--tile-image-repeat:var(--ly-chart-tile-image-repeat,no-repeat);--tile-image-position:var(--ly-chart-tile-image-position,center)}}.kpi-card{{--tile-image:var(--ly-kpi-tile-image,none);--tile-image-opacity:var(--ly-kpi-tile-image-opacity,0);--tile-image-blend:var(--ly-kpi-tile-image-blend,normal);--tile-image-fit:var(--ly-kpi-tile-image-fit,cover);--tile-image-repeat:var(--ly-kpi-tile-image-repeat,no-repeat);--tile-image-position:var(--ly-kpi-tile-image-position,center)}}.title-card{{--tile-image:var(--ly-title-tile-image,none);--tile-image-opacity:var(--ly-title-tile-image-opacity,0);--tile-image-blend:var(--ly-title-tile-image-blend,normal);--tile-image-fit:var(--ly-title-tile-image-fit,100% 100%);--tile-image-repeat:var(--ly-title-tile-image-repeat,no-repeat);--tile-image-position:var(--ly-title-tile-image-position,center)}}{title_transparent_css}
 .chart{{width:100%;height:100%;min-height:0}}.chart-card{{display:flex;flex-direction:column;padding:8px}}.chart-card.ly-map-card{{padding:10px}}.chart-card .chart{{flex:1;min-height:0}}.notes{{max-height:24%;overflow:auto;padding:4px 8px;font-size:12px;border:1px solid {notes_border_css};border-radius:6px;{notes_bg_css}}}
 .slicer,.text-object{{height:100%;width:100%;padding:14px;display:flex;flex-direction:column;justify-content:center;overflow:hidden;min-width:0;min-height:0}}.ly-range{{position:relative;--ly-range-h:24px;--ly-range-thumb:16px;height:var(--ly-range-h);display:block;margin:2px 0;flex:0 0 auto;min-height:var(--ly-range-h);width:100%;max-width:100%;box-sizing:border-box}}.ly-range-ends{{flex:0 0 auto}}.ly-range::before{{content:'';position:absolute;left:0;right:0;top:50%;height:3px;margin-top:-1.5px;border-radius:3px;background:rgba(148,163,184,.45)}}.ly-range-fill{{position:absolute;top:50%;height:4px;margin-top:-2px;border-radius:4px;background:var(--ly-range-accent,{accent});pointer-events:none}}.ly-range input[type=range]{{position:absolute;left:0;top:0;width:100%;height:var(--ly-range-h);margin:0;padding:0;border:0;min-height:0;box-sizing:border-box;background:transparent;-webkit-appearance:none;appearance:none;pointer-events:none}}.ly-range input[type=range]::-webkit-slider-runnable-track{{background:transparent;border:none;height:var(--ly-range-h)}}.ly-range input[type=range]::-moz-range-track{{background:transparent;border:none;height:var(--ly-range-h)}}.ly-range input[type=range]::-webkit-slider-thumb{{-webkit-appearance:none;appearance:none;pointer-events:auto;width:var(--ly-range-thumb);height:var(--ly-range-thumb);border-radius:50%;margin-top:calc((var(--ly-range-h) - var(--ly-range-thumb))/2);background:var(--ly-range-accent,{accent});border:2px solid #fff;box-shadow:0 1px 3px rgba(15,23,42,.35);cursor:grab}}.ly-range input[type=range]::-moz-range-thumb{{pointer-events:auto;width:var(--ly-range-thumb);height:var(--ly-range-thumb);border-radius:50%;background:var(--ly-range-accent,{accent});border:2px solid #fff;box-shadow:0 1px 3px rgba(15,23,42,.35);cursor:grab}}.ly-range input[type=range][data-ly-role=low]{{z-index:2}}.ly-range input[type=range][data-ly-role=high]{{z-index:3}}.ly-range-body{{flex-direction:column;align-items:stretch;overflow:visible;min-width:0;max-width:100%}}.ly-range-ends{{display:flex;gap:8px;margin:0 0 2px;flex:0 0 auto}}.ly-range-ends .ly-range-date{{flex:1 1 0;min-width:0;font:inherit;font-size:11px;font-variant-numeric:tabular-nums;padding:2px 5px;border-radius:5px;border:1px solid var(--ly-range-border,rgba(148,163,184,.55));background:var(--ly-range-box,transparent);color:inherit;text-align:center;box-sizing:border-box;height:22px}}.ly-range-ends .ly-range-date:focus{{outline:none;border-color:var(--ly-range-accent,#6163df)}}.ly-range-ends .ly-range-date.ly-range-date-tight{{padding:2px 2px;font-size:10px}}.ly-range-ends .ly-range-date.ly-range-date-tight::-webkit-calendar-picker-indicator{{display:none}}.ly-range-dates{{display:none}}.kpi{{height:100%;width:100%;padding:5px;row-gap:0;display:flex;flex-direction:column;justify-content:flex-start;overflow:hidden;min-width:0;min-height:0}}.title-card .text-object{{padding:{_t_pad}px;font-weight:600;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;line-height:{title_line_height}}}.timestamp-card{{display:flex;align-items:center;justify-content:center}}.ly-timestamp{{width:100%;height:100%;display:flex;align-items:center;justify-content:center;text-align:center;font-variant-numeric:tabular-nums;letter-spacing:.01em;opacity:.92;padding:4px 10px;box-sizing:border-box}}
-.kpi strong{{font-size:clamp(20px,4vw,52px);color:{accent};overflow-wrap:anywhere}}.slicer{{justify-content:flex-start;padding:10px 12px}}.slicer-head{{display:flex;align-items:center;justify-content:space-between;gap:6px;flex:0 0 auto;min-width:0}}.slicer-title{{display:block;flex:1 1 auto;min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}.slicer-clear{{appearance:none;border:none;background:rgba(148,163,184,.18);color:inherit;border-radius:4px;width:20px;height:20px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;font-size:12px;line-height:1;padding:0;flex:0 0 auto;opacity:.75;transition:opacity .15s,background-color .15s}}.slicer-clear:hover{{opacity:1;background:rgba(148,163,184,.34)}}body.ly-editing .slicer-clear{{display:none}}.slicer-body{{display:flex;flex:1 1 auto;min-height:0;min-width:0;margin-top:6px;overflow:auto}}.slicer-select{{display:block;width:100%;min-width:0;min-height:30px;max-height:100%;border:1px solid {border};border-radius:5px;padding:5px 8px;background:transparent;color:inherit;font:inherit;color-scheme:{"light" if _hex_luminance(page_bg) > 0.5 else "dark"}}}.slicer-select option{{background:{card_bg};color:{text_color}}}.slicer-select[multiple]{{height:100%;overflow:auto}}.ly-static-status{{position:fixed;left:8px;bottom:8px;z-index:50;padding:4px 8px;border-radius:4px;background:{card_bg};color:{text_color};font-size:11px;opacity:.8}}.image{{display:block;width:100%;height:100%}}.story-card{{display:flex;flex-direction:column;overflow:hidden}}.story-card .story-bg{{position:absolute;inset:0;width:100%;height:100%;z-index:0;pointer-events:none}}.story-card .story-scrim{{position:absolute;inset:0;z-index:0;pointer-events:none}}.story-card .story-content{{position:relative;z-index:1;width:100%;height:100%;display:flex;flex-direction:column;gap:6px;overflow:auto;min-width:0;min-height:0;box-sizing:border-box}}.story-card .story-heading{{font-weight:700;line-height:1.25;word-break:break-word}}.story-card .story-body{{line-height:1.45;word-break:break-word;opacity:.94}}</style>
+.kpi strong{{font-size:clamp(20px,4vw,52px);color:{accent};overflow-wrap:anywhere}}.slicer{{justify-content:flex-start;padding:10px 12px}}.slicer-head{{display:flex;align-items:center;justify-content:space-between;gap:6px;flex:0 0 auto;min-width:0}}.slicer-title{{display:block;flex:1 1 auto;min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}.slicer-clear{{appearance:none;border:none;background:rgba(148,163,184,.18);color:inherit;border-radius:4px;width:20px;height:20px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;font-size:12px;line-height:1;padding:0;flex:0 0 auto;opacity:.75;transition:opacity .15s,background-color .15s}}.slicer-clear:hover{{opacity:1;background:rgba(148,163,184,.34)}}body.ly-editing .slicer-clear{{display:none}}.slicer-body{{display:flex;flex:1 1 auto;min-height:0;min-width:0;margin-top:6px;overflow:auto}}.slicer-select{{display:block;width:100%;min-width:0;min-height:30px;max-height:100%;border:1px solid {border};border-radius:5px;padding:5px 8px;background:transparent;color:inherit;font:inherit;color-scheme:{"light" if _hex_luminance(page_bg) > 0.5 else "dark"}}}.slicer-select option{{background:{card_bg};color:{text_color}}}.slicer-select[multiple]{{height:100%;overflow:auto}}.ly-static-status{{position:fixed;left:8px;bottom:8px;z-index:50;padding:4px 8px;border-radius:4px;background:{card_bg};color:{text_color};font-size:11px;opacity:.8}}.image{{display:block;width:100%;height:100%}}.story-card{{display:flex;flex-direction:column;overflow:hidden}}.story-card .story-bg{{position:absolute;inset:0;width:100%;height:100%;z-index:0;pointer-events:none}}.story-card .story-scrim{{position:absolute;inset:0;z-index:0;pointer-events:none}}.story-card .story-content{{position:relative;z-index:1;width:100%;height:100%;display:flex;flex-direction:column;gap:6px;overflow:auto;min-width:0;min-height:0;box-sizing:border-box}}.story-card .story-heading{{font-weight:700;line-height:1.25;word-break:break-word}}.story-card .story-body{{line-height:1.45;word-break:break-word;opacity:.94}}.ly-story-tooltip{{display:none}}.ly-story-tooltip-portal{{position:fixed;z-index:99990;max-width:min(520px,92vw);max-height:80vh;overflow:auto;border-radius:10px;border:1px solid rgba(148,163,184,.35);box-shadow:0 12px 32px rgba(15,23,42,.32);backdrop-filter:blur(8px);padding:10px 14px;font-size:13px;line-height:1.45;pointer-events:auto;opacity:0;transition:opacity 140ms ease}}.ly-story-tooltip-portal.open{{opacity:1}}.ly-story-tooltip-portal.ly-story-tooltip-chart{{padding:8px;max-width:94vw;overflow:hidden}}.ly-story-tooltip-portal .ly-tip-chart{{width:100%;height:100%;min-width:220px;min-height:160px}}</style>
 {f'<style>{editor_css_block}</style>' if editor_css_block else ''}{mapgl_css}<style>.kpi-sparkline{{display:block;width:100%;max-width:100%;height:32px;margin-top:5px;overflow:visible}}.kpi-delta{{font-size:13px;font-weight:700}}.kpi-delta.up{{color:#059669}}.kpi-delta.down{{color:#dc2626}}html[style*="--ly-kpi-up"] .kpi-delta.up{{color:var(--ly-kpi-up)}}html[style*="--ly-kpi-down"] .kpi-delta.down{{color:var(--ly-kpi-down)}}.slicer-search{{width:100%;box-sizing:border-box;padding:5px 8px;border:1px solid {border};border-radius:6px;background:transparent;color:inherit;outline:none}}.slicer-search:focus{{border-color:{accent};box-shadow:0 0 0 2px rgba(99,102,241,0.22)}}input[type="range"]:focus-visible{{outline:2px solid {accent};outline-offset:2px}}.slicer-list{{display:flex;flex-direction:column;gap:4px;overflow:auto;width:100%}}.slicer-list.slicer-list-horizontal{{flex-direction:row;flex-wrap:wrap;column-gap:12px;row-gap:4px;align-content:flex-start}}.slicer-list.slicer-list-horizontal label{{white-space:nowrap;flex:0 0 auto}}.slicer-list label{{display:flex;gap:7px;align-items:center;min-height:24px;cursor:pointer}}.slicer-list input{{accent-color:{accent}}}</style><style>{_CARD_RESPONSIVE_CSS}</style><style>{print_css}</style></head>
 <body{body_class}>{body_boards}
 {live_banner}<template id="open-source-notices"><pre>{escape(notices)}</pre></template>
@@ -3926,4 +4074,74 @@ def board_to_html(document: dict = None, *, editor: bool = False,
 {data_block}<script type="application/json" id="chart-models">{model_json}</script>
 {chart_runtime_script}
 {meta_block}{live_script}{style_patch_script}{print_script}
+<script>(function(){{
+var activePortal=null,activeCard=null,hideTimer=null;
+function closePortal(){{
+  if(hideTimer){{clearTimeout(hideTimer);hideTimer=null;}}
+  if(activePortal){{
+    var ch=activePortal.querySelector('.ly-tip-chart');
+    if(ch&&window.echarts){{try{{var inst=echarts.getInstanceByDom(ch);if(inst)inst.dispose();}}catch(e){{}}}}
+    if(activePortal.parentNode)activePortal.parentNode.removeChild(activePortal);
+  }}
+  activePortal=null;activeCard=null;
+}}
+function scheduleClose(){{
+  if(hideTimer)clearTimeout(hideTimer);
+  hideTimer=setTimeout(closePortal,180);
+}}
+function positionPortal(card,portal){{
+  var r=card.getBoundingClientRect();
+  var vw=window.innerWidth||1200,vh=window.innerHeight||800;
+  var pw=portal.offsetWidth||320,ph=portal.offsetHeight||120;
+  var left=r.right+10;
+  if(left+pw>vw-10)left=r.left-pw-10;
+  if(left<10)left=Math.max(10,Math.min(vw-pw-10,r.left));
+  var top=r.top;
+  if(top+ph>vh-10)top=Math.max(10,vh-ph-10);
+  portal.style.left=Math.round(left)+'px';
+  portal.style.top=Math.round(top)+'px';
+}}
+function openFor(card){{
+  if(hideTimer){{clearTimeout(hideTimer);hideTimer=null;}}
+  if(activeCard===card&&activePortal)return;
+  var tpl=card.querySelector('.ly-story-tooltip');
+  if(!tpl)return;
+  closePortal();
+  var portal=tpl.cloneNode(true);
+  portal.classList.remove('ly-story-tooltip');
+  portal.classList.add('ly-story-tooltip-portal');
+  portal.style.display='block';
+  document.body.appendChild(portal);
+  positionPortal(card,portal);
+  requestAnimationFrame(function(){{portal.classList.add('open');}});
+  portal.addEventListener('mouseenter',function(){{if(hideTimer){{clearTimeout(hideTimer);hideTimer=null;}}}});
+  portal.addEventListener('mouseleave',scheduleClose);
+  var chartEl=portal.querySelector('.ly-tip-chart[data-ly-tip-model]');
+  if(chartEl&&window.echarts){{
+    try{{
+      var model=JSON.parse(chartEl.getAttribute('data-ly-tip-model')||'{{}}');
+      var opt=(window.LytrizeEChartsAdapter&&window.LytrizeEChartsAdapter.toOption)
+        ?window.LytrizeEChartsAdapter.toOption(model)
+        :(model&&model.option?model.option:null);
+      if(opt){{
+        var inst=echarts.init(chartEl);
+        inst.setOption(opt,true);
+        setTimeout(function(){{try{{inst.resize();}}catch(e){{}}}},40);
+      }}
+    }}catch(e){{}}
+  }}
+  activePortal=portal;activeCard=card;
+}}
+function bindAll(){{
+  document.querySelectorAll('.story-card[data-ly-has-tooltip]').forEach(function(card){{
+    if(card.__lyTipBound)return;
+    card.__lyTipBound=true;
+    card.addEventListener('mouseenter',function(){{openFor(card);}});
+    card.addEventListener('mouseleave',scheduleClose);
+  }});
+}}
+window.__lytrizeBindStoryTooltips=bindAll;
+if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',bindAll);
+else bindAll();
+}})();</script>
 {editor_script}</body></html>'''

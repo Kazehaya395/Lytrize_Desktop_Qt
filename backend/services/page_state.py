@@ -374,7 +374,16 @@ def _informationless(st: dict) -> bool:
     return True
 
 
-def apply_to_bridge(set_fn, state_raw) -> dict:
+_FALLBACK_THEME_DEFAULTS: dict[str, object] = {
+    "ex_bg_image_opacity": 100,
+    "ex_bg_blend": "normal",
+    "ex_not_bg_opacity": 100,
+    "ex_tab_image_opacity": 100,
+    "ex_chart_themes": {},
+}
+
+
+def apply_to_bridge(set_fn, state_raw, *, theme_defaults: Optional[dict] = None) -> dict:
     """Push a persisted page state into the live bridge.
 
     ``set_fn`` is ``bridge.set``. The mirrored maps are written first so a
@@ -413,11 +422,20 @@ def apply_to_bridge(set_fn, state_raw) -> dict:
     else:
         set_fn("slicers", list(st["page_slicers"].get(GLOBAL_SLICER_KEY, []))
                          + list(st["page_slicers"].get(pid, [])))
+    has_any_page_themes = any(
+        isinstance(blob, dict) and bool(blob)
+        for blob in (st.get("page_themes") or {}).values()
+    )
     theme = st["page_themes"].get(pid) or {}
-    if isinstance(theme, dict) and theme:
-        for k, v in theme.items():
-            if k in _PAGE_THEME_KEY_SET:
-                set_fn(k, copy.deepcopy(v))
+    if has_any_page_themes:
+        dmap = theme_defaults if isinstance(theme_defaults, dict) else {}
+        for k in PAGE_THEME_KEYS:
+            if isinstance(theme, dict) and k in theme:
+                set_fn(k, copy.deepcopy(theme[k]))
+            elif k in dmap:
+                set_fn(k, copy.deepcopy(dmap[k]))
+            else:
+                set_fn(k, copy.deepcopy(_FALLBACK_THEME_DEFAULTS.get(k, "")))
     return st
 
 

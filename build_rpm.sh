@@ -9,8 +9,14 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 
 APP=lytrize
-PKG_NAME="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["name"])')"
-VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+RPM_PAYLOAD="${RPM_PAYLOAD:-w9.xzdio}"
+if ! command -v "$PYTHON_BIN" &>/dev/null; then
+    echo "ERROR: '$PYTHON_BIN' not found. Set PYTHON_BIN=python3.14 (or 3.11-3.14) and re-run." >&2
+    exit 1
+fi
+PKG_NAME="$("$PYTHON_BIN" -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["name"])')"
+VERSION="$("$PYTHON_BIN" -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
 if [ -z "$PKG_NAME" ] || [ -z "$VERSION" ]; then
     echo "ERROR: Could not read name/version from pyproject.toml" >&2
     exit 1
@@ -29,12 +35,14 @@ FINAL_RPM="build/${PKG_NAME}-${VERSION}-${RELEASE}.${ARCH}.rpm"
 
 echo "======================================"
 echo "  ${PKG_NAME} .rpm builder  v${VERSION}"
+echo "  Python  : $PYTHON_BIN ($("$PYTHON_BIN" --version 2>&1))"
+echo "  Compress: $RPM_PAYLOAD"
 echo "  Arch    : $ARCH"
 echo "  Output  : $SCRIPT_DIR/$FINAL_RPM"
 echo "======================================"
 echo ""
 
-for tool in python3 rpmbuild; do
+for tool in "$PYTHON_BIN" rpmbuild; do
     if ! command -v "$tool" &>/dev/null; then
         case "$tool" in
             rpmbuild)
@@ -50,9 +58,10 @@ done
 
 # ── [1/7] Clean ───────────────────────────────────────────────────────────────
 echo "[1/7] Cleaning old build..."
-mkdir -p "$SCRIPT_DIR/build" "$STAGING/opt/$APP" "$STAGING/usr/local/bin" "$STAGING/usr/share/applications"
-rm -f "$SCRIPT_DIR/$FINAL_RPM" \
+mkdir -p "$SCRIPT_DIR/build" \
+         "$STAGING/opt/$APP" "$STAGING/usr/local/bin" "$STAGING/usr/share/applications" \
          "$RPMBUILD_ROOT/"{BUILD,RPMS,SOURCES,SPECS,SRPMS,BUILDROOT}
+rm -f "$SCRIPT_DIR/$FINAL_RPM"
 
 # ── [2/7] Copy Qt app files ───────────────────────────────────────────────────
 echo "[2/7] Copying Qt app files..."
@@ -96,12 +105,12 @@ fi
 
 # ── [3/7] Create virtual environment ─────────────────────────────────────────
 echo "[3/7] Creating virtual environment..."
-python3 -m venv "$VENV"
+"$PYTHON_BIN" -m venv "$VENV"
 
 # ── [4/7] Install Qt dependencies ────────────────────────────────────────────
 echo "[4/7] Installing Qt dependencies..."
-"$VENV/bin/pip" install --upgrade pip setuptools wheel --quiet
-"$VENV/bin/pip" install --timeout 60 --only-binary=pyarrow,polars,duckdb,fastexcel -r "$SCRIPT_DIR/requirements.txt" --quiet
+"$VENV/bin/pip" install --upgrade pip setuptools wheel
+"$VENV/bin/pip" install --timeout 120 --prefer-binary --only-binary=pyarrow,polars,duckdb,fastexcel,connectorx,pandas,numpy -r "$SCRIPT_DIR/requirements.txt"
 
 # ── [5/7] Patch venv shebangs ─────────────────────────────────────────────────
 echo "[5/7] Patching venv shebangs..."
@@ -111,7 +120,7 @@ find "$VENV/bin" -maxdepth 1 -type f | while read -r f; do
         sed -i "1s|#!${VENV_ABS}/bin/python[0-9.]*|#!/opt/lytrize/venv/bin/python3|g" "$f"
     fi
 done
-PYDIR="$(dirname "$(readlink -f "$(which python3)")")"
+PYDIR="$(dirname "$(readlink -f "$(command -v "$PYTHON_BIN")")")"
 sed -i "s|^home = .*|home = $PYDIR|" "$VENV/pyvenv.cfg" 2>/dev/null || true
 
 # ── [6/7] Slim venv ───────────────────────────────────────────────────────────
@@ -139,8 +148,8 @@ cp "$SPEC" "$RPMBUILD_ROOT/SPECS/lytrize.spec"
 # Suppresses rpaths check for bundled venv .so files
 export QA_RPATHS=$(( 0x0001|0x0002|0x0010 ))
 
-PY_MINOR="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
-PY_NEXT="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor + 1}")')"
+PY_MINOR="$("$PYTHON_BIN" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+PY_NEXT="$("$PYTHON_BIN" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor + 1}")')"
 
 rpmbuild -bb \
     --define "_topdir        $RPMBUILD_ROOT" \
@@ -150,6 +159,8 @@ rpmbuild -bb \
     --define "app_version    $VERSION" \
     --define "py_minor       $PY_MINOR" \
     --define "py_next        $PY_NEXT" \
+    --define "_binary_payload $RPM_PAYLOAD" \
+    --define "_source_payload $RPM_PAYLOAD" \
     --define "__brp_check_rpaths %{nil}" \
     --define "_build_name_fmt %%{NAME}-%%{VERSION}-%%{RELEASE}.%%{ARCH}.rpm" \
     "$RPMBUILD_ROOT/SPECS/lytrize.spec"

@@ -53,7 +53,7 @@ from pathlib import Path
 from typing import Optional
 
 from PySide6.QtCore import QEvent, QObject, QRunnable, QThreadPool, QTimer, Qt, QUrl, Signal, Slot
-from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QLabel, QStackedWidget, QVBoxLayout, QWidget
 
 
 log = logging.getLogger(__name__)
@@ -100,7 +100,8 @@ def _js_string(text: str) -> str:
 _DATA_FILE = "lytrize-live-data.json"
 _WRITTEN_PAYLOAD = {"digest": "", "size": 0}
 _WRITE_LOCK = threading.Lock()
-_MAX_CACHED_HTML_FILES = 4
+_MAX_CACHED_HTML_FILES = 10
+_MAX_PAGE_SLOTS = 6
 
 
 def _prune_old_report_files(keep_path: Path) -> None:
@@ -118,18 +119,20 @@ def _prune_old_report_files(keep_path: Path) -> None:
 
 
 class _ReportWriteSignals(QObject):
-    # html, local path, payload digest ("" when nothing was written) -- the
-    # error case is an empty path, exactly as before.
-    written = Signal(str, str, str)
+    # page_id, html, local path, payload digest ("" when nothing was written)
+    # -- the error case is an empty path, exactly as before.
+    written = Signal(str, str, str, str)
 
 
 class _ReportWriteTask(QRunnable):
     """Write a rendered report away from the Qt UI thread."""
 
     def __init__(self, html: str, payload_text: str,
-                 signals: _ReportWriteSignals) -> None:
+                 signals: _ReportWriteSignals,
+                 page_id: str = "overview") -> None:
         """Initialize the instance and its state."""
         super().__init__()
+        self.page_id = str(page_id or "overview")
         self.html = html
         self.payload_text = payload_text or ""
         self.payload_digest = ""
@@ -177,13 +180,13 @@ class _ReportWriteTask(QRunnable):
                     except OSError:
                         pass
             try:
-                self.signals.written.emit(self.html, str(path),
+                self.signals.written.emit(self.page_id, self.html, str(path),
                                           self.payload_digest)
             except RuntimeError:
                 pass
         except OSError as exc:
             try:
-                self.signals.written.emit(self.html, "", str(exc))
+                self.signals.written.emit(self.page_id, self.html, "", str(exc))
             except RuntimeError:
                 pass
 
@@ -261,8 +264,45 @@ class _ReportBridge(QObject):
         self.editing_ready.emit()
 
 
+class _CanvasPageSlot:
+    """One keep-alive QWebEngineView + QWebChannel bridge for a dashboard page."""
+
+    __slots__ = (
+        "page_id",
+        "view",
+        "bridge",
+        "channel",
+        "last_html_digest",
+        "loading",
+        "pending_edit_mode",
+        "pending_payload_name",
+        "pending_payload_digest",
+        "pending_reveal",
+        "render_crash_reloads",
+    )
+
+    def __init__(self, page_id: str, view, bridge: _ReportBridge, channel) -> None:
+        self.page_id = str(page_id or "overview")
+        self.view = view
+        self.bridge = bridge
+        self.channel = channel
+        self.last_html_digest = ""
+        self.loading = False
+        self.pending_edit_mode: Optional[bool] = None
+        self.pending_payload_name = ""
+        self.pending_payload_digest = ""
+        self.pending_reveal = ""
+        self.render_crash_reloads = 0
+
+
 class ReportCanvas(QWidget):
     """The dashboard surface: the exported report, live and editable in place.
+
+    Keeps a bounded LRU stack of live per-page QWebEngineView slots so switching
+    between already-loaded pages is an instant widget flip (< 5 ms) instead of
+    tearing down Chromium, re-parsing ECharts, and re-decoding GIFs/images.
+    Hidden page views are frozen via QWebEnginePage.LifecycleState.Frozen so
+    background GIFs and animations use zero CPU.
 
     Emits ``geometry_changed``/``notes_changed``/``action_requested``/
     ``slicer_changed`` for the page to act on; it never stores anything itself.
@@ -282,77 +322,37 @@ class ReportCanvas(QWidget):
         self._editing = True
         self._pending_edit_mode: Optional[bool] = None
         self._last_html: Optional[str] = None
+        self._last_html_digest: str = ""
         self._loading = False
         self._pending_payload_name = ""
         self._pending_payload_digest = ""
+        self._pending_reveal = ""
+        self._active_page_id: str = "overview"
+        self._max_page_slots: int = _MAX_PAGE_SLOTS
+        self._page_slots: dict[str, _CanvasPageSlot] = {}
+        self._stack: Optional[QStackedWidget] = None
+        self._webengine_available: bool = False
         self._write_signals = _ReportWriteSignals(self)
         self._write_signals.written.connect(self._on_report_written)
 
         self._bridge = _ReportBridge(self)
-        self._bridge.geometry_changed.connect(self.geometry_changed)
-        self._bridge.notes_changed.connect(self.notes_changed)
-        self._bridge.action_requested.connect(self.action_requested)
-        # Forwarded like the rest, in the same place: the bridge is wired to
-        # the widget here once, and the page connects to the widget. Without
-        # this line a slicer click reached the bridge and died there.
-        self._bridge.slicer_changed.connect(self.slicer_changed)
-        self._bridge.history_requested.connect(self.history_requested)
-
         self._view = None
+        self._channel = None
         self._fallback: Optional[QLabel] = None
         try:
-            from PySide6.QtWebChannel import QWebChannel
-            from PySide6.QtWebEngineCore import QWebEngineSettings
-            from PySide6.QtWebEngineWidgets import QWebEngineView
+            from PySide6.QtWebChannel import QWebChannel  # noqa: F401
+            from PySide6.QtWebEngineCore import QWebEngineSettings  # noqa: F401
+            from PySide6.QtWebEngineWidgets import QWebEngineView  # noqa: F401
 
-            self._view = QWebEngineView(self)
-            self._view.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
-            self._view.settings().setAttribute(
-                QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls,
-                False,
-            )
-            # The interactive dataset is fetched from a sibling file next to
-            # the document (see _attach_payload). A file:// page cannot read a
-            # sibling file:// URL without this, and the failure mode is a board
-            # that renders perfectly and never reacts to anything. Still no
-            # network: local files only, and the CSP allows connect to nothing.
-            self._view.settings().setAttribute(
-                QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls,
-                True,
-            )
-            # Explicitly enable GPU-backed 2D Canvas & WebGL when hardware acceleration is active
-            # so ECharts canvas rendering offloads cleanly on Intel/AMD/NVIDIA iGPUs & dGPUs.
-            try:
-                from desktop.gpu_bootstrap import get_gpu_diagnostics
-                hw_on = get_gpu_diagnostics().get("effective_mode", "gpu") != "software"
-                self._view.settings().setAttribute(
-                    QWebEngineSettings.WebAttribute.Accelerated2dCanvasEnabled,
-                    hw_on,
-                )
-                self._view.settings().setAttribute(
-                    QWebEngineSettings.WebAttribute.WebGLEnabled,
-                    True,
-                )
-            except Exception:
-                pass
-            # Dashboard charts and map boundaries are bundled local assets;
-            # the report canvas does not need network access.
-            self._channel = QWebChannel(self._view.page())
-            self._channel.registerObject("bridge", self._bridge)
-            self._view.page().setWebChannel(self._channel)
-            self._view.loadFinished.connect(self._on_load_finished)
-            self._view.renderProcessTerminated.connect(self._on_render_process_terminated)
-            self._view.installEventFilter(self)
-            for _child in self._view.findChildren(QObject):
-                try:
-                    _child.installEventFilter(self)
-                except Exception:
-                    pass
-            self._layout.addWidget(self._view)
+            self._webengine_available = True
+            self._stack = QStackedWidget(self)
+            self._layout.addWidget(self._stack)
+            slot = self._create_slot(self._active_page_id)
+            self._page_slots[self._active_page_id] = slot
+            self._stack.addWidget(slot.view)
+            self._stack.setCurrentWidget(slot.view)
+            self._bind_active_slot(slot)
         except ImportError:
-            # Same degradation as PlotlyWebView: the app still runs, it just
-            # says plainly why the canvas is empty instead of showing a
-            # silently blank pane.
             log.info("QWebEngine not available; report canvas disabled")
             self._fallback = QLabel(
                 "The live dashboard preview needs QtWebEngine, which this "
@@ -362,6 +362,196 @@ class ReportCanvas(QWidget):
             self._fallback.setWordWrap(True)
             self._fallback.setProperty("class", "faint")
             self._layout.addWidget(self._fallback)
+
+    def _create_slot(self, page_id: str) -> _CanvasPageSlot:
+        """Create a dedicated QWebEngineView + QWebChannel bridge for *page_id*."""
+        from PySide6.QtWebChannel import QWebChannel
+        from PySide6.QtWebEngineCore import QWebEngineSettings
+        from PySide6.QtWebEngineWidgets import QWebEngineView
+
+        pid = str(page_id or "overview")
+        view = QWebEngineView(self._stack or self)
+        view.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
+        view.settings().setAttribute(
+            QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls,
+            False,
+        )
+        view.settings().setAttribute(
+            QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls,
+            True,
+        )
+        try:
+            from desktop.gpu_bootstrap import get_gpu_diagnostics
+            hw_on = get_gpu_diagnostics().get("effective_mode", "gpu") != "software"
+            view.settings().setAttribute(
+                QWebEngineSettings.WebAttribute.Accelerated2dCanvasEnabled,
+                hw_on,
+            )
+            view.settings().setAttribute(
+                QWebEngineSettings.WebAttribute.WebGLEnabled,
+                True,
+            )
+        except Exception:
+            pass
+        bridge = _ReportBridge(self)
+        bridge.geometry_changed.connect(
+            lambda uid, geom, p=pid: self._forward_if_active(p, self.geometry_changed, uid, geom))
+        bridge.notes_changed.connect(
+            lambda uid, text, p=pid: self._forward_if_active(p, self.notes_changed, uid, text))
+        bridge.action_requested.connect(
+            lambda uid, action, p=pid: self._forward_if_active(p, self.action_requested, uid, action))
+        bridge.slicer_changed.connect(
+            lambda idx, payload, p=pid: self._forward_if_active(p, self.slicer_changed, idx, payload))
+        bridge.history_requested.connect(
+            lambda kind, p=pid: self._forward_if_active(p, self.history_requested, kind))
+
+        channel = QWebChannel(view.page())
+        channel.registerObject("bridge", bridge)
+        view.page().setWebChannel(channel)
+        view.loadFinished.connect(lambda ok, p=pid: self._on_slot_load_finished(p, ok))
+        view.renderProcessTerminated.connect(
+            lambda status, code, p=pid: self._on_slot_render_process_terminated(p, status, code))
+        view.installEventFilter(self)
+        for _child in view.findChildren(QObject):
+            try:
+                _child.installEventFilter(self)
+            except Exception:
+                pass
+        return _CanvasPageSlot(pid, view, bridge, channel)
+
+    def _forward_if_active(self, page_id: str, sig, *args) -> None:
+        if str(page_id) == self._active_page_id:
+            sig.emit(*args)
+
+    def _bind_active_slot(self, slot: _CanvasPageSlot) -> None:
+        """Point legacy single-view attributes at *slot* for full compatibility."""
+        self._active_page_id = slot.page_id
+        self._view = slot.view
+        self._bridge = slot.bridge
+        self._channel = slot.channel
+        self._loading = slot.loading
+        self._last_html_digest = slot.last_html_digest
+        self._pending_edit_mode = slot.pending_edit_mode
+        self._pending_payload_name = slot.pending_payload_name
+        self._pending_payload_digest = slot.pending_payload_digest
+        self._pending_reveal = slot.pending_reveal
+
+    def _active_slot(self) -> Optional[_CanvasPageSlot]:
+        return self._page_slots.get(self._active_page_id)
+
+    @staticmethod
+    def _set_view_lifecycle(view, active: bool) -> None:
+        if view is None:
+            return
+        try:
+            from PySide6.QtWebEngineCore import QWebEnginePage
+            page = view.page()
+            target = (
+                QWebEnginePage.LifecycleState.Active
+                if active
+                else QWebEnginePage.LifecycleState.Frozen
+            )
+            if page.lifecycleState() != target:
+                page.setLifecycleState(target)
+        except Exception:
+            pass
+
+    def _dispose_slot(self, slot: _CanvasPageSlot) -> None:
+        try:
+            if self._stack is not None and slot.view is not None:
+                self._stack.removeWidget(slot.view)
+        except Exception:
+            pass
+        try:
+            if slot.view is not None:
+                slot.view.stop()
+                slot.view.setParent(None)
+                slot.view.deleteLater()
+        except Exception:
+            pass
+        try:
+            if slot.bridge is not None:
+                slot.bridge.deleteLater()
+        except Exception:
+            pass
+
+    def _evict_lru_slots(self) -> None:
+        while len(self._page_slots) > self._max_page_slots:
+            victim_pid = next(
+                (pid for pid in self._page_slots if pid != self._active_page_id),
+                None,
+            )
+            if victim_pid is None:
+                break
+            victim = self._page_slots.pop(victim_pid, None)
+            if victim is not None:
+                self._dispose_slot(victim)
+
+    def activate_page(self, page_id: str) -> bool:
+        """Switch the visible canvas slot to *page_id* in O(1) without reloading.
+
+        Returns True when *page_id* already has a rendered document ready to
+        display immediately, False when the caller should build/load it.
+        """
+        pid = str(page_id or "overview")
+        if not self._webengine_available or self._stack is None:
+            self._active_page_id = pid
+            return False
+        prev_slot = self._page_slots.get(self._active_page_id)
+        if pid == self._active_page_id and prev_slot is not None:
+            self._page_slots[pid] = self._page_slots.pop(pid)
+            self._set_view_lifecycle(prev_slot.view, True)
+            return bool(prev_slot.last_html_digest) and not prev_slot.loading
+
+        # Freeze the outgoing page so background GIFs/charts consume zero CPU.
+        if prev_slot is not None and not prev_slot.loading:
+            self._set_view_lifecycle(prev_slot.view, False)
+
+        slot = self._page_slots.get(pid)
+        if slot is None:
+            slot = self._create_slot(pid)
+            self._page_slots[pid] = slot
+            self._stack.addWidget(slot.view)
+            has_rendered = False
+        else:
+            # Touch LRU order
+            self._page_slots[pid] = self._page_slots.pop(pid)
+            has_rendered = bool(slot.last_html_digest) and not slot.loading
+
+        self._stack.setCurrentWidget(slot.view)
+        self._bind_active_slot(slot)
+        self._set_view_lifecycle(slot.view, True)
+        self._evict_lru_slots()
+        if has_rendered:
+            # Keep Edit/Preview chrome consistent if toggled on another page.
+            self.set_editing(self._editing)
+        return has_rendered
+
+    def drop_page(self, page_id: str) -> None:
+        """Dispose the cached view slot for a deleted page."""
+        pid = str(page_id or "")
+        if not pid or pid not in self._page_slots:
+            return
+        if pid == self._active_page_id:
+            slot = self._page_slots[pid]
+            slot.last_html_digest = ""
+            self._last_html_digest = ""
+            return
+        slot = self._page_slots.pop(pid, None)
+        if slot is not None:
+            self._dispose_slot(slot)
+
+    def clear_page_cache(self) -> None:
+        """Dispose all inactive page slots and invalidate the active slot digest."""
+        for pid in list(self._page_slots.keys()):
+            if pid != self._active_page_id:
+                slot = self._page_slots.pop(pid, None)
+                if slot is not None:
+                    self._dispose_slot(slot)
+        cur = self._active_slot()
+        if cur is not None:
+            cur.last_html_digest = ""
+        self._last_html_digest = ""
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
         """Intercept mouse Back/Forward side buttons on QWebEngineView and dynamic children."""
@@ -389,47 +579,33 @@ class ReportCanvas(QWidget):
 
     @property
     def has_webview(self) -> bool:
-        """Whether a real QWebEngineView backs this canvas.
-
-        Callers use it to decide whether the dashboard document may point at a
-        sidecar payload file. Without a web view there is nothing to fetch it,
-        so the document has to carry its own data.
-        """
+        """Whether a real QWebEngineView backs this canvas."""
         return self._view is not None
 
     def is_ready(self) -> bool:
         """True after the current report document has installed its scripts."""
+        slot = self._active_slot()
+        if slot is not None:
+            return (slot.view is not None and slot.bridge._ready
+                    and not slot.loading)
         return (self._view is not None and self._bridge._ready
                 and not self._loading)
 
     def remember_reveal(self, selector: str) -> None:
-        """Remember a card to re-highlight after the next document load.
-
-        Adding a KPI or a slicer starts a full rebuild: the new card's columns
-        are pulled in asynchronously and ``_regen_preview`` replaces the whole
-        document. A reveal applied to the card that exists NOW is therefore
-        wiped a few hundred milliseconds later -- which is why a just-added
-        card still looked like every other card. The selector is kept here and
-        re-applied once the new document has loaded.
-        """
-        self._pending_reveal = str(selector or "")
+        """Remember a card to re-highlight after the next document load."""
+        val = str(selector or "")
+        self._pending_reveal = val
+        slot = self._active_slot()
+        if slot is not None:
+            slot.pending_reveal = val
 
     def _ensure_page_active(self) -> None:
         if self._view is None:
             return
-        try:
-            from PySide6.QtWebEngineCore import QWebEnginePage
-            page = self._view.page()
-            if page.lifecycleState() != QWebEnginePage.LifecycleState.Active:
-                page.setLifecycleState(QWebEnginePage.LifecycleState.Active)
-        except Exception:
-            pass
+        self._set_view_lifecycle(self._view, True)
 
     def run_js(self, script: str, callback=None) -> None:
-        """Evaluate JS in the report document, if there is one.
-
-        A no-op without a webview, so callers do not each have to guard.
-        """
+        """Evaluate JS in the active report document, if there is one."""
         if self._view is not None:
             self._ensure_page_active()
             if callable(callback):
@@ -437,43 +613,43 @@ class ReportCanvas(QWidget):
             else:
                 self._view.page().runJavaScript(script)
 
-    def set_report(self, html: str, payload_text: str = "") -> None:
-        """Show *html* as the dashboard.
-
-        Identical content is skipped: a control that fires redundantly would
-        otherwise reload the page and flash the whole board, which is the
-        single most distracting thing a live preview can do.
-
-        *payload_text* is the interactive dataset when the document was built
-        WITHOUT it (``build_export_report(defer_payload=True)``). It is written
-        beside the document and fetched by the page after the board is up,
-        which is what makes a 1.3 M-row board paint in 0.3 s instead of 2.0 s.
-        An empty value is normal: it means the data is embedded in *html*.
-        """
+    def set_report(self, html: str, payload_text: str = "",
+                   page_id: Optional[str] = None) -> None:
+        """Show *html* as the dashboard for *page_id* (defaults to active page)."""
         if self._view is None:
             return
+        pid = str(page_id or self._active_page_id or "overview")
+        slot = self._page_slots.get(pid)
+        if slot is None:
+            slot = self._active_slot()
+            if slot is None:
+                return
+            pid = slot.page_id
         html_digest = hashlib.sha1(html.encode("utf-8", errors="ignore")).hexdigest()
-        if html_digest == getattr(self, "_last_html_digest", ""):
+        if html_digest == slot.last_html_digest:
             return
-        self._last_html_digest = html_digest
-        self._last_html = ""
+        slot.last_html_digest = html_digest
+        if pid == self._active_page_id:
+            self._last_html_digest = html_digest
+            self._last_html = ""
         try:
             from PySide6.QtWebEngineCore import QWebEngineSettings
             online_imagery = 'name="lytrize-online-imagery" content="true"' in html
-            self._view.settings().setAttribute(
+            slot.view.settings().setAttribute(
                 QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls,
                 online_imagery,
             )
         except Exception:
             log.debug("could not update online basemap permission", exc_info=True)
-        self._loading = True
-        # Held until the new document has loaded; attaching to the old one
-        # would feed the rows to a page that is about to be thrown away.
-        self._pending_payload_name = _DATA_FILE if payload_text else ""
+        slot.loading = True
+        slot.pending_payload_name = _DATA_FILE if payload_text else ""
+        if pid == self._active_page_id:
+            self._loading = True
+            self._pending_payload_name = slot.pending_payload_name
         QThreadPool.globalInstance().start(
-            _ReportWriteTask(html, payload_text, self._write_signals))
+            _ReportWriteTask(html, payload_text, self._write_signals, page_id=pid))
 
-    def _on_render_process_terminated(self, status, exit_code: int) -> None:
+    def _on_slot_render_process_terminated(self, page_id: str, status, exit_code: int) -> None:
         """Auto-recover on abnormal WebEngine termination and notify the GPU crash-loop guard."""
         is_normal = False
         try:
@@ -492,7 +668,8 @@ class ReportCanvas(QWidget):
         if is_normal:
             return
         log.warning(
-            "ReportCanvas render process terminated abnormally (status=%s, exit_code=%s)",
+            "ReportCanvas render process terminated abnormally (page=%s, status=%s, exit_code=%s)",
+            page_id,
             status,
             exit_code,
         )
@@ -501,41 +678,37 @@ class ReportCanvas(QWidget):
             record_gpu_crash(f"report_canvas_render_process_terminated:{status}:{exit_code}")
         except Exception:
             log.debug("gpu_bootstrap.record_gpu_crash failed", exc_info=True)
-        reloads = int(getattr(self, "_render_crash_reloads", 0))
-        if reloads < 2 and self._view is not None:
-            self._render_crash_reloads = reloads + 1
-            self._last_html_digest = ""
-            QTimer.singleShot(250, self._view.reload)
+        slot = self._page_slots.get(str(page_id))
+        if slot is not None and slot.render_crash_reloads < 2 and slot.view is not None:
+            slot.render_crash_reloads += 1
+            slot.last_html_digest = ""
+            if str(page_id) == self._active_page_id:
+                self._last_html_digest = ""
+            QTimer.singleShot(250, slot.view.reload)
 
-    def _on_report_written(self, html: str, path: str, payload_digest: str) -> None:
-        """Load only the most recent report after its file write completes.
-
-        *payload_digest* identifies the dataset file on disk, so the fetch that
-        follows the load can be made uncacheable against the EXACT bytes it is
-        about to read. Without it a re-render with new data could be handed the
-        previous payload out of the file cache.
-        """
+    def _on_report_written(self, page_id: str, html: str, path: str, payload_digest: str) -> None:
+        """Load only the most recent report for *page_id* after its file write completes."""
+        slot = self._page_slots.get(str(page_id))
+        if slot is None:
+            return
         cur_digest = hashlib.sha1(html.encode("utf-8", errors="ignore")).hexdigest()
-        if cur_digest != getattr(self, "_last_html_digest", ""):
+        if cur_digest != slot.last_html_digest:
             return
         if not path:
-            self._loading = False
+            slot.loading = False
+            if str(page_id) == self._active_page_id:
+                self._loading = False
             log.error("could not write report canvas file: %s", payload_digest)
             return
-        self._pending_payload_digest = payload_digest or ""
-        if self._view is not None:
-            self._ensure_page_active()
-            self._view.load(QUrl.fromLocalFile(path))
+        slot.pending_payload_digest = payload_digest or ""
+        if str(page_id) == self._active_page_id:
+            self._pending_payload_digest = slot.pending_payload_digest
+        if slot.view is not None:
+            self._set_view_lifecycle(slot.view, True)
+            slot.view.load(QUrl.fromLocalFile(path))
 
     def _write(self, html: str) -> Optional[Path]:
-        """Write the report to a digest-named file and return its path.
-
-        A real file, never ``setHtml()``: the document can exceed Chromium's
-        ~2 MB data-URL ceiling. Digest-named so a re-render is a genuinely new
-        URL -- reloading the same path is served from cache and would keep
-        showing the previous report.
-
-        """
+        """Write the report to a digest-named file and return its path."""
         try:
             _REPORT_DIR.mkdir(parents=True, exist_ok=True)
         except OSError:
@@ -553,81 +726,79 @@ class ReportCanvas(QWidget):
     # -- Edit / Preview -----------------------------------------------------
 
     def set_editing(self, on: bool) -> None:
-        """Toggle the editing chrome.
-
-        This is the whole of the Edit/Preview switch: one class on <body>. The
-        report underneath is never re-rendered, which is exactly why the two
-        modes cannot disagree -- there is only one document.
-        """
+        """Toggle the editing chrome on the active page view."""
         on = bool(on)
         self._editing = on
-        if self._view is None:
+        slot = self._active_slot()
+        view = slot.view if slot is not None else self._view
+        if view is None:
             return
-        if self._loading:
-            # Mid-load, so lySetEditing does not exist yet. Applied on
-            # loadFinished instead; remembering the intent is what stops
-            # Preview from flashing back to Edit mode.
+        is_loading = slot.loading if slot is not None else self._loading
+        if is_loading:
+            if slot is not None:
+                slot.pending_edit_mode = on
             self._pending_edit_mode = on
             return
-        self._view.page().runJavaScript(
+        self._set_view_lifecycle(view, True)
+        view.page().runJavaScript(
             f"window.lySetEditing && window.lySetEditing({str(on).lower()});")
 
     def is_editing(self) -> bool:
         """Return whether editing."""
         return self._editing
 
-    def _attach_payload(self, name: str, digest: str = "") -> None:
-        """Point the loaded document at its dataset and let it fetch.
-
-        The document was built with its interactive engine and chart models but
-        no data (``build_export_report(defer_payload=True)``). The rows sit in a
-        sibling file written by ``_ReportWriteTask``; this asks the page to pull
-        them in.
-
-        Deliberately a FETCH, not a runJavaScript literal: passing the 51 MB
-        payload as a JS argument measured 2 s of stall on the UI thread, while
-        fetching the same bytes took ~110 ms and left the first card painted.
-        Only the file name crosses the Qt/JS boundary here.
-        """
-        if self._view is None or not name:
+    def _attach_payload_to_view(self, view, name: str, digest: str = "") -> None:
+        """Point *view*'s loaded document at its dataset sidecar and let it fetch."""
+        if view is None or not name:
             return
-        # The cache-busting query is the digest of the bytes just written, so a
-        # byte-identical payload keeps its cache entry and a changed one never
-        # reuses it. Chromium treats each distinct query as a distinct entry.
         url = name + (f"?v={digest}" if digest else "")
         script = (
             "(function(){var x=new XMLHttpRequest();x.open('GET',%s,true);"
             "x.onload=function(){if(x.status&&x.status!==200)return;"
             "window.__lytrizeAttachPayload&&window.__lytrizeAttachPayload(x.responseText);};"
             "x.onerror=function(){};x.send();})()" % _js_string(url))
-        self._view.page().runJavaScript(script)
+        view.page().runJavaScript(script)
 
-    def _on_load_finished(self, ok: bool) -> None:
-        """Handle the load finished event."""
-        self._loading = False
-        if ok and self._pending_payload_name:
-            digest = getattr(self, "_pending_payload_digest", "")
-            self._pending_payload_digest = ""
-            self._attach_payload(self._pending_payload_name, digest)
-        if not ok:
-            log.warning("report canvas failed to load")
+    def _attach_payload(self, name: str, digest: str = "") -> None:
+        self._attach_payload_to_view(self._view, name, digest)
+
+    def _on_slot_load_finished(self, page_id: str, ok: bool) -> None:
+        """Handle loadFinished for a specific page slot."""
+        slot = self._page_slots.get(str(page_id))
+        if slot is None:
             return
-        mode = (self._pending_edit_mode
-                if self._pending_edit_mode is not None else self._editing)
-        self._pending_edit_mode = None
-        # Re-applied on every load: the document was replaced, so the class and
-        # any selection went with it.
-        self._view.page().runJavaScript(
+        slot.loading = False
+        if str(page_id) == self._active_page_id:
+            self._loading = False
+        if ok and slot.pending_payload_name:
+            digest = slot.pending_payload_digest
+            slot.pending_payload_digest = ""
+            if str(page_id) == self._active_page_id:
+                self._pending_payload_digest = ""
+            self._attach_payload_to_view(slot.view, slot.pending_payload_name, digest)
+        if not ok:
+            log.warning("report canvas failed to load (page=%s)", page_id)
+            return
+        mode = (slot.pending_edit_mode
+                if slot.pending_edit_mode is not None else self._editing)
+        slot.pending_edit_mode = None
+        if str(page_id) == self._active_page_id:
+            self._pending_edit_mode = None
+        slot.view.page().runJavaScript(
             "window.lySetEditing && window.lySetEditing(%s);"
             % ("true" if mode else "false"))
-        # The card the user just added is brand new in THIS document, so the
-        # reveal applied before the rebuild points at a destroyed element.
-        pending = getattr(self, "_pending_reveal", "")
+        pending = slot.pending_reveal
         if pending:
-            self._pending_reveal = ""
-            self._view.page().runJavaScript(
+            slot.pending_reveal = ""
+            if str(page_id) == self._active_page_id:
+                self._pending_reveal = ""
+            slot.view.page().runJavaScript(
                 "window.__lytrizeRevealNew && "
                 f"window.__lytrizeRevealNew({_js_string(str(pending))});")
+        if str(page_id) != self._active_page_id:
+            # Slot finished loading in the background after the user already
+            # switched away; freeze it until revisited.
+            self._set_view_lifecycle(slot.view, False)
         if not getattr(self, "_gpu_renderer_probed", False):
             self._gpu_renderer_probed = True
             self._probe_runtime_gpu_renderer()
@@ -656,18 +827,12 @@ class ReportCanvas(QWidget):
 
     def hideEvent(self, event) -> None:  # noqa: N802
         super().hideEvent(event)
-        if self._view is not None and not self._loading:
-            try:
-                from PySide6.QtWebEngineCore import QWebEnginePage
-                self._view.page().setLifecycleState(QWebEnginePage.LifecycleState.Frozen)
-            except Exception:
-                pass
+        slot = self._active_slot()
+        if slot is not None and not slot.loading:
+            self._set_view_lifecycle(slot.view, False)
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
-        if self._view is not None:
-            try:
-                from PySide6.QtWebEngineCore import QWebEnginePage
-                self._view.page().setLifecycleState(QWebEnginePage.LifecycleState.Active)
-            except Exception:
-                pass
+        slot = self._active_slot()
+        if slot is not None:
+            self._set_view_lifecycle(slot.view, True)

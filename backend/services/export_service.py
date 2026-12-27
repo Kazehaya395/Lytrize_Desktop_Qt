@@ -135,23 +135,23 @@ EXPORT_DEFAULTS = {
     # ``desktop.pages.dashboard_page._image_to_data_uri``) rather than a path,
     # so the saved HTML is self-contained and the same document renders on a
     # machine that has never seen the file the user chose.
-    "ex_bg_image": "", "ex_bg_image_opacity": 35, "ex_bg_blend": "normal",
+    "ex_bg_image": "", "ex_bg_image_opacity": 100, "ex_bg_blend": "normal",
     # Per-kind card imagery. Each value is an embedded data URI so exports
     # travel without local paths. The legacy shared image remains readable for
     # sessions saved by earlier versions.
-    "ex_chart_image": "", "ex_chart_image_opacity": 35,
+    "ex_chart_image": "", "ex_chart_image_opacity": 100,
     "ex_chart_blend": "normal",
     "ex_chart_image_fit": "cover", "ex_chart_image_position": "center",
     "ex_chart_image_overrides": {},
     "ex_chart_themes": {},
     "ex_theme_prev_items": {},
-    "ex_kpi_image": "", "ex_kpi_image_opacity": 35,
+    "ex_kpi_image": "", "ex_kpi_image_opacity": 100,
     "ex_kpi_blend": "normal",
     "ex_kpi_image_fit": "cover", "ex_kpi_image_position": "center",
-    "ex_title_image": "", "ex_title_image_opacity": 35,
+    "ex_title_image": "", "ex_title_image_opacity": 100,
     "ex_title_blend": "normal",
     "ex_title_image_fit": "stretch", "ex_title_image_position": "center",
-    "ex_card_image": "", "ex_card_image_opacity": 35, "ex_card_blend": "normal",
+    "ex_card_image": "", "ex_card_image_opacity": 100, "ex_card_blend": "normal",
     "ex_card_image_groups": "charts,kpi,title",
     "ex_title_font": "Inter", "ex_title_style": "Normal",
     "ex_title_size": 28, "ex_title_color": "#e4e4e7",
@@ -177,7 +177,7 @@ EXPORT_DEFAULTS = {
     "ex_tab_width": 0,
     "ex_tab_height": 0,
     "ex_tab_image": "",
-    "ex_tab_image_opacity": 45,
+    "ex_tab_image_opacity": 100,
 }
 
 
@@ -1082,7 +1082,7 @@ def _native_board(*, charts, kpis, slicers, slicer_values,
                "text": theme.get("ex_text", "#f5f7ff"),
                "accent": theme.get("ex_accent", "#6163df"),
                "card_image": theme.get("ex_card_image", ""),
-               "card_image_opacity": theme.get("ex_card_image_opacity", 35),
+               "card_image_opacity": theme.get("ex_card_image_opacity", 100),
                "card_image_groups": theme.get("ex_card_image_groups", "charts,kpi,title"),
                # Dashboard style state uses one explicit family of keys
                # per card type. The HTML board model uses a compact
@@ -1092,21 +1092,21 @@ def _native_board(*, charts, kpis, slicers, slicer_values,
                "card_images": {
                    "charts": {
                        "image": theme.get("ex_chart_image", ""),
-                       "opacity": theme.get("ex_chart_image_opacity", 35),
+                       "opacity": theme.get("ex_chart_image_opacity", 100),
                        "blend": theme.get("ex_chart_blend", "normal"),
                        "fit": theme.get("ex_chart_image_fit", "cover"),
                        "position": theme.get("ex_chart_image_position", "center"),
                    },
                    "kpi": {
                        "image": theme.get("ex_kpi_image", ""),
-                       "opacity": theme.get("ex_kpi_image_opacity", 35),
+                       "opacity": theme.get("ex_kpi_image_opacity", 100),
                        "blend": theme.get("ex_kpi_blend", "normal"),
                        "fit": theme.get("ex_kpi_image_fit", "cover"),
                        "position": theme.get("ex_kpi_image_position", "center"),
                    },
                    "title": {
                        "image": theme.get("ex_title_image", ""),
-                       "opacity": theme.get("ex_title_image_opacity", 35),
+                       "opacity": theme.get("ex_title_image_opacity", 100),
                        "blend": theme.get("ex_title_blend", "normal"),
                        "fit": theme.get("ex_title_image_fit", "stretch"),
                        "position": theme.get("ex_title_image_position", "center"),

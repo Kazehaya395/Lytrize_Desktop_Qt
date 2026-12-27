@@ -8,29 +8,53 @@ build/
 dist/
 *.egg-info/
 .eggs/
+Output/
+rpmbuild/
+*.deb
+*.rpm
+*.exe
 
-# Virtual environments
+# Virtual environments & lockfiles
 .venv/
 venv/
 env/
 uv.lock
-.agent-skills
 
-# Test & coverage caches (tests/ itself is intentionally tracked)
+# Packaging & installer scripts (kept local)
+build_deb.sh
+build_exe.ps1
+build_rpm.sh
+Lytrize.iss
+Lytrize.spec
+rpm_packaging/
+packaging/
+
+# Test, lint & coverage caches (tests/ itself is intentionally tracked)
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .coverage
 htmlcov/
+
+# Local docs, agent tooling & private folders
+.agent-skills/
+log-journal/
 CHANGELOG.md
-docs/website
+docs/website/
+extra(Do Not read⁄touch this folder)/
 
-
-# OS & temporary files
+# IDEs, editors & OS temporary files
+.vscode/
+.idea/
 .DS_Store
 Thumbs.db
 *.tmp
 *.bak
-extra(Do Not read⁄touch this folder)
-log-journal
+*.swp
+*.swo
+*.log
 
-# Local secrets (never commit OAuth client credentials)
+# Local secrets (never commit OAuth client credentials or env files)
 backend/services/cloud_connectors/app_credentials.py
+.env
+.env.*

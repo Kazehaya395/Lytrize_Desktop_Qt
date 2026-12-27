@@ -846,6 +846,7 @@ EDITOR_JS = r"""
     };
     if (el.classList.contains('kpi-card')) {
       bar.appendChild(btn('\u270E', 'Edit KPI', act('kpi-edit')));
+      bar.appendChild(btn('\u29C9', 'Duplicate / Copy KPI', act('kpi-duplicate')));
       /* Free canvas: position IS the order, so up/down reordering is
        * meaningless here (it meant something on the old grid). Edit +
        * remove only. */
@@ -858,6 +859,7 @@ EDITOR_JS = r"""
        * on a free canvas (see the KPI note above). Clear empties the
        * selection without removing the card. */
       bar.appendChild(btn('\u270E', 'Edit slicer', act('slicer-edit')));
+      bar.appendChild(btn('\u29C9', 'Duplicate / Copy slicer', act('slicer-duplicate')));
       bar.appendChild(btn('\u2715', 'Remove slicer', act('slicer-delete'), 'danger'));
       /* Clearing sits next to Remove, so the two must not be confusable: the
          glyph is an eraser (not another x) and the swatch is neutral slate
@@ -902,6 +904,7 @@ EDITOR_JS = r"""
       }, 'clear'));
     } else if (el.classList.contains('story-card')) {
       bar.appendChild(btn('\u270E', 'Edit card', act('story-edit')));
+      bar.appendChild(btn('\u29C9', 'Duplicate / Copy card', act('story-duplicate')));
       bar.appendChild(btn('\u2715', 'Remove card', act('story-delete'), 'danger'));
     } else if (el.classList.contains('title-card') || el.classList.contains('timestamp-card')) {
       /* No bar at all for heading / timestamp cards. */
@@ -916,6 +919,7 @@ EDITOR_JS = r"""
          performing. Delete stays: it is the one destructive action that
          belongs on the board. */
       bar.appendChild(btn('\u270E', 'Edit chart in Analysis', act('open-analysis')));
+      bar.appendChild(btn('\u29C9', 'Duplicate / Copy chart', act('chart-duplicate')));
       bar.appendChild(btn('\u229E', 'Add slicer for this chart', act('slicer-add')));
       /* Note styling is per-card, so it needs a home on the card. Editing the
          text was already possible by clicking it; what had no surface at all
@@ -1073,6 +1077,8 @@ EDITOR_JS = r"""
       var kpiGap = kpiStyle.gap;
       var kpiPad = kpiStyle.pad;
       var kpiFont = String(kpiStyle.font_family || '');
+      var kpiValFStyle = String(kpiStyle.value_font_style || '').trim().toLowerCase();
+      var kpiLabelFStyle = String(kpiStyle.label_font_style || '').trim().toLowerCase();
 
       if (kpiCardBg) { card.style.background = kpiCardBg; card.setAttribute('data-ly-nostyle', '1'); card.setAttribute('data-ly-nostyle-bg', '1'); }
       else { card.style.background = ''; card.removeAttribute('data-ly-nostyle'); card.removeAttribute('data-ly-nostyle-bg'); }
@@ -1102,6 +1108,14 @@ EDITOR_JS = r"""
         } else { labelNode.style.textTransform = ''; labelNode.removeAttribute('data-ly-nostyle-upper'); }
         if (['left', 'center', 'right'].indexOf(kpiLabelAlign) >= 0) { labelNode.style.textAlign = kpiLabelAlign; labelNode.setAttribute('data-ly-nostyle-align', '1'); }
         else { labelNode.style.textAlign = ''; labelNode.removeAttribute('data-ly-nostyle-align'); }
+        if (kpiLabelFStyle) {
+          labelNode.style.fontWeight = kpiLabelFStyle.indexOf('bold') >= 0 ? '700' : '400';
+          labelNode.style.fontStyle = kpiLabelFStyle.indexOf('italic') >= 0 ? 'italic' : 'normal';
+          labelNode.setAttribute('data-ly-nostyle-fstyle', '1');
+        } else {
+          labelNode.style.fontWeight = ''; labelNode.style.fontStyle = '';
+          labelNode.removeAttribute('data-ly-nostyle-fstyle');
+        }
       }
 
       /* Quote the family: "Times New Roman" is two words, and an unquoted
@@ -1118,6 +1132,14 @@ EDITOR_JS = r"""
         else { valueNode.style.fontSize = ''; valueNode.removeAttribute('data-ly-nostyle-size'); }
         if (['left', 'center', 'right'].indexOf(kpiValAlign) >= 0) { valueNode.style.textAlign = kpiValAlign; valueNode.setAttribute('data-ly-nostyle-align', '1'); }
         else { valueNode.style.textAlign = ''; valueNode.removeAttribute('data-ly-nostyle-align'); }
+        if (kpiValFStyle) {
+          valueNode.style.fontWeight = kpiValFStyle.indexOf('bold') >= 0 ? '700' : '400';
+          valueNode.style.fontStyle = kpiValFStyle.indexOf('italic') >= 0 ? 'italic' : 'normal';
+          valueNode.setAttribute('data-ly-nostyle-fstyle', '1');
+        } else {
+          valueNode.style.fontWeight = ''; valueNode.style.fontStyle = '';
+          valueNode.removeAttribute('data-ly-nostyle-fstyle');
+        }
       }
 
       if (deltaNode) {
@@ -1195,6 +1217,7 @@ EDITOR_JS = r"""
        * the requested geometry. Never shrinks: the user's own resize wins. */
       (function fitKpiCard() {
         try {
+          if (geom && geom.h !== undefined && Number(geom.h) > 0) return;
           var box = card.querySelector('.kpi');
           if (!box) return;
           var need = 0, visible = 0;
@@ -1338,6 +1361,7 @@ EDITOR_JS = r"""
     Array.prototype.forEach.call(host.querySelectorAll('.story-card[data-uid]'), function (c) {
       if (!keep[String(c.getAttribute('data-uid') || '')]) c.remove();
     });
+    if (window.__lytrizeBindStoryTooltips) { try { window.__lytrizeBindStoryTooltips(); } catch (e) {} }
     syncCanvasHeight(host);
   }
   window.__lytrizeSyncStories = syncStories;
@@ -1854,6 +1878,7 @@ EDITOR_JS = r"""
        * take the larger of it and the requested geometry. */
       (function fitSlicerCard() {
         try {
+          if (geom && geom.h !== undefined && Number(geom.h) > 0) return;
           var box = card.querySelector('.slicer');
           if (!box) return;
           var need = 0, visible = 0;
@@ -2182,6 +2207,22 @@ EDITOR_JS = r"""
     end();
   });
   document.addEventListener('keydown', keyNav);
+  document.addEventListener('keydown', function (ev) {
+    if (!ev || !(ev.ctrlKey || ev.metaKey) || ev.altKey) return;
+    var k = String(ev.key || '').toLowerCase();
+    if (k !== 'z' && k !== 'y') return;
+    var tgt = ev.target;
+    var tag = tgt && tgt.tagName ? tgt.tagName.toUpperCase() : '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (tgt && tgt.isContentEditable)) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    var dir = (k === 'y' || ev.shiftKey) ? 'redo' : 'undo';
+    if (bridge && bridge.historyRequested) {
+      bridge.historyRequested(dir);
+    } else if (bridge && bridge.actionRequested) {
+      bridge.actionRequested('__history__', dir);
+    }
+  }, true);
   window.addEventListener('resize', clearGhost);
 
   /* Gaming mouse side buttons (Back=3 -> Undo, Forward=4 -> Redo) inside WebEngine. */

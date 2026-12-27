@@ -497,6 +497,30 @@ class KpiDialog(QDialog):
         typo_lay.addWidget(self.cb_label_upper, 1)
         style_lay.addWidget(_field_row("Typography", typo_widget))
         style_lay.addWidget(_field_row("Font family", self.cb_font))
+
+        fstyle_widget = QWidget()
+        fstyle_lay = QHBoxLayout(fstyle_widget)
+        fstyle_lay.setContentsMargins(0, 0, 0, 0)
+        fstyle_lay.setSpacing(8)
+        _fstyle_opts = (
+            ("Auto", ""),
+            ("Normal", "normal"),
+            ("Bold", "bold"),
+            ("Italic", "italic"),
+            ("Bold Italic", "bold_italic"),
+        )
+        self.cb_val_font_style = QComboBox()
+        self.cb_label_font_style = QComboBox()
+        for t, v in _fstyle_opts:
+            self.cb_val_font_style.addItem(t, v)
+            self.cb_label_font_style.addItem(t, v)
+        self.cb_val_font_style.setToolTip("Font weight and italic style for the KPI value.")
+        self.cb_label_font_style.setToolTip("Font weight and italic style for the KPI title / label.")
+        fstyle_lay.addWidget(QLabel("Value:"))
+        fstyle_lay.addWidget(self.cb_val_font_style, 1)
+        fstyle_lay.addWidget(QLabel("Label:"))
+        fstyle_lay.addWidget(self.cb_label_font_style, 1)
+        style_lay.addWidget(_field_row("Font style", fstyle_widget))
         # The unit picker is a TYPOGRAPHY choice -- it decides how many digits
         # the headline prints -- so it sits with the other type controls. It
         # was created, populated and wired to the store, but never added to a
@@ -606,6 +630,7 @@ class KpiDialog(QDialog):
             self.sp_val_size, self.sp_label_size, self.cb_label_upper,
             self.cb_val_align, self.cb_label_align, self.sp_pad,
             self.sp_gap, self.sp_radius, self.cb_unit, self.cb_font,
+            self.cb_val_font_style, self.cb_label_font_style,
         )
         for w in widgets:
             w.blockSignals(True)
@@ -614,6 +639,10 @@ class KpiDialog(QDialog):
             self.cb_unit.setCurrentIndex(max(0, _unit_idx))
             _font_idx = self.cb_font.findData(str(ov.get("font_family") or ""))
             self.cb_font.setCurrentIndex(max(0, _font_idx))
+            _vfs_idx = self.cb_val_font_style.findData(str(ov.get("value_font_style") or ""))
+            self.cb_val_font_style.setCurrentIndex(max(0, _vfs_idx))
+            _lfs_idx = self.cb_label_font_style.findData(str(ov.get("label_font_style") or ""))
+            self.cb_label_font_style.setCurrentIndex(max(0, _lfs_idx))
             self.sp_val_size.setValue(int(ov["val_size"]) if ov.get("val_size") not in (None, "") else 9)
             self.sp_label_size.setValue(int(ov["label_size"]) if ov.get("label_size") not in (None, "") else 6)
             up = ov.get("label_upper")
@@ -649,6 +678,8 @@ class KpiDialog(QDialog):
         _put("label_upper", (up_data == "uppercase") if up_data in ("uppercase", "none") else None)
         _put("unit", self.cb_unit.currentData() if self.cb_unit.currentData() != "auto" else None)
         _put("font_family", self.cb_font.currentData() or None)
+        _put("value_font_style", self.cb_val_font_style.currentData() or None)
+        _put("label_font_style", self.cb_label_font_style.currentData() or None)
         _put("val_align", self.cb_val_align.currentData() or None)
         _put("label_align", self.cb_label_align.currentData() or None)
         _put("pad", self.sp_pad.value() if self.sp_pad.value() >= 0 else None)
@@ -801,7 +832,7 @@ class KpiDialog(QDialog):
             self.lbl_preview_label, self.lbl_preview_value,
             self.lbl_preview_spark, self.lbl_preview_delta,
         ):
-            w.setAlignment(Qt.AlignCenter)
+            w.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
             lay.addWidget(w)
 
         # The error state gets its OWN widget instead of reusing the value
@@ -897,7 +928,8 @@ class KpiDialog(QDialog):
                    self.sp_gap, self.sp_radius):
             sp.valueChanged.connect(lambda _v: self._on_style_widget_changed())
         for cb in (self.cb_label_upper, self.cb_val_align, self.cb_label_align,
-                   self.cb_unit, self.cb_font):
+                   self.cb_unit, self.cb_font,
+                   self.cb_val_font_style, self.cb_label_font_style):
             cb.currentIndexChanged.connect(lambda _i: self._on_style_widget_changed())
 
     @staticmethod
@@ -1136,8 +1168,8 @@ class KpiDialog(QDialog):
             "center": Qt.AlignCenter,
             "right": Qt.AlignRight | Qt.AlignVCenter,
         }
-        val_align = align_map.get(str(ov.get("val_align") or "center"), Qt.AlignCenter)
-        lbl_align = align_map.get(str(ov.get("label_align") or "center"), Qt.AlignCenter)
+        val_align = align_map.get(str(ov.get("val_align") or "left"), Qt.AlignLeft | Qt.AlignVCenter)
+        lbl_align = align_map.get(str(ov.get("label_align") or "left"), Qt.AlignLeft | Qt.AlignVCenter)
         self.lbl_preview_value.setAlignment(val_align)
         self.lbl_preview_delta.setAlignment(val_align)
         self.lbl_preview_spark.setAlignment(val_align)
@@ -1154,8 +1186,21 @@ class KpiDialog(QDialog):
             # The preview has to show the chosen typeface, or the picker looks
             # like it did nothing until the card is committed.
             font_css = f'font-family: "{str(ov["font_family"]).replace(chr(34), "")}";'
+        def _fs_css(code: str, default_weight: str = "") -> str:
+            c = str(code or "").strip().lower()
+            if c == "normal":
+                return "font-weight: 400; font-style: normal;"
+            if c == "bold":
+                return "font-weight: 700; font-style: normal;"
+            if c == "italic":
+                return f"font-weight: {default_weight or '400'}; font-style: italic;"
+            if c == "bold_italic":
+                return "font-weight: 700; font-style: italic;"
+            return f"font-weight: {default_weight};" if default_weight else ""
+
+        lbl_fs_css = _fs_css(ov.get("label_font_style"), "")
         self.lbl_preview_label.setStyleSheet(
-            f"font-size: {lbl_sz}px; {font_css} {lbl_col}")
+            f"font-size: {lbl_sz}px; {lbl_fs_css} {font_css} {lbl_col}")
 
         full_val = f"{kpi.get('prefix', '')}{kpi.get('value', '--')}{kpi.get('suffix', '')}"
         # Same shortening the card and the export will apply, so the preview
@@ -1174,8 +1219,9 @@ class KpiDialog(QDialog):
         val_sz = int(ov.get("val_size") or 28)
         val_col = "#ef4444" if bad else str(ov.get("value_color") or "")
         val_col_css = f"color: {val_col};" if val_col else ""
+        val_fs_css = _fs_css(ov.get("value_font_style"), "700")
         self.lbl_preview_value.setStyleSheet(
-            f"font-size: {val_sz}px; font-weight: 700; {font_css} {val_col_css}")
+            f"font-size: {val_sz}px; {val_fs_css} {font_css} {val_col_css}")
 
         # Determine effective negative/positive polarity (Smart Auto + Invert)
         raw_val_str = str(kpi.get("value", "")).strip()

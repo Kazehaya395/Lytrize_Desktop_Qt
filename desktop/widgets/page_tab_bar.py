@@ -243,24 +243,74 @@ class _ResizableTabButton(QToolButton):
             base_col = QColor(255, 255, 255, 170) if bar_is_light else QColor(15, 23, 42, 185)
             p.fillPath(path, base_col)
 
-        # 2. Background image / GIF clipped to button shape at Image Opacity
-        if has_img:
+        text = self.text()
+        has_label = bool(text and text.strip())
+        try:
+            fsize = max(8, min(28, int(ts.get("ex_tab_size") or 13)))
+        except (TypeError, ValueError):
+            fsize = 13
+        halign = str(ts.get("ex_tab_align") or "center").strip().lower()
+        valign = str(ts.get("ex_tab_valign") or "middle").strip().lower()
+
+        # When a background image is set on a labeled button, split the button
+        # into a dedicated image region (aspect-preserved, never clipped) and a
+        # separate label band at Top or Bottom so text never overlaps the image.
+        img_rect = rect.adjusted(3.0, 3.0, -3.0, -3.0)
+        separate_text_rect = None
+        if has_img and has_label:
+            label_h = min(max(float(fsize) + 8.0, 18.0), rect.height() * 0.42)
+            bottom_pad = 3.0 if style_kind == "underline" else 2.0
+            if valign == "top":
+                separate_text_rect = QRectF(
+                    rect.left() + 6.0,
+                    rect.top() + 2.0,
+                    max(1.0, rect.width() - 12.0),
+                    max(1.0, label_h - 2.0),
+                )
+                img_rect = QRectF(
+                    rect.left() + 4.0,
+                    rect.top() + label_h + 2.0,
+                    max(1.0, rect.width() - 8.0),
+                    max(1.0, rect.height() - label_h - 4.0 - bottom_pad),
+                )
+            else:
+                separate_text_rect = QRectF(
+                    rect.left() + 6.0,
+                    rect.bottom() - label_h,
+                    max(1.0, rect.width() - 12.0),
+                    max(1.0, label_h - bottom_pad),
+                )
+                img_rect = QRectF(
+                    rect.left() + 4.0,
+                    rect.top() + 4.0,
+                    max(1.0, rect.width() - 8.0),
+                    max(1.0, rect.height() - label_h - 6.0),
+                )
+
+        # 2. Background image / GIF aspect-preserved (KeepAspectRatio, never clipped)
+        if has_img and img_rect.width() >= 2.0 and img_rect.height() >= 2.0:
             try:
-                opacity = max(0.0, min(1.0, int(ts.get("ex_tab_image_opacity") if ts.get("ex_tab_image_opacity") is not None else 45) / 100.0))
+                opacity = max(0.0, min(1.0, int(ts.get("ex_tab_image_opacity") if ts.get("ex_tab_image_opacity") is not None else 100) / 100.0))
             except (TypeError, ValueError):
                 opacity = 0.45
             p.save()
             p.setClipPath(path)
             p.setOpacity(opacity)
+            target_w = max(1, int(round(img_rect.width())))
+            target_h = max(1, int(round(img_rect.height())))
             scaled = pixmap.scaled(
-                int(max(1, rect.width())),
-                int(max(1, rect.height())),
-                Qt.KeepAspectRatioByExpanding,
+                target_w,
+                target_h,
+                Qt.KeepAspectRatio,
                 Qt.SmoothTransformation,
             )
-            sx = max(0, (scaled.width() - int(rect.width())) // 2)
-            sy = max(0, (scaled.height() - int(rect.height())) // 2)
-            p.drawPixmap(rect.topLeft(), scaled, QRectF(sx, sy, rect.width(), rect.height()))
+            dx = img_rect.left() + (img_rect.width() - float(scaled.width())) / 2.0
+            dy = img_rect.top() + (img_rect.height() - float(scaled.height())) / 2.0
+            p.drawPixmap(
+                QRectF(dx, dy, float(scaled.width()), float(scaled.height())),
+                scaled,
+                QRectF(0.0, 0.0, float(scaled.width()), float(scaled.height())),
+            )
             p.restore()
 
         # 3. Border / divider / underline highlight
@@ -286,9 +336,9 @@ class _ResizableTabButton(QToolButton):
                 p.setPen(QPen(bd, 1.2))
             p.drawPath(path)
 
-        # 4. Text label with full 9-way alignment (Left/Center/Right x Top/Middle/Bottom)
-        text = self.text()
-        if text and text.strip():
+        # 4. Text label: dedicated top/bottom band when image is present;
+        # regular 9-way alignment (Left/Center/Right x Top/Middle/Bottom) otherwise.
+        if has_label:
             font = QFont(self.font())
             fam = str(ts.get("ex_tab_font") or "").strip()
             if fam:
@@ -296,10 +346,6 @@ class _ResizableTabButton(QToolButton):
             fstyle = str(ts.get("ex_tab_font_style") or "Bold").strip().lower()
             font.setBold("bold" in fstyle or self.isChecked())
             font.setItalic("italic" in fstyle)
-            try:
-                fsize = max(8, min(28, int(ts.get("ex_tab_size") or 13)))
-            except (TypeError, ValueError):
-                fsize = 13
             font.setPixelSize(fsize)
             p.setFont(font)
 
@@ -329,12 +375,16 @@ class _ResizableTabButton(QToolButton):
                 tc = self.palette().windowText().color()
             p.setPen(tc)
 
-            halign = str(ts.get("ex_tab_align") or "center").strip().lower()
-            valign = str(ts.get("ex_tab_valign") or "middle").strip().lower()
             hflag = {"left": Qt.AlignLeft, "center": Qt.AlignHCenter, "right": Qt.AlignRight}.get(halign, Qt.AlignHCenter)
-            vflag = {"top": Qt.AlignTop, "middle": Qt.AlignVCenter, "bottom": Qt.AlignBottom}.get(valign, Qt.AlignVCenter)
-            text_rect = rect.adjusted(8.0, 4.0, -8.0, -4.0)
-            p.drawText(text_rect, int(hflag | vflag), text)
+            if separate_text_rect is not None:
+                elided = p.fontMetrics().elidedText(
+                    text, Qt.ElideRight, max(1, int(separate_text_rect.width()))
+                )
+                p.drawText(separate_text_rect, int(hflag | Qt.AlignVCenter), elided)
+            else:
+                vflag = {"top": Qt.AlignTop, "middle": Qt.AlignVCenter, "bottom": Qt.AlignBottom}.get(valign, Qt.AlignVCenter)
+                text_rect = rect.adjusted(8.0, 4.0, -8.0, -4.0)
+                p.drawText(text_rect, int(hflag | vflag), text)
 
         # 5. Subtle corner resize grip on hover (Edit mode only)
         if self._hovered and not self._preview_mode:
@@ -406,7 +456,7 @@ class _PageTabBar(QFrame):
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(self._on_context_menu)
         self._row = QHBoxLayout(self)
-        self._row.setContentsMargins(2, 2, 2, 2)
+        self._row.setContentsMargins(2, 0, 2, 0)
         self._row.setSpacing(6)
         self._group = QButtonGroup(self)
         self._group.setExclusive(True)
@@ -551,17 +601,23 @@ class _PageTabBar(QFrame):
 
     def _button_config_for(self, pid: str) -> tuple[str, dict]:
         """Resolve (accent, tab_style) for a specific page tab button."""
-        pt = self._page_themes.get(str(pid))
-        if not isinstance(pt, dict) or not pt:
-            return self._accent, self._tab_style
-        btn_accent = str(pt.get("ex_accent") or "").strip() or self._accent
+        pid_str = str(pid)
+        is_active = bool(self._active_pid) and (pid_str == str(self._active_pid))
+        pt = self._page_themes.get(pid_str)
         btn_style = dict(self._tab_style)
+        # Tab button images are strictly per-page: never let the active page's
+        # live ex_tab_image leak onto another page whose theme dict is empty or
+        # omits the key.
+        if not is_active:
+            btn_style["ex_tab_image"] = ""
+            btn_style["ex_tab_image_name"] = ""
+        if not isinstance(pt, dict) or not pt:
+            return self._accent, btn_style
+        btn_accent = str(pt.get("ex_accent") or "").strip() or self._accent
         for k in ("ex_tab_text", "ex_tab_active_text", "ex_tab_active_bg", "ex_tab_image_opacity"):
             val = pt.get(k)
             if val is not None and (not isinstance(val, str) or val.strip() != ""):
                 btn_style[k] = val
-        # Respect explicit per-page image value (including "" when cleared on that page)
-        # so buttons never accidentally share another page's background image.
         for k in ("ex_tab_image", "ex_tab_image_name"):
             if k in pt:
                 btn_style[k] = "" if pt.get(k) is None else str(pt.get(k))
@@ -636,12 +692,43 @@ class _PageTabBar(QFrame):
         self._tab_buttons = {}
 
     def set_pages(self, pages: list, active: str) -> None:
-        """Rebuild the strip from the [{id, name}] list."""
-        self._pages = list(pages or [])
-        self._active_pid = str(active or "")
-        self._clear()
+        """Update or rebuild the strip from the [{id, name}] list."""
+        new_pages = list(pages or [])
+        new_active = str(active or "")
+        new_sig = (
+            tuple(
+                (str(p.get("id")), "" if p.get("name") is None else str(p.get("name")))
+                for p in new_pages
+            ),
+            self._hpos,
+            self._preview_mode,
+        )
         style_kind = str(self._tab_style.get("ex_tab_style") or "pills").lower()
         self._row.setSpacing(0 if style_kind == "segmented" else 6)
+        if (
+            new_sig == getattr(self, "_layout_sig", None)
+            and len(self._tab_buttons) == len(new_pages)
+            and all(str(p.get("id")) in self._tab_buttons for p in new_pages)
+        ):
+            self._pages = new_pages
+            self._active_pid = new_active
+            n_pages = len(self._pages)
+            for idx, page in enumerate(self._pages):
+                pid = str(page.get("id"))
+                btn = self._tab_buttons[pid]
+                btn.setChecked(pid == self._active_pid)
+                btn_accent, btn_style = self._button_config_for(pid)
+                seg_pos = "single" if n_pages <= 1 else ("first" if idx == 0 else ("last" if idx == n_pages - 1 else "middle"))
+                btn.set_visual_config(
+                    btn_accent, btn_style,
+                    self._pixmap_provider_for(btn_style.get("ex_tab_image", "")),
+                    self._preview_mode, seg_pos=seg_pos,
+                )
+            return
+        self._pages = new_pages
+        self._active_pid = new_active
+        self._layout_sig = new_sig
+        self._clear()
         if self._hpos in ("center", "right"):
             self._row.addStretch(1)
         n_pages = len(self._pages)

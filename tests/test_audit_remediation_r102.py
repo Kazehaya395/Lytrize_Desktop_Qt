@@ -54,8 +54,8 @@ class TestAuditRemediationR102(unittest.TestCase):
         inter_files = [str(p) for p in files if p.name.lower() == "inter-variable.ttf"]
         self.assertEqual(len(inter_files), 1)
         self.assertTrue(
-            inter_files[0].endswith("assets/fonts/fonts/Inter-Variable.ttf"),
-            f"Expected assets/fonts/fonts/Inter-Variable.ttf (family 'Inter'), got {inter_files[0]}",
+            inter_files[0].replace("\\", "/").endswith("assets/fonts/Inter-Variable.ttf"),
+            f"Expected assets/fonts/Inter-Variable.ttf (family 'Inter'), got {inter_files[0]}",
         )
 
         with tempfile.TemporaryDirectory() as td:

@@ -71,7 +71,7 @@ param(
     [switch]$SkipInstall,
     [switch]$KeepConsole,
     [switch]$Clean,
-    [switch]$MakeInstaller,
+    [switch]$MakeInstaller = $true,
     [string]$AppName = '',
     [string]$AppVersion = '',
     [string]$IsccPath = ''

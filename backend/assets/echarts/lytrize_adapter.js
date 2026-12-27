@@ -2349,8 +2349,8 @@
         axis.axisLine = {lineStyle: {color: axisColor}};
         axis.splitLine = {show: showGrid && axis !== secondaryYAxis && axis.type === "value",
           lineStyle: {color: axisColor, opacity: 0.18}};
-        if (axis.type === "value" && isCompact) {
-          axis.splitNumber = isTight ? 3 : 4;
+        if (axis.type === "value") {
+          axis.splitNumber = isCompact ? (isTight ? 3 : 4) : 5;
         }
         // Axis ticks carry the chosen number format (and auto-abbreviate on compact cards).
         if (axis.type === "value" && effectiveAxisFmt) {

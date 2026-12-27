@@ -399,7 +399,7 @@ class TestPageTabsAndTitleCardR9(unittest.TestCase):
         # Verify export_service & dashboard_page wiring for per-page show_title, blank space & Page Tabs UI
         es_src = (REPO_ROOT / "backend" / "services" / "export_service.py").read_text(encoding="utf-8")
         self.assertIn('"ex_tab_position": "top-left"', es_src)
-        self.assertIn('"ex_tab_image_opacity": 45', es_src)
+        self.assertIn('"ex_tab_image_opacity": 100', es_src)
         self.assertIn('show_title: bool = True', es_src)
         self.assertIn('elif raw_title.strip() == "":', es_src)
 
