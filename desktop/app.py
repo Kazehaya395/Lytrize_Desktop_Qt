@@ -236,6 +236,28 @@ def main() -> int:
         except Exception:
             pass
 
+    # Register lytrize-asset:// before importing MainWindow/QtWebEngine widgets
+    # or constructing QApplication so Chromium sees the scheme before any
+    # QWebEngineProfile installs a handler.
+    try:
+        from PySide6.QtWebEngineCore import QWebEngineUrlScheme
+        _scheme = QWebEngineUrlScheme(b"lytrize-asset")
+        _scheme.setSyntax(QWebEngineUrlScheme.Syntax.Host)
+        _flags = QWebEngineUrlScheme.Flag.SecureScheme
+        for _flag_name in (
+            "LocalScheme",
+            "LocalAccessAllowed",
+            "CorsEnabled",
+            "FetchApiEnabled",
+        ):
+            _flag = getattr(QWebEngineUrlScheme.Flag, _flag_name, None)
+            if _flag is not None:
+                _flags |= _flag
+        _scheme.setFlags(_flags)
+        QWebEngineUrlScheme.registerScheme(_scheme)
+    except Exception as _scheme_exc:
+        log.warning("Could not register lytrize-asset:// URL scheme: %s", _scheme_exc)
+
     from PySide6.QtCore import Qt, QTimer
     from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QApplication
@@ -328,7 +350,7 @@ def main() -> int:
                             except Exception:
                                 pass
                         if idx + 25 < len(paths):
-                            QTimer.singleShot(10, lambda: _register_chunk(idx + 25))
+                            QTimer.singleShot(10, window, lambda: _register_chunk(idx + 25))
                         else:
                             register_user_installed_fonts()
                     except Exception as exc:
@@ -340,15 +362,15 @@ def main() -> int:
 
         _threading.Thread(target=_bg_discover, name="lytrize-font-scan", daemon=True).start()
 
-    QTimer.singleShot(0, _register_user_fonts_deferred)
+    QTimer.singleShot(0, window, _register_user_fonts_deferred)
 
     # Mark initial paint done shortly after show so clean rapid closes do not
     # trigger GPU crash-loop auto-demotion, while keeping the 5s health timer.
     def _mark_initial_paint_done() -> None:
         window._lytrize_initial_paint_done = True
 
-    QTimer.singleShot(500, _mark_initial_paint_done)
-    QTimer.singleShot(5000, mark_boot_healthy)
+    QTimer.singleShot(500, window, _mark_initial_paint_done)
+    QTimer.singleShot(5000, window, mark_boot_healthy)
 
     return app.exec()
 

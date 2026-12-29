@@ -335,7 +335,7 @@ class DatabaseDialog(QDialog):
         what_lay.setSpacing(6)
         src_row = QHBoxLayout()
         self.rb_table = QRadioButton("Table")
-        self.rb_query = QRadioButton("SQL query")
+        self.rb_query = QRadioButton("LyQL (SQL query)")
         self.rb_table.setChecked(True)
         src_row.addWidget(self.rb_table)
         src_row.addWidget(self.rb_query)
@@ -446,6 +446,7 @@ class DatabaseDialog(QDialog):
 
     def _on_mode_toggled(self, fields_on: bool) -> None:
         """Handle the mode toggled event."""
+        self._clear_table_explorer()
         self.fields_box.setVisible(bool(fields_on))
         self.uri_box.setVisible(not fields_on)
         self._fit_dialog_height()
@@ -491,6 +492,8 @@ class DatabaseDialog(QDialog):
                 self.le_table_filter.clear()
         if hasattr(self, "tables_box") and self.tables_box is not None:
             self.tables_box.setVisible(False)
+        if hasattr(self, "btn_browse_tables") and self.btn_browse_tables is not None:
+            self.btn_browse_tables.setEnabled(True)
 
     def _on_connector_changed(self, index: int) -> None:
         """Handle the connector changed event."""
@@ -726,6 +729,7 @@ class DatabaseDialog(QDialog):
 
     def _on_tables_failed(self, message: str) -> None:
         """Handle table discovery failure."""
+        self._clear_table_explorer()
         self._set_status(f"Could not list tables: {message}", error=True)
 
     def _on_filter_tables(self, text: str) -> None:

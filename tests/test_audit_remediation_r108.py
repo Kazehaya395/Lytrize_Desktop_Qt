@@ -262,9 +262,12 @@ class TestAuditRemediationR108(unittest.TestCase):
         postinst = (REPO_ROOT / "packaging" / "deb" / "DEBIAN" / "postinst").read_text(encoding="utf-8")
         self.assertIn("/opt/lytrize/desktop", postinst)
         self.assertIn("/opt/lytrize/plugins", postinst)
-        # pyproject license & CI bash -n
+        # pyproject license & shell script syntax check (bash -n)
         self.assertIn("license =", (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIn("bash -n", (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
+        import subprocess
+        for sh_rel in ("build_deb.sh", "build_rpm.sh", "scripts/clean_generated.sh", "scripts/update_map_boundaries.sh"):
+            proc = subprocess.run(["bash", "-n", str(REPO_ROOT / sh_rel)], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, f"bash -n failed for {sh_rel}: {proc.stderr}")
 
 
 if __name__ == "__main__":

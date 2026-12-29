@@ -378,6 +378,7 @@ def _inputs_qss():
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QDateEdit, QTimeEdit {{ background: palette(base); color: palette(window-text); border: 1px solid palette(mid); border-radius: 6px; padding: 6px 10px; font-size: {BASE_FONT_PT}pt; selection-background-color: {ACCENT}; selection-color: #ffffff; }}
 QLineEdit:hover, QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover {{ border-color: {ACCENT_LIGHT}; }}
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QDateEdit:focus, QTimeEdit:focus {{ border: 1.5px solid {ACCENT}; }}
+QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QDateEdit:disabled, QTimeEdit:disabled {{ color: palette(mid); border-color: palette(midlight); background: palette(window); }}
 QComboBox::drop-down {{ border: none; width: 24px; }}
 QComboBox::down-arrow {{ image: none; border-left: 5px solid transparent; border-right: 5px solid transparent; border-top: 6px solid palette(window-text); }}
 QComboBox QAbstractItemView {{ background: palette(base); color: palette(window-text); border: 1px solid palette(mid); border-radius: 4px; selection-background-color: {ACCENT}; selection-color: #ffffff; outline: none; }}

@@ -117,8 +117,12 @@ def read_excel_fast(
     *,
     n_rows: Optional[int] = None,
     columns: Optional[list[str] | list[int]] = None,
+    header_row: int = 0,
+    skip_rows: int = 0,
 ) -> pl.DataFrame:
     """Read an Excel sheet directly to a Polars DataFrame via Rust calamine."""
+    eff_header = max(0, int(header_row or 0))
+    eff_skip = max(0, int(skip_rows or 0))
     try:
         reader = _fastexcel_reader(source)
         kwargs: dict[str, Any] = {}
@@ -126,6 +130,10 @@ def read_excel_fast(
             kwargs["n_rows"] = int(n_rows)
         if columns is not None:
             kwargs["use_columns"] = list(columns)
+        if eff_header > 0:
+            kwargs["header_row"] = eff_header
+        if eff_skip > 0:
+            kwargs["skip_rows"] = eff_skip
         sheet = reader.load_sheet(sheet_name, **kwargs)
         df = sheet.to_polars()
         # Normalize datetime/duration precision quirks cleanly when empty
@@ -137,7 +145,9 @@ def read_excel_fast(
     import pandas as pd
     if hasattr(source, "seek"):
         source.seek(0)
-    pd_kwargs: dict[str, Any] = {"sheet_name": sheet_name}
+    pd_kwargs: dict[str, Any] = {"sheet_name": sheet_name, "header": eff_header}
+    if eff_skip > 0:
+        pd_kwargs["skiprows"] = eff_skip
     if n_rows is not None:
         pd_kwargs["nrows"] = int(n_rows)
     if columns is not None:

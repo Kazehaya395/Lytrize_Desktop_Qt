@@ -33,8 +33,11 @@ from .time_series import TimeSeriesSettings
 # that choice rather than re-rendering the existing figure -- Plotly cannot
 # switch renderer on a live figure without rebuilding it.
 RENDER_MODES = ["svg", "canvas"]
+BUBBLE_SCALES = ["Small", "Medium", "Large"]
 
 TRENDLINES = ["None", "Linear", "Logarithmic", "Polynomial", "Moving Average"]
+SCATTER_MODES = ["Scatter (raw points)", "Bubble (aggregated)"]
+BUBBLE_AGGS = ["Avg", "Sum", "Median", "Count"]
 
 
 class ScatterPlotSettings(TimeSeriesSettings):
@@ -47,12 +50,12 @@ class ScatterPlotSettings(TimeSeriesSettings):
         # two independent numeric axes plus optional colour / size encodings and
         # a trendline, and the service's scatter branch reads each by its own
         # name. Rebuilt from scratch rather than reinterpreted.
-        self._pending = {'x_col': None, 'y_col': None, 'color_col': None,
-                         'size_col': None, 'trendline': TRENDLINES[0],
-                         'palette': None}
-        for attr in ('_combo_x', '_combo_y', '_combo_color', '_combo_size',
-                     '_combo_trend', '_combo_palette', '_mo_spin', '_ms_spin',
-                     '_cb_rmode'):
+        self._pending = {'chart_mode': SCATTER_MODES[0], 'x_col': None, 'y_col': None,
+                         'color_col': None, 'size_col': None, 'agg': BUBBLE_AGGS[0],
+                         'trendline': TRENDLINES[0], 'palette': None}
+        for attr in ('_combo_mode', '_combo_x', '_combo_y', '_combo_color', '_combo_size',
+                     '_combo_agg', '_combo_trend', '_combo_palette', '_mo_spin', '_ms_spin',
+                     '_cb_rmode', '_cb_bscale'):
             if not hasattr(self, attr):
                 setattr(self, attr, None)
 
@@ -72,8 +75,14 @@ class ScatterPlotSettings(TimeSeriesSettings):
         flow = FlowGrid()
 
         nums = list(self._num_cols or [])
+        allc = [str(c) for c in (self._all_cols or [])]
+        dims = [c for c in allc if c not in nums]
+        box, self._combo_mode = self._combo_section(
+            'Chart mode', 'Raw scatter or aggregated bubbles',
+            SCATTER_MODES, SCATTER_MODES[0], self._on_mode)
+        flow.add_section(box)
         box, self._combo_x = self._combo_section(
-            'X axis', 'Numeric column for the horizontal axis',
+            'X axis', 'Metric (or Dimension in Bubble mode) for horizontal axis',
             nums if nums else [''], nums[0] if nums else '', self._on_x)
         flow.add_section(box)
         second = nums[1] if len(nums) > 1 else (nums[0] if nums else '')
@@ -81,19 +90,20 @@ class ScatterPlotSettings(TimeSeriesSettings):
             'Y axis', 'Numeric column for the vertical axis',
             nums if nums else [''], second, self._on_y)
         flow.add_section(box)
-
-        allc = [str(c) for c in (self._all_cols or [])]
         box, self._combo_color = self._combo_section(
-            'Color by', 'None = one color for every point',
-            [NONE_SENTINEL] + allc, NONE_SENTINEL, self._on_color)
+            'Color / Group', 'Category column for bubble grouping & color',
+            [NONE_SENTINEL] + dims + [c for c in nums if c not in dims], NONE_SENTINEL, self._on_color)
         flow.add_section(box)
         box, self._combo_size = self._combo_section(
-            'Size by', 'None = one size for every point',
+            'Size by', 'Numeric column driving bubble diameter',
             [NONE_SENTINEL] + nums, NONE_SENTINEL, self._on_size)
         flow.add_section(box)
-
+        box, self._combo_agg = self._combo_section(
+            'Bubble Agg', 'How to aggregate metrics per bubble in Bubble mode',
+            BUBBLE_AGGS, BUBBLE_AGGS[0], self._on_agg)
+        flow.add_section(box)
         box, self._combo_trend = self._combo_section(
-            'Trendline', 'Fitted curve drawn over the points',
+            'Trendline', 'Fitted curve drawn over numeric X/Y points',
             TRENDLINES, TRENDLINES[0], self._on_trend)
         flow.add_section(box)
 
@@ -107,14 +117,78 @@ class ScatterPlotSettings(TimeSeriesSettings):
     def _sync_pending(self):
         """Pull every Generate control's value into ``_pending``."""
         try:
+            if self._combo_mode is not None:
+                self._on_mode(self._combo_mode.currentText())
             self._on_x(self._combo_x.currentText())
             self._on_y(self._combo_y.currentText())
             self._on_color(self._combo_color.currentText())
             self._on_size(self._combo_size.currentText())
+            if self._combo_agg is not None:
+                self._on_agg(self._combo_agg.currentText())
             self._on_trend(self._combo_trend.currentText())
             self._sync_scatter_controls()
         except Exception:
             pass
+
+    def _refresh_x_choices(self):
+        """Allow Dimension columns on X axis in Bubble mode; keep numeric-only in Scatter mode."""
+        cb = getattr(self, '_combo_x', None)
+        if cb is None:
+            return
+        is_bubble = "bubble" in str(self._pending.get('chart_mode') or '').lower()
+        nums = list(self._num_cols or [])
+        allc = [str(c) for c in (self._all_cols or [])]
+        dims = [c for c in allc if c not in nums]
+        items = (nums + dims) if is_bubble else (nums if nums else [''])
+        cur = cb.currentText()
+        try:
+            cb.blockSignals(True)
+            cb.clear()
+            cb.addItems(items if items else [''])
+            if cur in items:
+                cb.setCurrentText(cur)
+            elif items:
+                cb.setCurrentIndex(0)
+            cb.blockSignals(False)
+            self._pending['x_col'] = cb.currentText() or None
+        except RuntimeError:
+            pass
+
+    def _on_mode(self, text):
+        """Handle Scatter vs Bubble mode switch."""
+        val = str(text or SCATTER_MODES[0]).strip()
+        self._pending['chart_mode'] = val if val in SCATTER_MODES else SCATTER_MODES[0]
+        self._refresh_x_choices()
+        is_bubble = "bubble" in self._pending['chart_mode'].lower()
+        if is_bubble and not self._pending.get('color_col'):
+            nums = set(self._num_cols or [])
+            dims = [str(c) for c in (self._all_cols or []) if str(c) not in nums]
+            cur_x = str(self._pending.get('x_col') or '')
+            if dims and (not cur_x or cur_x in nums):
+                first_dim = dims[0]
+                self._pending['color_col'] = first_dim
+                cb_c = getattr(self, '_combo_color', None)
+                if cb_c is not None:
+                    try:
+                        cb_c.blockSignals(True)
+                        idx = cb_c.findText(first_dim)
+                        if idx >= 0:
+                            cb_c.setCurrentIndex(idx)
+                        cb_c.blockSignals(False)
+                    except RuntimeError:
+                        pass
+        if self._combo_agg is not None:
+            try:
+                self._combo_agg.setEnabled(is_bubble)
+            except RuntimeError:
+                pass
+        self._sync_scatter_controls()
+        self._mark_dirty(emit=True)
+
+    def _on_agg(self, text):
+        """Handle Bubble aggregation choice."""
+        self._pending['agg'] = str(text) if text in BUBBLE_AGGS else BUBBLE_AGGS[0]
+        self._mark_dirty(emit=True)
 
     @staticmethod
     def _clean(text):
@@ -197,8 +271,10 @@ class ScatterPlotSettings(TimeSeriesSettings):
         dropdown looking connected while every chart was still drawn as SVG.
         """
         p = self._pending
-        return {'x_col': p.get('x_col'), 'y_col': p.get('y_col'),
+        return {'chart_mode': p.get('chart_mode', SCATTER_MODES[0]),
+                'x_col': p.get('x_col'), 'y_col': p.get('y_col'),
                 'color_col': p.get('color_col'), 'size_col': p.get('size_col'),
+                'agg': p.get('agg', BUBBLE_AGGS[0]),
                 'trendline': p.get('trendline', TRENDLINES[0]),
                 'palette': p.get('palette'),
                 'render_mode': str(self._layout_opts.get('render_mode', 'canvas'))}
@@ -215,14 +291,17 @@ class ScatterPlotSettings(TimeSeriesSettings):
         try:
             v = values or {}
             p = self._pending
-            for key, dflt in (('x_col', ''), ('y_col', ''), ('color_col', ''),
-                              ('size_col', ''), ('trendline', TRENDLINES[0]),
-                              ('palette', '')):
+            for key, dflt in (('chart_mode', SCATTER_MODES[0]), ('x_col', ''), ('y_col', ''),
+                              ('color_col', ''), ('size_col', ''), ('agg', BUBBLE_AGGS[0]),
+                              ('trendline', TRENDLINES[0]), ('palette', '')):
                 raw = v.get(key, dflt)
                 p[key] = raw if raw is not None else dflt
-            for attr, key, dflt in (('_combo_x', 'x_col', ''), ('_combo_y', 'y_col', ''),
+            self._refresh_x_choices()
+            for attr, key, dflt in (('_combo_mode', 'chart_mode', SCATTER_MODES[0]),
+                                    ('_combo_x', 'x_col', ''), ('_combo_y', 'y_col', ''),
                                     ('_combo_color', 'color_col', ''),
                                     ('_combo_size', 'size_col', ''),
+                                    ('_combo_agg', 'agg', BUBBLE_AGGS[0]),
                                     ('_combo_trend', 'trendline', TRENDLINES[0]),
                                     ('_combo_palette', 'palette', '')):
                 w = getattr(self, attr, None)
@@ -276,6 +355,16 @@ class ScatterPlotSettings(TimeSeriesSettings):
         except Exception:
             pass
         self._add_option_row(root, grid_row('Marker opacity', mo))
+
+        self._cb_bscale = QComboBox()
+        cap_widget(self._cb_bscale, 200)
+        self._cb_bscale.addItems(BUBBLE_SCALES)
+        saved_bs = str(self._layout_opts.get("bubble_scale", "medium") or "medium").strip().title()
+        self._cb_bscale.setCurrentText(saved_bs if saved_bs in BUBBLE_SCALES else "Medium")
+        self._cb_bscale.setToolTip("Bubble size multiplier when Size by is selected")
+        self._cb_bscale.currentTextChanged.connect(
+            lambda v: self._set_layout(bubble_scale=str(v or "Medium").strip().lower()))
+        self._add_option_row(root, grid_row('Bubble scale', self._cb_bscale))
 
         # -- The one remaining old "Advanced" option -------------------------
         self._cb_rmode = QComboBox()

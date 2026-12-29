@@ -38,6 +38,7 @@ ALLOWED_FORMULA_FUNCTIONS: dict[str, str] = {
     "DIVIDE": "DIVIDE(num, den, fallback=0) — safe division avoiding divide-by-zero",
     "RELATED": "RELATED(Table.Col) — reference a column from a linked lookup table",
     "COALESCE": "COALESCE(a, b, ...) — first non-null value",
+    "IFERROR": "IFERROR(expr, fallback) — return fallback when expr is null/empty",
     "IF": "IF(cond, then_val, else_val) — conditional value",
     "AND": "AND(c1, c2, ...) — all conditions true",
     "OR": "OR(c1, c2, ...) — any condition true",
@@ -48,6 +49,7 @@ ALLOWED_FORMULA_FUNCTIONS: dict[str, str] = {
     "UPPER": "UPPER(s) — uppercase text",
     "TRIM": "TRIM(s) — strip outer whitespace",
     "LENGTH": "LENGTH(s) — character length",
+    "LEN": "LEN(s) — character length (alias for LENGTH)",
     "LEFT": "LEFT(s, n) — first n characters",
     "RIGHT": "RIGHT(s, n) — last n characters",
     "MID": "MID(s, start, length) — substring (0-based start)",
@@ -65,6 +67,31 @@ ALLOWED_FORMULA_FUNCTIONS: dict[str, str] = {
     "DATE_DIFF": "DATE_DIFF(start, end, unit='days') — elapsed difference",
     "DATE_ADD": "DATE_ADD(d, amount, unit='days') — shift date",
     "DATE_TRUNC": "DATE_TRUNC(d, every='1mo') — truncate date/time",
+    "SUM": "SUM(col[, group_col]) — column or grouped total (nestable inside IF)",
+    "AVG": "AVG(col[, group_col]) — column or grouped average (alias: MEAN, AVERAGE)",
+    "MEAN": "MEAN(col[, group_col]) — column or grouped mean",
+    "AVERAGE": "AVERAGE(col[, group_col]) — column or grouped average",
+    "MEDIAN": "MEDIAN(col[, group_col]) — column or grouped median",
+    "STD": "STD(col[, group_col]) — column or grouped standard deviation",
+    "COUNT": "COUNT(col[, group_col]) — count of non-null values",
+    "MOVING_AVG": "MOVING_AVG(col, window[, group_col]) — trailing moving average over N rows",
+    "ROLLING_AVG": "ROLLING_AVG(col, window[, group_col]) — trailing rolling average over N rows",
+    "ROLLING_MEAN": "ROLLING_MEAN(col, window[, group_col]) — trailing rolling mean over N rows",
+    "MOVING_SUM": "MOVING_SUM(col, window[, group_col]) — trailing moving sum over N rows",
+    "ROLLING_SUM": "ROLLING_SUM(col, window[, group_col]) — trailing rolling sum over N rows",
+    "ROLLING_MIN": "ROLLING_MIN(col, window[, group_col]) — trailing rolling minimum over N rows",
+    "ROLLING_MAX": "ROLLING_MAX(col, window[, group_col]) — trailing rolling maximum over N rows",
+    "ROLLING_STD": "ROLLING_STD(col, window[, group_col]) — trailing rolling std dev over N rows",
+    "LAG": "LAG(col[, offset=1[, group_col]]) — value from N rows earlier",
+    "LEAD": "LEAD(col[, offset=1[, group_col]]) — value from N rows ahead",
+    "CUMSUM": "CUMSUM(col[, group_col]) — running cumulative sum",
+    "CUMMAX": "CUMMAX(col[, group_col]) — running cumulative maximum",
+    "CUMMIN": "CUMMIN(col[, group_col]) — running cumulative minimum",
+    "DIFF_PREV": "DIFF_PREV(col[, offset=1[, group_col]]) — difference from previous row",
+    "PCT_CHANGE": "PCT_CHANGE(col[, offset=1[, group_col]]) — percent change vs previous row",
+    "RANK": "RANK(col[, group_col]) — descending rank (1 = highest)",
+    "DENSE_RANK": "DENSE_RANK(col[, group_col]) — dense descending rank without gaps",
+    "ROW_NUMBER": "ROW_NUMBER([group_col]) — sequential 1-based row number",
 }
 
 
@@ -1041,8 +1068,12 @@ def compile_node(
         if fn == "EXP":
             return num0.exp(), warnings, {"dtype": pl.Float64}
         if fn == "MIN":
+            if len(exprs) == 1:
+                return num0.min(), warnings, {"dtype": pl.Float64}
             return pl.min_horizontal(exprs), warnings, {}
         if fn == "MAX":
+            if len(exprs) == 1:
+                return num0.max(), warnings, {"dtype": pl.Float64}
             return pl.max_horizontal(exprs), warnings, {}
         if fn == "DIVIDE":
             if len(exprs) < 2:
@@ -1094,6 +1125,98 @@ def compile_node(
             sep = str(node.get("separator", ""))
             return pl.concat_str([e.cast(pl.String) for e, _w, _m in args], separator=sep, ignore_nulls=True), warnings, {"dtype": pl.String}
         raise ValueError(f"Unsupported string function '{fn}'.")
+
+    if op == "agg_window_func":
+        fn = str(node.get("func") or "").upper()
+        raw_args = list(node.get("args") or [])
+
+        def _extract_group_col(arg_node: dict) -> Optional[str]:
+            if isinstance(arg_node, dict) and arg_node.get("op") == "column":
+                c = str(arg_node.get("name") or "")
+                return c if c in schema else None
+            return None
+
+        if fn == "ROW_NUMBER":
+            grp = _extract_group_col(raw_args[0]) if raw_args else None
+            res = pl.int_range(1, pl.len() + 1)
+            return (res.over([grp]) if grp else res), warnings, {"dtype": pl.Int64}
+
+        if not raw_args:
+            raise ValueError(f"{fn}() requires at least 1 argument.")
+
+        arg0_expr, w0, m0 = compile_node(raw_args[0], schema, df)
+        warnings.extend(w0)
+        num0 = _to_numeric_expr(arg0_expr, m0.get("dtype"), pl.Float64)
+
+        if fn in ("SUM", "AVG", "MEAN", "AVERAGE", "MEDIAN", "STD", "COUNT"):
+            grp = _extract_group_col(raw_args[1]) if len(raw_args) >= 2 else None
+            if fn == "SUM":
+                res = num0.sum()
+            elif fn in ("AVG", "MEAN", "AVERAGE"):
+                res = num0.mean()
+            elif fn == "MEDIAN":
+                res = num0.median()
+            elif fn == "STD":
+                res = num0.std()
+            else:
+                res = arg0_expr.count()
+            return (res.over([grp]) if grp else res), warnings, {"dtype": pl.Float64 if fn != "COUNT" else pl.UInt32}
+
+        if fn in ("MOVING_AVG", "ROLLING_AVG", "ROLLING_MEAN", "MOVING_SUM", "ROLLING_SUM", "ROLLING_MIN", "ROLLING_MAX", "ROLLING_STD"):
+            if len(raw_args) < 2 or raw_args[1].get("op") != "literal":
+                raise ValueError(f"{fn}(col, window[, group_col]) requires an integer window size as 2nd argument.")
+            win = max(1, int(raw_args[1].get("value", 3)))
+            grp = _extract_group_col(raw_args[2]) if len(raw_args) >= 3 else None
+            if fn in ("MOVING_AVG", "ROLLING_AVG", "ROLLING_MEAN"):
+                res = num0.rolling_mean(window_size=win, min_samples=1)
+            elif fn in ("MOVING_SUM", "ROLLING_SUM"):
+                res = num0.rolling_sum(window_size=win, min_samples=1)
+            elif fn == "ROLLING_MIN":
+                res = num0.rolling_min(window_size=win, min_samples=1)
+            elif fn == "ROLLING_MAX":
+                res = num0.rolling_max(window_size=win, min_samples=1)
+            else:
+                res = num0.rolling_std(window_size=win, min_samples=1)
+            return (res.over([grp]) if grp else res), warnings, {"dtype": pl.Float64}
+
+        if fn in ("LAG", "LEAD", "DIFF_PREV", "PCT_CHANGE"):
+            offset = 1
+            grp = None
+            if len(raw_args) >= 2:
+                if raw_args[1].get("op") == "literal":
+                    offset = max(1, int(raw_args[1].get("value", 1)))
+                    if len(raw_args) >= 3:
+                        grp = _extract_group_col(raw_args[2])
+                else:
+                    grp = _extract_group_col(raw_args[1])
+            shift_n = -offset if fn == "LEAD" else offset
+            if fn in ("LAG", "LEAD"):
+                shifted = arg0_expr.shift(shift_n)
+                return (shifted.over([grp]) if grp else shifted), warnings, m0
+            prev = num0.shift(offset)
+            prev_over = prev.over([grp]) if grp else prev
+            if fn == "DIFF_PREV":
+                return (num0 - prev_over), warnings, {"dtype": pl.Float64}
+            return (
+                pl.when(prev_over.is_null() | prev_over.is_nan() | (prev_over == 0))
+                .then(None)
+                .otherwise(((num0 - prev_over) * 100.0) / prev_over.abs()),
+                warnings,
+                {"dtype": pl.Float64},
+            )
+
+        if fn in ("CUMSUM", "CUMMAX", "CUMMIN"):
+            grp = _extract_group_col(raw_args[1]) if len(raw_args) >= 2 else None
+            res = num0.cum_sum() if fn == "CUMSUM" else (num0.cum_max() if fn == "CUMMAX" else num0.cum_min())
+            return (res.over([grp]) if grp else res), warnings, {"dtype": pl.Float64}
+
+        if fn in ("RANK", "DENSE_RANK"):
+            grp = _extract_group_col(raw_args[1]) if len(raw_args) >= 2 else None
+            method = "dense" if fn == "DENSE_RANK" else "min"
+            res = arg0_expr.rank(method=method, descending=True)
+            return (res.over([grp]) if grp else res), warnings, {"dtype": pl.UInt32}
+
+        raise ValueError(f"Unsupported aggregate/window function '{fn}'.")
 
     if op == "date_func":
         fn = str(node.get("func") or "").upper()
@@ -1214,6 +1337,79 @@ def compile_node(
     raise ValueError(f"Unsupported transformation node operation '{op}'.")
 
 
+def _normalize_lycalc_row_formula(raw: str) -> str:
+    """Normalize LyCalc row-formula operators outside string and backtick literals.
+
+    Supports single ``=`` for equality, ``<>`` for inequality, ``&&`` / ``||``,
+    and infix ``AND`` / ``OR`` / ``NOT`` keywords (when not called as functions)
+    so LyCalc Row formulas share the exact same operator syntax as LyCalc Measure.
+    """
+    out: list[str] = []
+    n = len(raw)
+    i = 0
+    while i < n:
+        ch = raw[i]
+        # Preserve string literals and backticked column references verbatim
+        if ch in ("'", '"', "`"):
+            quote = ch
+            start = i
+            i += 1
+            while i < n:
+                if raw[i] == "\\" and quote != "`" and i + 1 < n:
+                    i += 2
+                    continue
+                if raw[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            out.append(raw[start:i])
+            continue
+        # Two-character operators
+        two = raw[i : i + 2]
+        if two in ("==", "!=", "<=", ">="):
+            out.append(two)
+            i += 2
+            continue
+        if two == "<>":
+            out.append("!=")
+            i += 2
+            continue
+        if two == "&&":
+            out.append(" and ")
+            i += 2
+            continue
+        if two == "||":
+            out.append(" or ")
+            i += 2
+            continue
+        # Single '=' -> '==' (equality comparison in LyCalc)
+        if ch == "=":
+            out.append("==")
+            i += 1
+            continue
+        # Infix AND / OR / NOT keywords (only when NOT followed by '(')
+        if ch.isalpha() or ch == "_":
+            j = i + 1
+            while j < n and (raw[j].isalnum() or raw[j] == "_"):
+                j += 1
+            word = raw[i:j]
+            up = word.upper()
+            if up in ("AND", "OR", "NOT"):
+                k = j
+                while k < n and raw[k].isspace():
+                    k += 1
+                if k >= n or raw[k] != "(":
+                    out.append(up.lower())
+                    i = j
+                    continue
+            out.append(word)
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def formula_to_node(formula: str, columns: list[str]) -> dict[str, Any]:
     """Parse an advanced whitelisted formula string into a typed AST node tree."""
     raw = str(formula or "").strip()
@@ -1242,7 +1438,7 @@ def formula_to_node(formula: str, columns: list[str]) -> dict[str, Any]:
             return a
         return match.group(0)
 
-    # Support Lytrize / DAX standalone [Column Name] references (skipping string literals)
+    # Support LyCalc standalone [Column Name] references (skipping string literals)
     def _repl_standalone_bracket(match: re.Match) -> str:
         inner = match.group(2)
         if inner is None:
@@ -1261,6 +1457,7 @@ def formula_to_node(formula: str, columns: list[str]) -> dict[str, Any]:
         _repl_standalone_bracket,
         preprocessed,
     )
+    preprocessed = _normalize_lycalc_row_formula(preprocessed)
     try:
         tree = ast.parse(preprocessed, mode="eval")
     except SyntaxError as exc:
@@ -1368,6 +1565,10 @@ def formula_to_node(formula: str, columns: list[str]) -> dict[str, Any]:
             if len(node.args) > MAX_FUNC_ARGS:
                 raise ValueError(f"Function call exceeds max arguments ({MAX_FUNC_ARGS}).")
             fn = node.func.id.upper()
+            if fn == "LEN":
+                fn = "LENGTH"
+            elif fn == "IFERROR":
+                fn = "COALESCE"
             if fn not in ALLOWED_FORMULA_FUNCTIONS:
                 raise ValueError(f"Function '{node.func.id}' is not in the allowed formula whitelist.")
             cargs = [_convert(a, depth + 1) for a in node.args]
@@ -1376,9 +1577,10 @@ def formula_to_node(formula: str, columns: list[str]) -> dict[str, Any]:
                     raise ValueError("RELATED(Table.Column) requires a single linked table column reference.")
                 return cargs[0]
             if fn == "IF":
-                if len(cargs) != 3:
-                    raise ValueError("IF(condition, then_val, else_val) requires 3 arguments.")
-                return {"op": "conditional", "branches": [{"when": cargs[0], "then": cargs[1]}], "otherwise": cargs[2]}
+                if len(cargs) not in (2, 3):
+                    raise ValueError("IF(condition, then_val[, else_val]) requires 2 or 3 arguments.")
+                else_branch = cargs[2] if len(cargs) == 3 else {"op": "literal", "value": None}
+                return {"op": "conditional", "branches": [{"when": cargs[0], "then": cargs[1]}], "otherwise": else_branch}
             if fn in ("AND", "OR"):
                 return {"op": "logical", "func": fn.lower(), "args": cargs}
             if fn == "NOT":
@@ -1408,6 +1610,14 @@ def formula_to_node(formula: str, columns: list[str]) -> dict[str, Any]:
                 return {"op": "string_func", "func": fn, "args": cargs}
             if fn in ("YEAR", "QUARTER", "MONTH", "DAY", "WEEK", "WEEKDAY", "HOUR", "DATE_DIFF", "DATE_ADD", "DATE_TRUNC"):
                 return {"op": "date_func", "func": fn, "args": cargs}
+            if fn in (
+                "SUM", "AVG", "MEAN", "AVERAGE", "MEDIAN", "STD", "COUNT",
+                "MOVING_AVG", "ROLLING_AVG", "ROLLING_MEAN",
+                "MOVING_SUM", "ROLLING_SUM", "ROLLING_MIN", "ROLLING_MAX", "ROLLING_STD",
+                "LAG", "LEAD", "CUMSUM", "CUMMAX", "CUMMIN",
+                "DIFF_PREV", "PCT_CHANGE", "RANK", "DENSE_RANK", "ROW_NUMBER",
+            ):
+                return {"op": "agg_window_func", "func": fn, "args": cargs}
             return {"op": "math_func", "func": fn, "args": cargs}
         raise ValueError(f"Unsupported expression syntax '{type(node).__name__}'.")
 

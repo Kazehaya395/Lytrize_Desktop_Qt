@@ -40,7 +40,7 @@ body{font-family:Inter,'Noto Sans','Noto Emoji',sans-serif}
   function structSigOf(m){
     const d=(m&&m.display)||{}, dt=(m&&m.data)||{}, mp=(dt.map)||{};
     const ser=(dt.series||[]).map(function(s){return String(s.type||'')+':'+String(s.axis||0);}).join(',');
-    return [m&&m.chart_type||'',d.orientation||'',d.dual_axis?1:0,d.dual_axis_orientation||'',d.x_title||'',d.y_title||'',d.x2_title||'',d.y2_title||'',d.map_visualization||'',mp.id||'',d.map_basemap||'',d.map_theme||'',d.map_projection||'',d.map_scope||'',d.donut?1:0,d.donut_center_total?1:0,d.center_total_agg||'',d.colorbar_position||'',d.colorbar_orientation||'',d.colorbar_title||'',(d.labels&&d.labels.show)?1:0,d.primary_show_value_labels===undefined?'':(d.primary_show_value_labels?1:0),d.secondary_show_value_labels===undefined?'':(d.secondary_show_value_labels?1:0),legendClickModeOf(m),ser].join('|');
+    const lg=(d.legend)||{}, lb=(d.labels)||{}; return [m&&m.chart_type||'',d.orientation||'',d.dual_axis?1:0,d.dual_axis_orientation||'',d.x_title||'',d.y_title||'',d.x2_title||'',d.y2_title||'',d.map_visualization||'',mp.id||'',d.map_basemap||'',d.map_theme||'',d.map_projection||'',d.map_scope||'',d.donut?1:0,d.donut_center_total?1:0,d.center_total_agg||'',d.colorbar_position||'',d.colorbar_orientation||'',d.colorbar_title||'',d.show_colorbar===false?0:1,d.calendar_orient||'',d.show_grid===false?0:1,d.show_border?1:0,lg.show===false?0:1,lg.position||'',lg.layout||'',lb.show?1:0,lb.position||'',d.funnel_label_position||'',d.sunburst_label_rotate||'',d.sunburst_node_click||'',d.sunburst_inner_radius||0,d.sunburst_sort||'',d.color_spread||'',d.sankey_orient||'',d.primary_show_value_labels===undefined?'':(d.primary_show_value_labels?1:0),d.secondary_show_value_labels===undefined?'':(d.secondary_show_value_labels?1:0),legendClickModeOf(m),ser].join('|');
   }
   let mapLoadFailed=false;
   const pendingMaps={};
@@ -122,7 +122,7 @@ body{font-family:Inter,'Noto Sans','Noto Emoji',sans-serif}
     try{
       if(!canMerge && hasPainted){ chart.clear(); }
       chart.setOption(window.LytrizeEChartsAdapter.buildOption(model,w,h,root),
-                      canMerge ? {notMerge:false,replaceMerge:['series','graphic'],lazyUpdate:true} : {notMerge:true,lazyUpdate:false});
+                      canMerge ? {notMerge:false,replaceMerge:['series','graphic','legend','visualMap','calendar'],lazyUpdate:true} : {notMerge:true,lazyUpdate:false});
       if(!hasPainted || w !== prevW || h !== prevH){
         chart.resize({width:w,height:h});
       }
@@ -527,7 +527,7 @@ class EChartsWebView(QWidget):
         """Handle widget show initialization."""
         super().showEvent(event)
         if self._view is not None and self._loaded and self._model is not None:
-            QTimer.singleShot(0, self.ensure_painted)
+            QTimer.singleShot(0, self, self.ensure_painted)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         """Handle widget close cleanup."""

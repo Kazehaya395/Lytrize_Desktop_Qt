@@ -169,12 +169,13 @@ def plugin_dirs() -> list[Path]:
         if exe_plugins != frozen_root / "plugins":
             dirs.append(exe_plugins)
     dirs.append(_REPO_ROOT / "plugins")
-    dirs.append(_DEFAULT_USER_DIR)
+    allow_custom = str(os.environ.get(_ALLOW_CUSTOM_PLUGINS_ENV, "") or "").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+    if allow_custom:
+        dirs.append(_DEFAULT_USER_DIR)
     env = os.environ.get(_ENV_VAR) or ""
     if env.strip():
-        allow_custom = str(os.environ.get(_ALLOW_CUSTOM_PLUGINS_ENV, "") or "").strip().lower() in (
-            "1", "true", "yes", "on",
-        )
         if allow_custom:
             for raw in env.split(os.pathsep):
                 raw = raw.strip()

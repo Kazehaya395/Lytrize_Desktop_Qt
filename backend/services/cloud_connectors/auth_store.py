@@ -260,14 +260,17 @@ class LocalTokenStore:
             if hasattr(os, "O_NOFOLLOW"):
                 flags |= os.O_NOFOLLOW
             fd = os.open(str(path), flags, 0o600)
+            fh = None
             try:
-                with os.fdopen(fd, "wb") as fh:
+                fh = os.fdopen(fd, "wb")
+                with fh:
                     fh.write(payload)
             except Exception:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
+                if fh is None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
                 raise
         else:
             path.write_bytes(payload)

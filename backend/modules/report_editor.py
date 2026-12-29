@@ -101,8 +101,8 @@ EDITOR_CSS = """
    A tile alone was NOT enough: a chart's plot can reach past its tile and stay
    under the neighbouring card, which is exactly how a just-added KPI vanished
    behind a chart. */
-.ly-new { z-index: 75 !important; animation: ly-new-arrival 1.1s ease-out 2; }
-.chart-card.ly-new-inner { z-index: 85 !important; }
+.ly-new { z-index: 860 !important; animation: ly-new-arrival 1.1s ease-out 2; }
+.chart-card.ly-new-inner { z-index: 870 !important; }
 .ly-new > .ly-sel {
   display: block;
   inset: 0;
@@ -130,7 +130,8 @@ EDITOR_CSS = """
 /* While a card is being dragged or resized the border goes hot: a bright
    outline plus an expanding accent glow, so an in-progress gesture reads as
    alive. The class lives only for the duration of the gesture. */
-.ly-working { z-index: 40; will-change: left, top, width, height; }
+.ly-editing .tile { contain: layout style; }
+.ly-working { z-index: 40; will-change: transform; }
 @keyframes ly-glow-pulse {
   0%, 100% { box-shadow: 0 0 0 2px __ACCENT__,
              0 0 14px 2px __GLOW_SOFT__, inset 0 0 10px __GLOW_INNER__; }
@@ -231,9 +232,32 @@ EDITOR_CSS = """
 .ly-btn.ly-btn-clear { background: #64748b; }
 .ly-btn.ly-btn-clear:hover { background: #94a3b8; }
 
-/* A card being dragged must not also interact with the ECharts canvas. */
+/* A card being dragged must not interact with charts or trigger hover churn on sibling tiles. */
 .ly-dragging { user-select: none; }
 .ly-dragging .chart { pointer-events: none !important; }
+.ly-dragging .tile:not(.ly-working) { pointer-events: none !important; }
+body.ly-tiling .tile:not(.ly-working) {
+  transition: left 160ms cubic-bezier(0.2, 0.8, 0.2, 1),
+              top 160ms cubic-bezier(0.2, 0.8, 0.2, 1),
+              width 160ms cubic-bezier(0.2, 0.8, 0.2, 1),
+              height 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+body.ly-tiling.ly-dragging .tile.ly-working {
+  opacity: 0.86;
+  box-shadow: 0 14px 34px rgba(15, 23, 42, 0.28) !important;
+  z-index: 9999 !important;
+  transition: none !important;
+}
+.ly-tile-dropzone {
+  position: absolute;
+  pointer-events: none;
+  border: 2px dashed __ACCENT__;
+  background: __ACCENT__22;
+  border-radius: 10px;
+  z-index: 9990;
+  transition: left 110ms ease, top 110ms ease, width 110ms ease, height 110ms ease;
+}
+.ly-gif-freeze { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 1; }
 
 /* The notes box becomes editable in place while editing. */
 .ly-editing .notes { cursor: text; }
@@ -465,8 +489,8 @@ EDITOR_JS = r"""
    * area? Used only during a gesture to paint the affordance red -- dropping
    * with an overlap is allowed (the user asked for a warning, not a block,
    * and forbidding the drop could strand a card under another one). */
-  function overlapHit(el) {
-    var r = el.getBoundingClientRect();
+  function overlapHit(el, rectOverride) {
+    var r = rectOverride || el.getBoundingClientRect();
     if (r.width <= 0 || r.height <= 0) return false;
     var rects = (drag && drag.otherRects) || null;
     if (!rects) {
@@ -531,8 +555,11 @@ EDITOR_JS = r"""
     /* The canvas has a fixed height from the server. A card dragged past it
      * would land outside the scrollable area, so the canvas is grown live for
      * the duration of the gesture and restored on release. */
-    if (host && g.y + g.h > host.offsetHeight) {
-      host.style.height = (g.y + g.h) + 'px';
+    var curH = (drag && drag.hostMinH) ? drag.hostMinH : (host ? host.offsetHeight : 0);
+    if (host && g.y + g.h > curH) {
+      var nextH = g.y + g.h;
+      host.style.height = nextH + 'px';
+      if (drag) drag.hostMinH = nextH;
     }
     gh.classList.add('on');
   }
@@ -555,6 +582,7 @@ EDITOR_JS = r"""
     return isMapCard(el) && !!t.closest('.chart');
   }
 
+  var _lastSelectedChartUid = null;
   function select(el, opts) {
     Array.prototype.forEach.call(
       document.querySelectorAll('.ly-selected, .ly-focus-card, .ly-focus-tile'),
@@ -580,7 +608,21 @@ EDITOR_JS = r"""
         try { el.focus({ preventScroll: true }); } catch (e) { el.focus(); }
       }
     }
+    var selUid = (el && el.classList && el.classList.contains('chart-card'))
+      ? String(el.getAttribute('data-uid') || '')
+      : '';
+    if (selUid !== _lastSelectedChartUid) {
+      _lastSelectedChartUid = selUid;
+      if (bridge && bridge.actionRequested) {
+        try { bridge.actionRequested(selUid, 'chart-select'); } catch (e) {}
+      }
+    }
   }
+  document.addEventListener('pointerdown', function (ev) {
+    if (!document.body.classList.contains('ly-editing')) return;
+    if (ev.target && ev.target.closest && ev.target.closest('.tile')) return;
+    select(null);
+  }, true);
   /* Refit ECharts after a dashboard card changes size. Single-flight per
    * card via requestAnimationFrame: called on EVERY pointermove of a resize
    * drag, an unthrottled chart.resize() here doubled the paint cost on top of
@@ -599,6 +641,408 @@ EDITOR_JS = r"""
     });
   }
   /* ---- gestures ------------------------------------------------------- */
+  /* ---- Hyprland-style interactive tiling window manager --------------- */
+  var TILING = false;
+  var TILE_GAP_PX = 8;
+  var TILE_GAP_FRAC = 0.008;
+  var tileDropZone = null;
+
+  window.__lytrizeSetTilingMode = function (on) {
+    TILING = !!on;
+    document.body.classList.toggle('ly-tiling', TILING);
+    if (!TILING && tileDropZone) { tileDropZone.remove(); tileDropZone = null; }
+  };
+
+  function tileFamily(el) {
+    if (!el || !el.classList) return 'body';
+    if (el.classList.contains('kpi-card') || el.classList.contains('slicer-card')) return 'strip';
+    if (el.classList.contains('title-card') || el.classList.contains('timestamp-card')) return 'header';
+    return 'body';
+  }
+
+  function snapshotAllTiles() {
+    var snap = {};
+    cards().forEach(function (el) {
+      var u = uidOf(el);
+      if (u) snap[u] = readGeom(el);
+    });
+    return snap;
+  }
+
+  function elByUidMap() {
+    var m = {};
+    cards().forEach(function (el) {
+      var u = uidOf(el);
+      if (u) m[u] = el;
+    });
+    return m;
+  }
+
+  function showTileDropZone(host, g) {
+    if (!host || !g) return;
+    if (!tileDropZone || tileDropZone.parentElement !== host) {
+      if (tileDropZone) tileDropZone.remove();
+      tileDropZone = document.createElement('div');
+      tileDropZone.className = 'ly-tile-dropzone';
+      host.appendChild(tileDropZone);
+    }
+    tileDropZone.style.left = (g.x * 100) + '%';
+    tileDropZone.style.top = g.y + 'px';
+    tileDropZone.style.width = (g.w * 100) + '%';
+    tileDropZone.style.height = g.h + 'px';
+  }
+
+  function clearTileDropZone() {
+    if (tileDropZone) { tileDropZone.remove(); tileDropZone = null; }
+  }
+
+  function groupFamilyRows(familyUids, geomMap) {
+    var items = familyUids.filter(function (u) { return !!geomMap[u]; }).map(function (u) {
+      return {uid: u, g: geomMap[u]};
+    });
+    items.sort(function (a, b) {
+      if (Math.abs(a.g.y - b.g.y) > 18) return a.g.y - b.g.y;
+      return a.g.x - b.g.x;
+    });
+    var rows = [];
+    items.forEach(function (it) {
+      if (!rows.length || Math.abs(it.g.y - rows[rows.length - 1].y) > 18) {
+        rows.push({y: it.g.y, h: it.g.h, uids: [it.uid]});
+      } else {
+        var r = rows[rows.length - 1];
+        r.uids.push(it.uid);
+        r.h = Math.max(r.h, it.g.h);
+      }
+    });
+    rows.forEach(function (r) {
+      r.uids.sort(function (a, b) { return geomMap[a].x - geomMap[b].x; });
+    });
+    return rows;
+  }
+
+  function isCompactCard(el) {
+    if (!el || !el.classList) return false;
+    return el.classList.contains('kpi-card') || el.classList.contains('slicer-card');
+  }
+
+  function isTitleOrHeader(el) {
+    if (!el || !el.classList) return false;
+    return el.classList.contains('title-card') || el.classList.contains('timestamp-card');
+  }
+
+  function layoutAllRows(rows, startY, initMap, elMap) {
+    var out = {};
+    var y = startY;
+    rows.forEach(function (row) {
+      if (!row.uids.length) return;
+      var n = row.uids.length;
+      var rowH = 0;
+      var hasBody = false;
+      var hasTitle = false;
+      row.uids.forEach(function (u) {
+        var el = elMap[u];
+        var initG = initMap[u];
+        var hVal = initG ? initG.h : floorFor(el);
+        rowH = Math.max(rowH, hVal, floorFor(el));
+        if (!isCompactCard(el) && !isTitleOrHeader(el)) hasBody = true;
+        if (isTitleOrHeader(el)) hasTitle = true;
+      });
+      var avail = Math.max(0.05, 1.0 - TILE_GAP_FRAC * Math.max(0, n - 1));
+      // Stretch full width when row has a Chart/Story card, a Title card, or >= 4 cards,
+      // or when compact KPIs/slicers already fill >= 70% of the row.
+      var stretchFull = hasBody || hasTitle || n >= 4;
+      if (!stretchFull) {
+        var natSum = 0;
+        row.uids.forEach(function (u) { natSum += (initMap[u] ? initMap[u].w : 0.22); });
+        if (natSum + TILE_GAP_FRAC * Math.max(0, n - 1) >= 0.70) stretchFull = true;
+      }
+      var x = 0;
+      if (stretchFull) {
+        // When a Title shares a row with compact KPIs/Slicers, keep KPIs/Slicers
+        // near their natural compact width and let the Title flex to fill the rest!
+        if (hasTitle && !hasBody && n > 1) {
+          var compactSum = 0, titleCount = 0;
+          row.uids.forEach(function (u) {
+            if (isTitleOrHeader(elMap[u])) titleCount++;
+            else compactSum += Math.max(minWidthFor(elMap[u]), Math.min(0.32, initMap[u] ? initMap[u].w : 0.18));
+          });
+          var titleRem = Math.max(0.20 * titleCount, avail - compactSum);
+          var rawWidths = row.uids.map(function (u) {
+            if (isTitleOrHeader(elMap[u])) return titleRem / Math.max(1, titleCount);
+            return Math.max(minWidthFor(elMap[u]), Math.min(0.32, initMap[u] ? initMap[u].w : 0.18));
+          });
+          var rawTotal = rawWidths.reduce(function (a, b) { return a + b; }, 0) || 1;
+          var scale = avail / rawTotal;
+          row.uids.forEach(function (u, idx) {
+            var mw = minWidthFor(elMap[u]);
+            var wFinal = (idx === n - 1) ? Math.max(mw, 1.0 - x) : Math.max(mw, rawWidths[idx] * scale);
+            out[u] = {
+              x: Math.round(x * 10000) / 10000,
+              y: Math.round(y * 100) / 100,
+              w: Math.round(wFinal * 10000) / 10000,
+              h: Math.round(rowH * 100) / 100
+            };
+            x += wFinal + TILE_GAP_FRAC;
+          });
+        } else {
+          var wEach = avail / n;
+          row.uids.forEach(function (u, idx) {
+            var mw = minWidthFor(elMap[u]);
+            var wFinal = (idx === n - 1) ? Math.max(mw, 1.0 - x) : Math.max(mw, wEach);
+            out[u] = {
+              x: Math.round(x * 10000) / 10000,
+              y: Math.round(y * 100) / 100,
+              w: Math.round(wFinal * 10000) / 10000,
+              h: Math.round(rowH * 100) / 100
+            };
+            x += wFinal + TILE_GAP_FRAC;
+          });
+        }
+      } else {
+        row.uids.forEach(function (u) {
+          var mw = minWidthFor(elMap[u]);
+          var wFinal = Math.max(mw, Math.min(1.0 - x, initMap[u] ? initMap[u].w : 0.22));
+          out[u] = {
+            x: Math.round(x * 10000) / 10000,
+            y: Math.round(y * 100) / 100,
+            w: Math.round(wFinal * 10000) / 10000,
+            h: Math.round(rowH * 100) / 100
+          };
+          x += wFinal + TILE_GAP_FRAC;
+        });
+      }
+      y = Math.round((y + rowH + TILE_GAP_PX) * 100) / 100;
+    });
+    return {map: out, endY: y};
+  }
+
+  function computeTilingMovePlan(dragEl, clientX, clientY, initMap, hostRect) {
+    var dragUid = uidOf(dragEl);
+    var elMap = elByUidMap();
+    var allUids = Object.keys(initMap).filter(function (u) { return !!elMap[u]; });
+    if (allUids.length < 2 || !hostRect || hostRect.width <= 0) {
+      return {plan: initMap, targetRect: initMap[dragUid], changed: false};
+    }
+
+    // Cursor in board-relative coordinates (x fraction 0..1, y px)
+    var cxFrac = (clientX - hostRect.left) / hostRect.width;
+    var cyPx = clientY - hostRect.top;
+
+    // Hit-test against ANY other card's initMap rectangle (allows Title + KPIs + Slicers + Charts freely!)
+    var hitUid = null, rx = 0.5, ry = 0.5;
+    for (var i = 0; i < allUids.length; i++) {
+      var u = allUids[i];
+      if (u === dragUid) continue;
+      var g = initMap[u];
+      if (cxFrac >= g.x && cxFrac <= g.x + g.w && cyPx >= g.y && cyPx <= g.y + g.h) {
+        hitUid = u;
+        rx = g.w > 0 ? (cxFrac - g.x) / g.w : 0.5;
+        ry = g.h > 0 ? (cyPx - g.y) / g.h : 0.5;
+        break;
+      }
+    }
+    if (!hitUid) {
+      return {plan: initMap, targetRect: initMap[dragUid], changed: false};
+    }
+
+    var plan = {};
+    allUids.forEach(function (u) {
+      var g = initMap[u];
+      plan[u] = {x: g.x, y: g.y, w: g.w, h: g.h};
+    });
+
+    var action = 'swap';
+    if (rx < 0.28) action = 'insert-left';
+    else if (rx > 0.72) action = 'insert-right';
+    else if (ry < 0.20) action = 'row-above';
+    else if (ry > 0.80) action = 'row-below';
+
+    // Only do a direct 1:1 rectangle swap when both cards have similar heights;
+    // if heights differ (e.g. KPI onto Title or KPI onto Chart), reflow rows cleanly!
+    if (action === 'swap' && Math.abs(initMap[dragUid].h - initMap[hitUid].h) <= 24) {
+      var a = initMap[dragUid], b = initMap[hitUid];
+      plan[dragUid] = {x: b.x, y: b.y, w: b.w, h: b.h};
+      plan[hitUid] = {x: a.x, y: a.y, w: a.w, h: a.h};
+      return {plan: plan, targetRect: plan[dragUid], changed: true};
+    }
+
+    var rows = groupFamilyRows(allUids, initMap);
+    var minY = rows.length ? Math.min(rows[0].y, 0) : 0;
+    if (rows.length && rows[0].y >= 0) minY = rows[0].y;
+
+    // Remove dragUid from its current row
+    rows.forEach(function (r) {
+      r.uids = r.uids.filter(function (u) { return u !== dragUid; });
+    });
+    rows = rows.filter(function (r) { return r.uids.length > 0; });
+
+    var tgtRowIdx = -1, tgtPos = -1;
+    for (var rIdx = 0; rIdx < rows.length; rIdx++) {
+      var p = rows[rIdx].uids.indexOf(hitUid);
+      if (p >= 0) { tgtRowIdx = rIdx; tgtPos = p; break; }
+    }
+    if (tgtRowIdx < 0) {
+      return {plan: initMap, targetRect: initMap[dragUid], changed: false};
+    }
+
+    if (action === 'insert-left') {
+      rows[tgtRowIdx].uids.splice(tgtPos, 0, dragUid);
+    } else if (action === 'insert-right' || action === 'swap') {
+      rows[tgtRowIdx].uids.splice(tgtPos + 1, 0, dragUid);
+    } else if (action === 'row-above') {
+      rows.splice(tgtRowIdx, 0, {y: 0, h: initMap[dragUid].h, uids: [dragUid]});
+    } else if (action === 'row-below') {
+      rows.splice(tgtRowIdx + 1, 0, {y: 0, h: initMap[dragUid].h, uids: [dragUid]});
+    }
+
+    var packed = layoutAllRows(rows, minY, initMap, elMap);
+    Object.keys(packed.map).forEach(function (u) { plan[u] = packed.map[u]; });
+    return {plan: plan, targetRect: plan[dragUid], changed: true};
+  }
+
+  function computeTilingResizePlan(dragEl, edge, dx, dy, cw, initMap) {
+    var dragUid = uidOf(dragEl);
+    var start = initMap[dragUid];
+    var elMap = elByUidMap();
+    var allUids = Object.keys(initMap);
+    var plan = {};
+    allUids.forEach(function (u) {
+      var g = initMap[u];
+      plan[u] = {x: g.x, y: g.y, w: g.w, h: g.h};
+    });
+    var changed = false;
+    var isLeft = edge.indexOf('left') >= 0;
+    var isRight = edge.indexOf('right') >= 0;
+    var isTop = edge.indexOf('top') >= 0;
+    var isBottom = edge.indexOf('bottom') >= 0;
+
+    // 1. Horizontal shared-gutter border resize (works across ANY row neighbors!)
+    if ((isLeft || isRight) && cw > 0) {
+      var df = dx / cw;
+      var minW = minWidthFor(dragEl);
+      var nbUid = null;
+      for (var i = 0; i < allUids.length; i++) {
+        var u = allUids[i];
+        if (u === dragUid || !elMap[u]) continue;
+        var g = initMap[u];
+        if (Math.abs(g.y - start.y) > 18) continue;
+        if (isRight && Math.abs((start.x + start.w + TILE_GAP_FRAC) - g.x) < 0.045) {
+          nbUid = u; break;
+        }
+        if (isLeft && Math.abs((g.x + g.w + TILE_GAP_FRAC) - start.x) < 0.045) {
+          nbUid = u; break;
+        }
+      }
+      if (nbUid) {
+        var nb = initMap[nbUid];
+        var nbMinW = minWidthFor(elMap[nbUid]);
+        if (isRight) {
+          var maxGrow = nb.w - nbMinW;
+          var minShrink = -(start.w - minW);
+          var clampedDf = Math.max(minShrink, Math.min(maxGrow, df));
+          plan[dragUid].w = Math.round((start.w + clampedDf) * 10000) / 10000;
+          plan[nbUid].x = Math.round((nb.x + clampedDf) * 10000) / 10000;
+          plan[nbUid].w = Math.round((nb.w - clampedDf) * 10000) / 10000;
+          changed = true;
+        } else if (isLeft) {
+          var maxLeft = -(nb.w - nbMinW);
+          var maxRight = start.w - minW;
+          var clampedDfL = Math.max(maxLeft, Math.min(maxRight, df));
+          plan[nbUid].w = Math.round((nb.w + clampedDfL) * 10000) / 10000;
+          plan[dragUid].x = Math.round((start.x + clampedDfL) * 10000) / 10000;
+          plan[dragUid].w = Math.round((start.w - clampedDfL) * 10000) / 10000;
+          changed = true;
+        }
+      }
+    }
+
+    // 2. Vertical row-coupled resize (resizes all cards on the same row & shifts lower rows cleanly)
+    if (isBottom || isTop) {
+      var minH = floorFor(dragEl);
+      var rowSibs = allUids.filter(function (u) {
+        return elMap[u] && Math.abs(initMap[u].y - start.y) <= 18;
+      });
+      rowSibs.forEach(function (u) { minH = Math.max(minH, floorFor(elMap[u])); });
+      var deltaH = isBottom ? dy : -dy;
+      var newH = Math.max(minH, Math.round((start.h + deltaH) * 100) / 100);
+      var actualDelta = Math.round((newH - start.h) * 100) / 100;
+      if (Math.abs(actualDelta) > 0.25) {
+        rowSibs.forEach(function (u) { plan[u].h = newH; });
+        var oldRowBottom = start.y + start.h;
+        allUids.forEach(function (u) {
+          if (rowSibs.indexOf(u) >= 0) return;
+          if (initMap[u].y >= oldRowBottom - 4) {
+            plan[u].y = Math.max(0, Math.round((initMap[u].y + actualDelta) * 100) / 100);
+          }
+        });
+        changed = true;
+      }
+    }
+    return {plan: plan, changed: changed};
+  }
+
+  function applyTilingPlanToDom(plan, skipUid) {
+    var elMap = elByUidMap();
+    Object.keys(plan).forEach(function (u) {
+      if (u === skipUid) return;
+      var el = elMap[u];
+      if (!el) return;
+      applyGeom(el, plan[u]);
+    });
+  }
+
+  function refitChangedCards(prevMap, nextMap) {
+    var elMap = elByUidMap();
+    var changedEls = [];
+    Object.keys(nextMap).forEach(function (u) {
+      var el = elMap[u];
+      if (!el) return;
+      var a = prevMap[u], b = nextMap[u];
+      if (!a || Math.abs(a.w - b.w) > 0.001 || Math.abs(a.h - b.h) > 1) {
+        changedEls.push(el);
+        refit(el);
+      }
+    });
+    if (changedEls.length) {
+      setTimeout(function () {
+        changedEls.forEach(function (el) { refit(el); });
+      }, 190);
+    }
+  }
+
+  function resizeBoardHeightToFit(host) {
+    if (!FREE || !host) return;
+    var minH = Number(host.dataset.minHeight || 0);
+    if (!Number.isFinite(minH) || minH < 0) minH = 0;
+    var maxBottom = 0;
+    cards().forEach(function (el) {
+      maxBottom = Math.max(maxBottom, el.offsetTop + el.offsetHeight);
+    });
+    host.style.height = Math.ceil(Math.max(minH, window.innerHeight || 0, maxBottom + 32)) + 'px';
+  }
+
+  function findDirectionalNeighbor(el, dir) {
+    var src = readGeom(el);
+    var scx = src.x + src.w / 2, scy = src.y + src.h / 2;
+    var fam = tileFamily(el);
+    var best = null, bestScore = Infinity;
+    cards().forEach(function (other) {
+      if (other === el) return;
+      var g = readGeom(other);
+      var ocx = g.x + g.w / 2, ocy = g.y + g.h / 2;
+      var dx = ocx - scx, dy = ocy - scy;
+      if (dir === 'ArrowLeft' && dx >= -0.02) return;
+      if (dir === 'ArrowRight' && dx <= 0.02) return;
+      if (dir === 'ArrowUp' && dy >= -10) return;
+      if (dir === 'ArrowDown' && dy <= 10) return;
+      var primary = (dir === 'ArrowLeft' || dir === 'ArrowRight') ? Math.abs(dx) * 1000 : Math.abs(dy);
+      var cross = (dir === 'ArrowLeft' || dir === 'ArrowRight') ? Math.abs(dy) : Math.abs(dx) * 1000;
+      var score = primary + cross * 2.5;
+      if (score < bestScore) { bestScore = score; best = other; }
+    });
+    return best;
+  }
+
   var drag = null;
   function begin(mode, edge) {
     return function (ev) {
@@ -627,22 +1071,97 @@ EDITOR_JS = r"""
       drag = {mode: mode, edge: edge, el: card, start: readGeom(card),
               grabX: ev.clientX, grabY: ev.clientY,
               originX: r.left, originY: r.top,
+              cardW: r.width, cardH: r.height,
               canvasW: canvasSize(card).w,
               hostMinH: hostMinH,
-              otherRects: otherRects, pending: null};
+              otherRects: otherRects, pending: null,
+              tileInit: (FREE && TILING) ? snapshotAllTiles() : null,
+              hostRect: host ? host.getBoundingClientRect() : null,
+              tilePlan: null,
+              rafId: 0, lastClientX: ev.clientX, lastClientY: ev.clientY, hasMove: false};
       document.body.classList.add('ly-dragging');
+      freezeAnimatedMedia();
       card.classList.add('ly-working');
       card.classList.remove('ly-overlap');
     };
   }
 
-  function move(ev) {
+  function isLikelyAnimatedImg(img) {
+    var src = String((img && (img.currentSrc || img.src)) || '').toLowerCase();
+    return src.indexOf('.gif') >= 0 || src.indexOf('data:image/gif') === 0 ||
+           src.indexOf('.webp') >= 0 || src.indexOf('data:image/webp') === 0;
+  }
+
+  function freezeAnimatedMedia() {
+    try {
+      var imgs = document.querySelectorAll('.tile img');
+      for (var i = 0; i < imgs.length; i++) {
+        var img = imgs[i];
+        if (!isLikelyAnimatedImg(img)) continue;
+        if (!img.complete || !img.naturalWidth || !img.naturalHeight) continue;
+        if (img.getAttribute('data-ly-frozen') === '1') continue;
+        var parent = img.parentElement;
+        if (!parent) continue;
+        var w = img.clientWidth || img.naturalWidth;
+        var h = img.clientHeight || img.naturalHeight;
+        if (w <= 0 || h <= 0) continue;
+        var cv = document.createElement('canvas');
+        cv.className = 'ly-gif-freeze';
+        cv.width = Math.min(w, 1280);
+        cv.height = Math.min(h, 1280);
+        var ctx = cv.getContext('2d');
+        if (!ctx) continue;
+        ctx.drawImage(img, 0, 0, cv.width, cv.height);
+        img.setAttribute('data-ly-frozen', '1');
+        img.style.visibility = 'hidden';
+        parent.insertBefore(cv, img);
+      }
+    } catch (e) {}
+  }
+
+  function unfreezeAnimatedMedia() {
+    try {
+      var canvases = document.querySelectorAll('canvas.ly-gif-freeze');
+      for (var i = 0; i < canvases.length; i++) {
+        if (canvases[i].parentElement) canvases[i].parentElement.removeChild(canvases[i]);
+      }
+      var imgs = document.querySelectorAll('img[data-ly-frozen="1"]');
+      for (var j = 0; j < imgs.length; j++) {
+        imgs[j].style.visibility = '';
+        imgs[j].removeAttribute('data-ly-frozen');
+      }
+    } catch (e) {}
+  }
+
+  function applyDragFrame() {
     if (!drag) return;
+    drag.rafId = 0;
     var el = drag.el;
     var g = {x: drag.start.x, y: drag.start.y,
              w: drag.start.w, h: drag.start.h};
-    var dx = ev.clientX - drag.grabX, dy = ev.clientY - drag.grabY;
+    var dx = drag.lastClientX - drag.grabX, dy = drag.lastClientY - drag.grabY;
 
+    if (FREE && TILING && drag.tileInit) {
+      var cwT = drag.canvasW || canvasSize(el).w || 1;
+      if (drag.mode === 'move') {
+        el.style.transform = 'translate3d(' + dx + 'px,' + dy + 'px,0)';
+        var resM = computeTilingMovePlan(el, drag.lastClientX, drag.lastClientY, drag.tileInit, drag.hostRect);
+        drag.tilePlan = resM.plan;
+        drag.tileChanged = resM.changed;
+        applyTilingPlanToDom(resM.plan, uidOf(el));
+        showTileDropZone(canvasOf(el), resM.targetRect);
+        el.classList.remove('ly-overlap');
+        return;
+      } else {
+        var resR = computeTilingResizePlan(el, drag.edge || '', dx, dy, cwT, drag.tileInit);
+        drag.tilePlan = resR.plan;
+        drag.tileChanged = resR.changed;
+        applyTilingPlanToDom(resR.plan, null);
+        refit(el);
+        el.classList.remove('ly-overlap');
+        return;
+      }
+    }
     if (FREE) {
       /* Pixel-for-pixel, no pitch, no rounding. The grab offset was captured at
        * pointerdown, so the card keeps the exact point under the cursor rather
@@ -692,9 +1211,9 @@ EDITOR_JS = r"""
     else {
       var gr = el.parentElement.getBoundingClientRect();
       if (drag.mode === 'move') {
-        g.x = snapCol(el, ev.clientX - drag.grabX - gr.left
+        g.x = snapCol(el, drag.lastClientX - drag.grabX - gr.left
                          + (drag.originX - gr.left));
-        g.y = snapRow(el, ev.clientY - drag.grabY - gr.top
+        g.y = snapRow(el, drag.lastClientY - drag.grabY - gr.top
                          + (drag.originY - gr.top));
       } else {
         var cols = tracks(el, 'gridTemplateColumns');
@@ -712,20 +1231,30 @@ EDITOR_JS = r"""
     }
     /*__GRID_END__*/
     drag.pending = g;
-    /* The CARD follows the pointer, not just the ghost outline. A dashed
-     * rectangle that moves while the card stays put reads as "this will happen
-     * if you let go", which is a weaker and slower way to arrange a board than
-     * the window-manager behaviour people already have in their hands. */
+    /* Move via GPU-composited translate3d on the free canvas so dragging over
+     * boards with heavy animated GIFs never triggers full-board layout or
+     * synchronous getBoundingClientRect() thrashing on every pointermove. */
+    var rectOverride = null;
     if (FREE && drag.mode === 'move') {
-      el.style.left = (g.x * 100) + '%';
-      el.style.top = g.y + 'px';
+      var cw = drag.canvasW || 1;
+      var tx = (g.x - drag.start.x) * cw;
+      var ty = g.y - drag.start.y;
+      el.style.transform = 'translate3d(' + tx + 'px,' + ty + 'px,0)';
+      rectOverride = {
+        left: drag.originX + tx,
+        top: drag.originY + ty,
+        right: drag.originX + tx + drag.cardW,
+        bottom: drag.originY + ty + drag.cardH,
+        width: drag.cardW,
+        height: drag.cardH
+      };
     } else {
       writeGeom(el, g);
       refit(el);
     }
     var hit = false;
     if (FREE) {
-      hit = overlapHit(el);
+      hit = overlapHit(el, rectOverride);
       if (hit) el.classList.add('ly-overlap'); else el.classList.remove('ly-overlap');
     } else {
       el.classList.remove('ly-overlap');
@@ -733,20 +1262,52 @@ EDITOR_JS = r"""
     paintGhost(el, g, hit);
   }
 
+  function move(ev) {
+    if (!drag) return;
+    drag.lastClientX = ev.clientX;
+    drag.lastClientY = ev.clientY;
+    drag.hasMove = true;
+    if (!drag.rafId) {
+      drag.rafId = requestAnimationFrame(applyDragFrame);
+    }
+  }
+
   function end() {
     if (!drag) return;
+    if (drag.rafId) {
+      cancelAnimationFrame(drag.rafId);
+      drag.rafId = 0;
+    }
+    if (drag.hasMove) {
+      applyDragFrame();
+    }
     document.body.classList.remove('ly-dragging');
+    unfreezeAnimatedMedia();
     if (drag.el) {
+      drag.el.style.transform = '';
       drag.el.classList.remove('ly-working');
       drag.el.classList.remove('ly-overlap');
     }
     var d = drag;
     drag = null;
     clearGhost();
+    clearTileDropZone();
+    if (FREE && TILING && d.tileInit) {
+      var finalPlan = (d.tileChanged && d.tilePlan) ? d.tilePlan : d.tileInit;
+      applyTilingPlanToDom(finalPlan, null);
+      refitChangedCards(d.tileInit, finalPlan);
+      resizeBoardHeightToFit(canvasOf(d.el));
+      if (d.tileChanged && bridge) {
+        bridge.geometryChanged('__batch__', JSON.stringify(finalPlan));
+      }
+      return;
+    }
     if (!d.pending) return;
     var g = d.pending, b = d.start;
     writeGeom(d.el, g);
-    refit(d.el);
+    if (d.mode !== 'move' || !FREE) {
+      refit(d.el);
+    }
     var host = canvasOf(d.el);
     syncCanvasHeight(host);
     if (!bridge) return;
@@ -763,6 +1324,31 @@ EDITOR_JS = r"""
   function keyNav(ev) {
     var el = document.activeElement;
     if (!el || !el.classList || !el.classList.contains('ly-selected')) return;
+    if (FREE && TILING && (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight' || ev.key === 'ArrowUp' || ev.key === 'ArrowDown')) {
+      var nb = findDirectionalNeighbor(el, ev.key);
+      if (!nb) return;
+      ev.preventDefault();
+      if (ev.shiftKey || ev.altKey) {
+        var initM = snapshotAllTiles();
+        var uA = uidOf(el), uB = uidOf(nb);
+        if (uA && uB && initM[uA] && initM[uB]) {
+          var nextM = {};
+          Object.keys(initM).forEach(function (k) {
+            var gg = initM[k];
+            nextM[k] = {x: gg.x, y: gg.y, w: gg.w, h: gg.h};
+          });
+          nextM[uA] = {x: initM[uB].x, y: initM[uB].y, w: initM[uB].w, h: initM[uB].h};
+          nextM[uB] = {x: initM[uA].x, y: initM[uA].y, w: initM[uA].w, h: initM[uA].h};
+          applyTilingPlanToDom(nextM, null);
+          refitChangedCards(initM, nextM);
+          resizeBoardHeightToFit(canvasOf(el));
+          if (bridge) bridge.geometryChanged('__batch__', JSON.stringify(nextM));
+        }
+      } else {
+        select(nb);
+      }
+      return;
+    }
     var g = readGeom(el), hit = true;
     /* Nudge in PIXELS on the free canvas, not in cells. A one-cell step on a
      * free board is a jump of a third of the screen, which is the opposite of
@@ -921,10 +1507,9 @@ EDITOR_JS = r"""
       bar.appendChild(btn('\u270E', 'Edit chart in Analysis', act('open-analysis')));
       bar.appendChild(btn('\u29C9', 'Duplicate / Copy chart', act('chart-duplicate')));
       bar.appendChild(btn('\u229E', 'Add slicer for this chart', act('slicer-add')));
-      /* Note styling is per-card, so it needs a home on the card. Editing the
-         text was already possible by clicking it; what had no surface at all
-         was styling THIS note -- background colour, transparency, ink. */
-      bar.appendChild(btn('\u25A4', "Style this chart's note", act('note-style')));
+      /* Per-chart live styling (text, background, border) synced with Visual Lab
+         layout/typography. Note styling now lives dynamically in the left sidebar. */
+      bar.appendChild(btn('\u25A4', 'Style this chart (text, background, border)', act('chart-style')));
       bar.appendChild(btn('\u2715', 'Remove chart', act('delete'), 'danger'));
     }
     el.appendChild(bar);
@@ -1010,6 +1595,18 @@ EDITOR_JS = r"""
 
   /* KPI edits are content-only changes. Update their live DOM cards in place
    * instead of serializing the whole dataset and reloading every ECharts view. */
+  function nextTopZ(host) {
+    var maxZ = 100;
+    if (host) {
+      Array.prototype.forEach.call(host.querySelectorAll('.tile'), function (t) {
+        var z = parseInt(t.style && t.style.zIndex, 10);
+        if (isFinite(z) && z > maxZ && z < 850) maxZ = z;
+      });
+    }
+    return Math.min(840, maxZ + 1);
+  }
+  window.__lytrizeNextTopZ = nextTopZ;
+
   function syncKpis(kpis, geometry) {
     var host = document.getElementById('board');
     if (!host) return;
@@ -1024,6 +1621,7 @@ EDITOR_JS = r"""
         card = document.createElement('section');
         card.className = 'tile kpi-card';
         card.setAttribute('data-kpi', key);
+        card.style.zIndex = String(nextTopZ(host));
         var content = document.createElement('div');
         content.className = 'kpi';
         content.setAttribute('data-ly-kpi', key);
@@ -1079,9 +1677,27 @@ EDITOR_JS = r"""
       var kpiFont = String(kpiStyle.font_family || '');
       var kpiValFStyle = String(kpiStyle.value_font_style || '').trim().toLowerCase();
       var kpiLabelFStyle = String(kpiStyle.label_font_style || '').trim().toLowerCase();
+      var kpiBgImage = String(kpiStyle.bg_image || '').trim();
+      var kpiBgOpacity = kpiStyle.bg_image_opacity;
+      var kpiBgOpFloat = (kpiBgOpacity !== undefined && kpiBgOpacity !== null && kpiBgOpacity !== '')
+        ? Math.max(0, Math.min(1, Number(kpiBgOpacity) / 100)) : 1;
 
-      if (kpiCardBg) { card.style.background = kpiCardBg; card.setAttribute('data-ly-nostyle', '1'); card.setAttribute('data-ly-nostyle-bg', '1'); }
-      else { card.style.background = ''; card.removeAttribute('data-ly-nostyle'); card.removeAttribute('data-ly-nostyle-bg'); }
+      if (kpiCardBg) { card.style.backgroundColor = kpiCardBg; card.setAttribute('data-ly-nostyle', '1'); card.setAttribute('data-ly-nostyle-bg', '1'); }
+      else { card.style.backgroundColor = ''; card.removeAttribute('data-ly-nostyle'); card.removeAttribute('data-ly-nostyle-bg'); }
+      card.style.backgroundImage = '';
+      if (kpiBgImage) {
+        card.style.setProperty('--tile-image', 'url("' + kpiBgImage.replace(/"/g, '\\"') + '")');
+        card.style.setProperty('--tile-image-fit', '100% 100%');
+        card.style.setProperty('--tile-image-repeat', 'no-repeat');
+        card.style.setProperty('--tile-image-position', 'center');
+        card.style.setProperty('--tile-image-opacity', String(kpiBgOpFloat));
+      } else {
+        card.style.removeProperty('--tile-image');
+        card.style.removeProperty('--tile-image-fit');
+        card.style.removeProperty('--tile-image-repeat');
+        card.style.removeProperty('--tile-image-position');
+        card.style.removeProperty('--tile-image-opacity');
+      }
       if (kpiBorderColor) { card.style.borderColor = kpiBorderColor; card.setAttribute('data-ly-nostyle-bd', '1'); }
       else { card.style.borderColor = ''; card.removeAttribute('data-ly-nostyle-bd'); }
       if (kpiRadius !== undefined && kpiRadius !== null && kpiRadius !== '') { card.style.borderRadius = Math.max(0, parseInt(kpiRadius, 10) || 0) + 'px'; card.setAttribute('data-ly-nostyle-radius', '1'); }
@@ -1347,11 +1963,11 @@ EDITOR_JS = r"""
           fresh.style.height = (g.h !== undefined ? Math.max(STORY_MIN_H, Number(g.h)) : 180) + 'px';
           if (isNew) {
             fresh.classList.add('ly-new');
-            fresh.style.zIndex = String(120 + idx);
+            fresh.style.zIndex = String(nextTopZ(host));
             host.appendChild(fresh);
             setTimeout(function () { if (fresh && fresh.classList) fresh.classList.remove('ly-new'); }, 4200);
           } else {
-            fresh.style.zIndex = card.style.zIndex || String(120 + idx);
+            fresh.style.zIndex = card.style.zIndex || String(nextTopZ(host));
             card.parentNode.replaceChild(fresh, card);
           }
           decorate(fresh);
@@ -1816,7 +2432,7 @@ EDITOR_JS = r"""
         if (geom.y !== undefined) card.style.top = Number(geom.y) + 'px';
         if (geom.w !== undefined) card.style.width = (Number(geom.w) * 100) + '%';
         card.style.height = (geom.h !== undefined ? Math.max(SLICER_MIN_H, Number(geom.h)) : defH) + 'px';
-        card.style.zIndex = String(100 + index);
+        card.style.zIndex = String(nextTopZ(host));
         var content = document.createElement('div');
         content.className = 'slicer';
         var head = document.createElement('div');
@@ -1962,11 +2578,19 @@ EDITOR_JS = r"""
         titleNode.style.fontFamily = sLabelFont || '';
         titleNode.style.fontWeight = sLabelStyle ? (sLabelStyle.indexOf('bold') >= 0 ? '700' : '400') : '';
         titleNode.style.fontStyle = sLabelStyle ? (sLabelStyle.indexOf('italic') >= 0 ? 'italic' : 'normal') : '';
-        titleNode.style.textAlign = (sLabelAlign === 'left' || sLabelAlign === 'center' || sLabelAlign === 'right') ? sLabelAlign : '';
+        if (sLabelAlign === 'left' || sLabelAlign === 'center' || sLabelAlign === 'right') {
+          titleNode.style.textAlign = sLabelAlign;
+          titleNode.setAttribute('data-ly-nostyle-align', '1');
+        } else {
+          titleNode.style.textAlign = '';
+          titleNode.removeAttribute('data-ly-nostyle-align');
+        }
         titleNode.textContent = String(slicer.label || slicer.column || 'Filter');
       }
       if (bodyNode) {
         bodyNode.style.color = sValueColor || '';
+        if (sValueColor) bodyNode.setAttribute('data-ly-nostyle-color', '1');
+        else bodyNode.removeAttribute('data-ly-nostyle-color');
         if (sValueSize !== undefined && sValueSize !== null && sValueSize !== '') { bodyNode.style.fontSize = Math.max(7, parseInt(sValueSize, 10) || 13) + 'px'; bodyNode.setAttribute('data-ly-nostyle-size', '1'); }
         else { bodyNode.style.fontSize = ''; bodyNode.removeAttribute('data-ly-nostyle-size'); }
         bodyNode.style.fontFamily = sValueFont || '';
@@ -2248,6 +2872,7 @@ EDITOR_JS = r"""
       if (!uid) return;
       var g = geomMap[uid];
       if (!g && uid.indexOf('kpi:') === 0) g = geomMap[uid.slice(4)];
+      if (!g && uid.indexOf('slicer:') === 0) g = geomMap[uid.slice(7)];
       if (!g || typeof g !== 'object') return;
       if (FREE) {
         var next = {
@@ -2261,7 +2886,17 @@ EDITOR_JS = r"""
         refit(el);
       }
     });
-    syncCanvasHeight(host);
+    if (FREE) {
+      var minH = Number(host.dataset.minHeight || 0);
+      if (!Number.isFinite(minH) || minH < 0) minH = 0;
+      var maxBottom = 0;
+      cards().forEach(function (el) {
+        maxBottom = Math.max(maxBottom, el.offsetTop + el.offsetHeight);
+      });
+      host.style.height = Math.ceil(Math.max(minH, window.innerHeight || 0, maxBottom + 32)) + 'px';
+    } else {
+      syncCanvasHeight(host);
+    }
     return true;
   };
 
@@ -2558,6 +3193,7 @@ def injection_js(fragments) -> str:
         "      tmp.innerHTML=f.html;\n"
         "      var card=tmp.firstElementChild;\n"
         "      if(!card) throw new Error('fragment has no card');\n"
+        "      if(window.__lytrizeNextTopZ) card.style.zIndex = String(window.__lytrizeNextTopZ(board));\n"
         "      board.appendChild(card);\n"
         "      added.push(card);\n"
         "      if(f.model){\n"
@@ -2625,6 +3261,7 @@ def timestamp_toggle_js(tile_html: str) -> str:
         "    var card = tmp.firstElementChild;\n"
         "    if (!card) return -2;\n"
         "    if (!card.getAttribute('data-uid')) card.setAttribute('data-uid', UID);\n"
+        "    if (window.__lytrizeNextTopZ) card.style.zIndex = String(window.__lytrizeNextTopZ(board));\n"
         "    board.appendChild(card);\n"
         "    if (window.__lytrizeDecorateCard) window.__lytrizeDecorateCard(card);\n"
         "    if (window.__lytrizeSyncHeight) window.__lytrizeSyncHeight();\n"

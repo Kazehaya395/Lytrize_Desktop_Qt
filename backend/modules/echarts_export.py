@@ -573,9 +573,9 @@ def _table_model_fragment(model: dict, *, key: Optional[str] = None) -> str:
                                    typography.get("header_font_style", "Bold"))).lower()
     title_weight = "700" if "bold" in _title_style else "600"
     title_font_style = "italic" if "italic" in _title_style else "normal"
-    title_align = str(display.get("title_align", "left")).strip().lower()
+    title_align = str(display.get("title_align", "center")).strip().lower()
     if title_align not in {"left", "center", "right"}:
-        title_align = "left"
+        title_align = "center"
     # Executive Matrix Matrix options
     is_pivot = bool(display.get("table_is_pivot") or ((model.get("recipe") or {}).get("chart_type") == "matrix_table"))
     has_row_total = bool(is_pivot and display.get("table_has_row_total", True) and len(headers) >= 3)
@@ -791,7 +791,7 @@ def _table_model_fragment(model: dict, *, key: Optional[str] = None) -> str:
         '<div class="table-scroll"><table aria-label="Sortable pivot table"><thead><tr>'
         f'{head}</tr></thead><tbody>{"".join(body_rows)}</tbody>{foot_html}</table></div>'
         '<div class="ly-tbl-tip" role="tooltip" hidden></div>'
-        f'<style>.table-model{{position:relative;height:100%;display:flex;flex-direction:column;padding:8px;box-sizing:border-box;overflow:hidden}}'
+        f'<style>.table-model{{position:relative;height:100%;display:flex;flex-direction:column;padding:2px;box-sizing:border-box;overflow:hidden}}'
         f'.table-model h2{{margin:0 0 8px;color:{safe_color("text_color", "#e2e8f0")};font-family:\'{table_header_font}\',sans-serif;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}'
         f'.table-scroll{{overflow:auto;flex:1;min-height:0;border:{scroll_border_css};border-radius:6px}}table{{border-collapse:separate;border-spacing:0;min-width:max-content;width:100%}}'
         f'th{{position:sticky;top:0;z-index:2;height:{header_height}px;padding:4px 10px;background:{header_color};color:{font_color if header_color == "transparent" else "white"};font-weight:700;font-size:{header_size}px;white-space:nowrap;cursor:pointer;user-select:none;border-bottom:2px solid {divider_c};border-right:1px solid rgba(255,255,255,0.16)}}'
@@ -1248,7 +1248,64 @@ def story_tile_html(card: dict, geom: dict, *, width: float = 1600.0,
     return f'<section class="tile story-card"{story_attrs} style="{style_attr}">{content}</section>'
 
 
-def chart_tile_html(obj, key, width, z_index=None):
+def _hex_card_theme(color) -> str:
+    """Return ``'light'`` or ``'dark'`` from a CSS colour, or ``''`` if unset."""
+    text = str(color or "").strip()
+    if not text:
+        return ""
+    low = text.lower()
+    if low == "white":
+        return "light"
+    if low == "black":
+        return "dark"
+    if low.startswith("rgb"):
+        m = re.match(r"rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?", low)
+        if not m or (m.group(4) is not None and float(m.group(4)) == 0.0):
+            return ""
+        r, g, b = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
+        return "light" if lum > 0.45 else "dark"
+    raw = text.lstrip("#")
+    if len(raw) == 3 and all(c in "0123456789abcdefABCDEF" for c in raw):
+        raw = "".join(c * 2 for c in raw)
+    elif len(raw) == 8 and all(c in "0123456789abcdefABCDEF" for c in raw):
+        if int(raw[6:8], 16) == 0:
+            return ""
+        raw = raw[:6]
+    if len(raw) != 6 or not all(c in "0123456789abcdefABCDEF" for c in raw):
+        return ""
+    r = int(raw[0:2], 16)
+    g = int(raw[2:4], 16)
+    b = int(raw[4:6], 16)
+    lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
+    return "light" if lum > 0.45 else "dark"
+
+
+def _css_bg_with_opacity(col, op_val):
+    """Resolve a hex/CSS colour with 0-100 opacity into rgba() or transparent."""
+    try:
+        op = 100.0 if op_val is None or op_val == "" else max(0.0, min(100.0, float(op_val)))
+    except (TypeError, ValueError):
+        op = 100.0
+    if op <= 0:
+        return "transparent"
+    raw = _safe_color(col, "")
+    if not raw:
+        return ""
+    if op >= 100:
+        return raw
+    m = re.match(r"^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$", raw)
+    if m:
+        h = m.group(1)
+        if len(h) == 3:
+            h = h[0] * 2 + h[1] * 2 + h[2] * 2
+        r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+        return f"rgba({r},{g},{b},{op / 100.0:.3f})"
+    return raw
+
+
+def chart_tile_html(obj, key, width, z_index=None, card_bg=None,
+                    note_style=None, card_style=None):
     """Render the ``<section class="tile chart-card">`` markup for ONE chart.
 
     Shared by ``board_to_html`` (full builds) and the in-app canvas injector
@@ -1274,6 +1331,11 @@ def chart_tile_html(obj, key, width, z_index=None):
     if overridden:
         style_attr += _tile_image_css_vars(image_style)
     model = validate_chart_model(props.get("chart_model"))
+    try:
+        from services.downsampling import downsample_chart_model
+        model = downsample_chart_model(model)
+    except Exception:
+        pass
     if model.get("chart_type") == "data_table":
         content = _table_model_fragment(model, key=key)
         rendered = model
@@ -1287,14 +1349,81 @@ def chart_tile_html(obj, key, width, z_index=None):
         # be one global pass over every .notes node, so styling one chart's note
         # restyled the whole board. The uid is what lets the per-card override
         # below find THIS note and nothing else.
-        content += (f'<div class="notes" data-note-uid="{escape(str(obj["id"]))}">'
+        note_inline = []
+        if isinstance(note_style, dict) and note_style:
+            n_mode = str(note_style.get("background_mode") or ("custom" if note_style.get("bg") else "inherit")).lower()
+            if n_mode in ("none", "transparent"):
+                note_inline.extend(("background-color:transparent", "border-width:0", "border-color:transparent", "box-shadow:none"))
+            elif n_mode == "custom" or note_style.get("bg") or note_style.get("bg_opacity") is not None:
+                n_bg = _css_bg_with_opacity(note_style.get("bg"), note_style.get("bg_opacity"))
+                if n_bg:
+                    note_inline.append(f"background-color:{escape(n_bg)}")
+            n_bd = _safe_color(note_style.get("border"), "")
+            if n_mode not in ("none", "transparent") and n_bd:
+                note_inline.append(f"border:1px solid {escape(n_bd)}")
+            n_col = _safe_color(note_style.get("color"), "")
+            if n_col:
+                note_inline.append(f"color:{escape(n_col)}")
+            if note_style.get("size") not in (None, ""):
+                try:
+                    note_inline.append(f"font-size:{max(8, int(float(note_style['size'])))}px")
+                except (TypeError, ValueError):
+                    pass
+            n_font = re.sub(r"[^A-Za-z0-9 _,-]", "", str(note_style.get("font") or "")).strip()
+            if n_font:
+                note_inline.append(f"font-family:'{escape(n_font)}',sans-serif")
+            n_st = str(note_style.get("style") or "").lower()
+            if n_st:
+                note_inline.append(f"font-weight:{'700' if 'bold' in n_st else '400'}")
+                note_inline.append(f"font-style:{'italic' if 'italic' in n_st else 'normal'}")
+        note_style_attr = f' style="{";".join(note_inline)}"' if note_inline else ""
+        content += (f'<div class="notes" data-note-uid="{escape(str(obj["id"]))}"{note_style_attr}>'
                     f'{escape(note)}</div>')
     ct = str(model.get("chart_type") or "").strip().lower()
     map_cls = " ly-map-card" if ct == "map_plot" else ""
     ct_attr = f' data-chart-type="{escape(ct)}"' if ct else ""
     override_attr = ' data-ly-image-override="true"' if overridden else ""
+    card_nostyle_attrs = ""
+    effective_card_bg = card_bg
+    if isinstance(card_style, dict) and card_style:
+        bg_mode = str(card_style.get("bg_mode") or "inherit").lower()
+        if bg_mode in ("none", "transparent"):
+            style_attr += "background-color:transparent;box-shadow:none;"
+            card_nostyle_attrs += ' data-ly-nostyle-bg="1"'
+        elif bg_mode == "custom":
+            c_bg = _css_bg_with_opacity(card_style.get("bg_color"), card_style.get("bg_opacity"))
+            if c_bg:
+                style_attr += f"background-color:{escape(c_bg)};"
+                card_nostyle_attrs += ' data-ly-nostyle-bg="1"'
+                if str(card_style.get("bg_color") or "").strip():
+                    effective_card_bg = card_style.get("bg_color")
+        bd_mode = str(card_style.get("border_mode") or "inherit").lower()
+        if bd_mode in ("none", "transparent"):
+            style_attr += "border-width:0;border-color:transparent;"
+            card_nostyle_attrs += ' data-ly-nostyle-bd="1"'
+        elif bd_mode == "custom":
+            c_bd = _safe_color(card_style.get("border_color"), "")
+            try:
+                c_bw = max(0, min(8, int(float(card_style.get("border_width", 1)))))
+            except (TypeError, ValueError):
+                c_bw = 1
+            if c_bd:
+                style_attr += f"border:{c_bw}px solid {escape(c_bd)};"
+                card_nostyle_attrs += ' data-ly-nostyle-bd="1"'
+            elif c_bw == 0:
+                style_attr += "border-width:0;border-color:transparent;"
+                card_nostyle_attrs += ' data-ly-nostyle-bd="1"'
+        if card_style.get("radius") not in (None, ""):
+            try:
+                c_rad = max(0, min(48, int(float(card_style["radius"]))))
+                style_attr += f"border-radius:{c_rad}px;"
+                card_nostyle_attrs += ' data-ly-nostyle-radius="1"'
+            except (TypeError, ValueError):
+                pass
+    card_theme = _hex_card_theme(effective_card_bg)
+    theme_attr = f' data-ly-card-theme="{card_theme}"' if card_theme else ""
     return (f'<section class="tile chart-card{map_cls}" data-uid="{escape(str(obj["id"]))}"'
-            f'{ct_attr}{override_attr} style="{style_attr}">{content}</section>'), rendered
+            f'{ct_attr}{theme_attr}{override_attr}{card_nostyle_attrs} style="{style_attr}">{content}</section>'), rendered
 
 
 def chart_fragments_for_injection(charts, geometry, *, notes=None, state=None,
@@ -1342,7 +1471,9 @@ def chart_fragments_for_injection(charts, geometry, *, notes=None, state=None,
                "geometry": {"x": max(0.0, x), "y": max(0.0, y),
                             "w": max(1.0, w), "h": max(1.0, h)},
                "properties": props}
-        html, rendered = chart_tile_html(obj, key, board_width, z_index)
+        html, rendered = chart_tile_html(
+            obj, key, board_width, z_index, card_bg=(state or {}).get("ex_card")
+        )
         fragment_list.append({"uid": str(uid), "key": key, "html": html,
                               "model": rendered, "z_index": z_index})
     return fragment_list
@@ -1355,11 +1486,16 @@ def chart_model_to_html(model: dict) -> str:
     this first export slice.
     """
     normalized = validate_chart_model(model)
+    try:
+        from services.downsampling import downsample_chart_model
+        normalized = downsample_chart_model(normalized)
+    except Exception:
+        pass
     online_imagery = (
         normalized.get("chart_type") in {"map_plot"} and
         (normalized.get("display") or {}).get("map_basemap") == "satellite")
     has_map_src = normalized.get("chart_type") == "map_plot"
-    image_sources = "data: blob: https://services.arcgisonline.com" if (online_imagery or has_map_src) else "data: blob:"
+    image_sources = "'self' data: blob: file: lytrize-asset: https://services.arcgisonline.com" if (online_imagery or has_map_src) else "'self' data: blob: file: lytrize-asset:"
     if normalized.get("chart_type") == "data_table":
         title = escape(str(normalized.get("title") or "Lytrize table"))
         return ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
@@ -1529,7 +1665,7 @@ self.onmessage=function(event){
   if(message.type==='slicers'&&lyMeta&&lyPayload){
     lyMeta.slicers=Array.isArray(message.slicers)?message.slicers:[];
     var LF=self.LytrizeLiveFilter;
-    var options=LF.cascadingSlicerOptions?LF.cascadingSlicerOptions(lyPayload,lyMeta.slicers,message.selection||{},5000):{};
+    var options=LF.cascadingSlicerOptions?LF.cascadingSlicerOptions(lyPayload,lyMeta.slicers,message.selection||{},5000,Object.create(null)):{};
     self.postMessage({type:'slicers-ready',revision:message.revision,options:options});return;
   }
   if(message.type!=='filter'||!lyPayload||!lyMeta||!lyModels)return;
@@ -1714,7 +1850,7 @@ function paintKpiTrend(card,trend,delta,direction,sparkCfg,valText){var svg=card
 window.__lytrizePaintKpiTrend=paintKpiTrend;
 function fmtTableCell(v,fmt,units,rawDec){if(v===null||v===undefined)return '—';if(typeof v==='boolean')return String(v);if(typeof v==='number'&&isFinite(v)){var m=/(,)?\\.(\\d+)f/.exec(String(fmt||',.2f'));var dec=m?parseInt(m[2],10):2,comma=!!(m&&m[1]);if(rawDec!==undefined&&rawDec!==null&&rawDec!==''&&String(rawDec).toLowerCase()!=='auto'){var pd=parseInt(rawDec,10);if(isFinite(pd))dec=Math.max(0,Math.min(6,pd));}var u=String(units||'').toLowerCase();if(!u&&fmt==='compact')u='auto';if(u==='auto'||u==='thousands'||u==='millions'||u==='billions'||u==='trillions'){var av=Math.abs(v),div=1,suf='';if(u==='auto'){if(av>=1e12){div=1e12;suf='T';}else if(av>=1e9){div=1e9;suf='B';}else if(av>=1e6){div=1e6;suf='M';}else if(av>=1e3){div=1e3;suf='K';}}else if(u==='trillions'&&av>=1e10){div=1e12;suf='T';}else if(u==='billions'){if(av>=1e12){div=1e12;suf='T';}else if(av>=1e7){div=1e9;suf='B';}}else if(u==='millions'){if(av>=1e12){div=1e12;suf='T';}else if(av>=1e9){div=1e9;suf='B';}else if(av>=1e4){div=1e6;suf='M';}}else if(u==='thousands'){if(av>=1e12){div=1e12;suf='T';}else if(av>=1e9){div=1e9;suf='B';}else if(av>=1e6){div=1e6;suf='M';}else if(av>=1e1){div=1e3;suf='K';}}if(suf){var sc=v/div;if(Math.abs(Number(sc.toFixed(dec)))>=1000){if(suf==='K'){sc/=1e3;suf='M';}else if(suf==='M'){sc/=1e3;suf='B';}else if(suf==='B'){sc/=1e3;suf='T';}}return (comma?sc.toLocaleString('en-US',{minimumFractionDigits:dec,maximumFractionDigits:dec}):sc.toFixed(dec))+suf;}}if(Number.isInteger(v)&&String(fmt||'').indexOf('.0f')>=0)dec=0;return comma?v.toLocaleString('en-US',{minimumFractionDigits:dec,maximumFractionDigits:dec}):v.toFixed(dec);}return String(v);}
 function paintTable(troot,model){var tbl=troot.querySelector('table');if(!tbl)return;var disp=model.display||{},headers=(model.data&&model.data.dimensions)||[],s0=(model.data&&model.data.series&&model.data.series[0])||{},rows=s0.values||[];var fmt=troot.getAttribute('data-numfmt')||',.2f',units=troot.getAttribute('data-numunits')||'',rawDec=troot.getAttribute('data-numdec')||'auto',even=troot.getAttribute('data-even')||'transparent',odd=troot.getAttribute('data-odd')||'transparent',totbg=troot.getAttribute('data-totbg')||odd,ia=troot.getAttribute('data-ialign')||'left',da=troot.getAttribute('data-dalign')||'right';var hasRowTot=disp.table_has_row_total!==false&&headers.length>=3;var thead=tbl.tHead||tbl.querySelector('thead'),tbody=tbl.tBodies[0]||tbl.querySelector('tbody');if(thead){var tr=thead.rows[0]||thead.appendChild(document.createElement('tr'));while(tr.firstChild)tr.removeChild(tr.firstChild);headers.forEach(function(h,i){var th=document.createElement('th');th.scope='col';th.tabIndex=0;th.style.textAlign=(i===0)?ia:da;if(i===0)th.className='ly-idx-col';else if(hasRowTot&&i===headers.length-1)th.className='ly-tot-col';th.setAttribute('data-sort-column',String(i));th.setAttribute('aria-sort','none');th.textContent=String(h);var sp=document.createElement('span');sp.className='sort-indicator';sp.setAttribute('aria-hidden','true');th.appendChild(sp);tr.appendChild(th);});}if(tbody){while(tbody.firstChild)tbody.removeChild(tbody.firstChild);rows.forEach(function(r,ri){var tr=document.createElement('tr');tr.setAttribute('data-row',String(ri));tr.setAttribute('data-depth','0');var bg=(ri%2===0)?even:odd;(r||[]).forEach(function(cell,ci){var td=document.createElement('td');var isTot=hasRowTot&&ci===headers.length-1;td.className=(ci===0)?'ly-idx-col':(isTot?'ly-tot-col ly-num':'ly-num');td.style.textAlign=(ci===0)?ia:da;td.style.backgroundColor=isTot?totbg:bg;td.textContent=fmtTableCell(cell,fmt,units,rawDec);tr.appendChild(td);});tbody.appendChild(tr);});}var tfoot=tbl.tFoot||tbl.querySelector('tfoot');var cTot=disp.table_col_totals;if(disp.table_has_col_total!==false&&Array.isArray(cTot)&&cTot.length===headers.length){if(!tfoot){tfoot=document.createElement('tfoot');tbl.appendChild(tfoot);}while(tfoot.firstChild)tfoot.removeChild(tfoot.firstChild);var ftr=document.createElement('tr');ftr.className='ly-grand-total';cTot.forEach(function(cell,ci){var td=document.createElement('td');var isTot=hasRowTot&&ci===headers.length-1;td.className=(ci===0)?'ly-idx-col ly-tot-row':(isTot?'ly-tot-col ly-tot-row ly-num':'ly-tot-row ly-num');td.style.textAlign=(ci===0)?ia:da;td.style.backgroundColor=totbg;td.textContent=fmtTableCell(cell,fmt,units,rawDec);ftr.appendChild(td);});tfoot.appendChild(ftr);}else if(tfoot){tfoot.remove();}}
-function paint(result){if(result.slicerOptions)applySlicerOptions(result.slicerOptions);var keys=Object.keys(result.charts||{});requestAnimationFrame(function(){keys.forEach(function(key){var model=result.charts[key];if(model&&model.chart_type==='data_table'){var troot=document.getElementById('table-'+key);if(troot)paintTable(troot,model);return;}if(window.__lytrizeApplyModel){window.__lytrizeApplyModel(key,model);return;}var root=document.getElementById('chart-'+key);if(!root||!window.LytrizeEChartsAdapter)return;var view=String((model.display&&model.display.map_visualization)||'').toLowerCase();if(view==='globe'||view==='extruded'){root.__lytrize3dModel=model;var old=echarts.getInstanceByDom(root);if(old)old.dispose();var registered=echarts.getMap(model.data.map.id);if(registered&&window.Lytrize3DMap)Lytrize3DMap.render(root,model,registered.geoJSON||registered.geoJson||registered);return;}var oldCanvas=root.querySelector('canvas.lytrize-map-3d');if(oldCanvas){oldCanvas.remove();var oldTip=root.querySelector('.lytrize-map-3d-tip');if(oldTip)oldTip.remove();}var chart=echarts.getInstanceByDom(root);if(!chart){var renderer=model.display&&model.display.renderer==='svg'?'svg':'canvas';try{chart=echarts.init(root,null,{renderer:renderer});}catch(error){return;}}chart.__lytrizeModel=model;try{chart.setOption(window.LytrizeEChartsAdapter.buildOption(model,root.clientWidth||600,root.clientHeight||320,root),{notMerge:false,replaceMerge:['series','graphic'],lazyUpdate:true});window.LytrizeEChartsAdapter.applySatelliteBasemap(chart,model,root);}catch(error){}});(result.kpis||[]).forEach(function(kpi){var card=document.querySelector('[data-ly-kpi="'+kpi.index+'"]');if(!card)return;var value=card.querySelector('.kpi-value');var fullVal=kpi.prefix+kpi.value+kpi.suffix;if(value)value.textContent=fullVal;var sCfg=kpi.sparkline||null;var delta=card.querySelector('[data-ly-kpi-delta]');if(delta){var hideD=sCfg&&sCfg.show_delta===false;delta.textContent=hideD?'':(kpi.delta||'');var pol=String(kpi.trend_polarity||'').toLowerCase(),dir=String(kpi.trend_direction||'').toLowerCase();var isFlat=(pol==='neutral'||dir==='flat'),isBad=(pol==='bad'||dir==='down');delta.style.color=!delta.textContent?'':(isFlat?'#94a3b8':(isBad?'var(--ly-kpi-down,#f87171)':'var(--ly-kpi-up,#34d399)'));delta.title=isFlat?'Flat trend':(isBad?'Negative trend':'Positive trend');}paintKpiTrend(card,kpi.trend,kpi.trend_change_pct,kpi.trend_direction,sCfg,fullVal);});window.__lytrizeLastFilterResult=result;window.__lytrizeRefreshBanner=function(){var banner=document.getElementById('ly-live-banner');if(!banner||!window.__lytrizeLastFilterResult)return;var r=window.__lytrizeLastFilterResult;var activeTab=document.querySelector('#ly-tabs .ly-tab.on .ly-tab-label');var pfx=activeTab&&activeTab.textContent?(activeTab.textContent.trim()+' · '):'';banner.textContent=pfx+'Interactive: '+r.selected+' / '+r.total+' rows';};window.__lytrizeRefreshBanner();});}
+var _lyPaintGen=0;function _lyPaintOneChart(key,model){if(model&&model.chart_type==='data_table'){var troot=document.getElementById('table-'+key);if(troot)paintTable(troot,model);return;}if(window.__lytrizeApplyModel){window.__lytrizeApplyModel(key,model);return;}var root=document.getElementById('chart-'+key);if(!root||!window.LytrizeEChartsAdapter)return;var view=String((model.display&&model.display.map_visualization)||'').toLowerCase();if(view==='globe'||view==='extruded'){root.__lytrize3dModel=model;var old=echarts.getInstanceByDom(root);if(old)old.dispose();var registered=echarts.getMap(model.data.map.id);if(registered&&window.Lytrize3DMap)Lytrize3DMap.render(root,model,registered.geoJSON||registered.geoJson||registered);return;}var oldCanvas=root.querySelector('canvas.lytrize-map-3d');if(oldCanvas){oldCanvas.remove();var oldTip=root.querySelector('.lytrize-map-3d-tip');if(oldTip)oldTip.remove();}var chart=echarts.getInstanceByDom(root);if(!chart){var renderer=model.display&&model.display.renderer==='svg'?'svg':'canvas';try{chart=echarts.init(root,null,{renderer:renderer});}catch(error){return;}}chart.__lytrizeModel=model;try{chart.setOption(window.LytrizeEChartsAdapter.buildOption(model,root.clientWidth||600,root.clientHeight||320,root),{notMerge:false,replaceMerge:['series','graphic','legend','visualMap','calendar'],lazyUpdate:true});window.LytrizeEChartsAdapter.applySatelliteBasemap(chart,model,root);}catch(error){}}function _lyOrderKeysViewportFirst(keys){if(keys.length<=4)return keys;var vh=window.innerHeight||900,vw=window.innerWidth||1440,vis=[],def=[];for(var i=0;i<keys.length;i++){var k=keys[i],el=document.getElementById('chart-'+k)||document.getElementById('table-'+k);if(!el){def.push(k);continue;}var r=el.getBoundingClientRect();if(r.width>0&&r.height>0&&r.bottom>=-120&&r.top<=vh+120&&r.right>=-120&&r.left<=vw+120)vis.push(k);else def.push(k);}return vis.concat(def);}function paint(result){var myGen=++_lyPaintGen;if(result.slicerOptions)applySlicerOptions(result.slicerOptions);var keys=_lyOrderKeysViewportFirst(Object.keys(result.charts||{}));requestAnimationFrame(function(){if(myGen!==_lyPaintGen)return;(result.kpis||[]).forEach(function(kpi){var card=document.querySelector('[data-ly-kpi="'+kpi.index+'"]');if(!card)return;var value=card.querySelector('.kpi-value');var fullVal=kpi.prefix+kpi.value+kpi.suffix;if(value)value.textContent=fullVal;var sCfg=kpi.sparkline||null;var delta=card.querySelector('[data-ly-kpi-delta]');if(delta){var hideD=sCfg&&sCfg.show_delta===false;delta.textContent=hideD?'':(kpi.delta||'');var pol=String(kpi.trend_polarity||'').toLowerCase(),dir=String(kpi.trend_direction||'').toLowerCase();var isFlat=(pol==='neutral'||dir==='flat'),isBad=(pol==='bad'||dir==='down');delta.style.color=!delta.textContent?'':(isFlat?'#94a3b8':(isBad?'var(--ly-kpi-down,#f87171)':'var(--ly-kpi-up,#34d399)'));delta.title=isFlat?'Flat trend':(isBad?'Negative trend':'Positive trend');}paintKpiTrend(card,kpi.trend,kpi.trend_change_pct,kpi.trend_direction,sCfg,fullVal);});window.__lytrizeLastFilterResult=result;window.__lytrizeRefreshBanner=function(){var banner=document.getElementById('ly-live-banner');if(!banner||!window.__lytrizeLastFilterResult)return;var r=window.__lytrizeLastFilterResult;var activeTab=document.querySelector('#ly-tabs .ly-tab.on .ly-tab-label');var pfx=activeTab&&activeTab.textContent?(activeTab.textContent.trim()+' · '):'';banner.textContent=pfx+'Interactive: '+r.selected+' / '+r.total+' rows';};window.__lytrizeRefreshBanner();var idx=0;function step(){if(myGen!==_lyPaintGen)return;var t0=(typeof performance!=='undefined'&&performance.now)?performance.now():Date.now(),painted=0;while(idx<keys.length){var k=keys[idx++];_lyPaintOneChart(k,result.charts[k]);painted++;if(keys.length>4&&painted>=4){var dt=((typeof performance!=='undefined'&&performance.now)?performance.now():Date.now())-t0;if(dt>=12)break;}}if(idx<keys.length)requestAnimationFrame(step);}step();});}
 if(worker){
 worker.onmessage=function(event){var message=event.data||{};if(message.type==='ready'){ready=true;var hadPending=false;if(pendingCols.length){pendingCols.forEach(function(c){worker.postMessage({type:'append-columns',columns:c.columns,rows:c.rows,dtypes:c.dtypes,total_rows:c.total_rows,selection:selection()});});pendingCols=[];hadPending=true;}if(pendingModels){worker.postMessage({type:'models',models:pendingModels});pendingModels=null;}if(pendingThemeProfiles){worker.postMessage({type:'theme-profiles',profiles:pendingThemeProfiles.profiles,resetSnapshots:pendingThemeProfiles.resetSnapshots});pendingThemeProfiles=null;}if(pendingSlicers){worker.postMessage({type:'slicers',revision:pendingSlicers.revision,slicers:pendingSlicers.slicers,selection:selection()});pendingSlicers=null;hadPending=true;}if(pendingKpis){worker.postMessage({type:'kpis',kpis:pendingKpis});pendingKpis=null;hadPending=true;}if(!hadPending)update();}else if(message.type==='columns-ready'){if(message.total)metaData.total_rows=message.total;if(message.options)applySlicerOptions(message.options);hadActiveSelection=true;update(10);}else if(message.type==='slicers-ready'){if(message.revision===slicerSyncRevision){applySlicerOptions(message.options);hadActiveSelection=true;update(10);}}else if(message.type==='models-ready'){if(window.__lytrizeHasActiveSlicers&&window.__lytrizeHasActiveSlicers()){hadActiveSelection=true;update(10);}}else if(message.type==='kpis-ready'){hadActiveSelection=true;update(10);}else if(message.type==='result'&&message.request===request)paint(message);else if(message.type==='error'){var banner=document.getElementById('ly-live-banner');if(banner)banner.textContent=message.message;}};
 worker.onerror=function(){var banner=document.getElementById('ly-live-banner');if(banner)banner.textContent='Interactive filtering is unavailable in this browser.';};
@@ -1951,11 +2087,13 @@ function drawOne(key,nextModel,forceFresh){
       var old=charts[key];if(old){if(old.__lytrizeResizeObserver)old.__lytrizeResizeObserver.disconnect();old.dispose();charts[key]=null;}
       var registered=echarts.getMap(model.data.map.id);
       if(registered&&window.Lytrize3DMap)Lytrize3DMap.render(root,model,registered.geoJSON||registered.geoJson||registered);
-      if(!root.__lytrize3dObserver){root.__lytrize3dObserver=new ResizeObserver(function(){var current=root.__lytrize3dModel||models[key],map=echarts.getMap(current.data.map.id);if(map&&window.Lytrize3DMap)Lytrize3DMap.render(root,current,map.geoJSON||map.geoJson||map);});root.__lytrize3dObserver.observe(root);}
+      if(!root.__lytrize3dObserver){root.__lytrize3dObserver=new ResizeObserver(function(){clearTimeout(root.__lytrize3dTimer);root.__lytrize3dTimer=setTimeout(function(){var current=root.__lytrize3dModel||models[key],map=echarts.getMap(current.data.map.id);if(map&&window.Lytrize3DMap)Lytrize3DMap.render(root,current,map.geoJSON||map.geoJson||map);},150);});root.__lytrize3dObserver.observe(root);}
       return;
     }
     if(root.querySelector('canvas.lytrize-map-3d')){root.querySelector('canvas.lytrize-map-3d').remove();var tip=root.querySelector('.lytrize-map-3d-tip');if(tip)tip.remove();}
-    var wanted=model.display&&model.display.renderer==='svg'?'svg':'canvas';
+    var ptCount=0;
+    if(model.data&&Array.isArray(model.data.series)){for(var _si=0;_si<model.data.series.length;_si++){var _sv=model.data.series[_si]&&model.data.series[_si].values;if(Array.isArray(_sv))ptCount+=_sv.length;}}
+    var wanted=(model.display&&model.display.renderer==='svg'&&ptCount<1500)?'svg':'canvas';
     var chart=charts[key];
     if(chart&&chart.__lytrizeRenderer!==wanted){
       if(chart.__lytrizeResizeObserver)chart.__lytrizeResizeObserver.disconnect();
@@ -1965,6 +2103,20 @@ function drawOne(key,nextModel,forceFresh){
       chart=charts[key]=echarts.init(root,null,{renderer:wanted});
       chart.__lytrizeRenderer=wanted;
       chart.__lytrizeModel=model;
+      chart.on('legendselectchanged',function(params){
+        var cur=chart.__lytrizeModel;
+        if(!cur)return;
+        var lay=(cur.recipe&&cur.recipe.layout)||{};
+        var clickVal=(cur.display&&cur.display.legend&&cur.display.legend.click);
+        var isToggleOthers=(clickVal==='single'||String(lay.legend_itemclick||'').toLowerCase()==='toggleothers');
+        if(!isToggleOthers)return;
+        var clicked=params&&params.name,sel=(params&&params.selected)||{},names=Object.keys(sel);
+        if(!clicked||names.length<2)return;
+        var othersVisible=names.some(function(n){return n!==clicked&&sel[n]!==false;});
+        var nextSel={};
+        names.forEach(function(n){nextSel[n]=othersVisible?(n===clicked):true;});
+        chart.setOption({legend:{selected:nextSel}},false);
+      });
       chart.__lytrizeSize={width:0,height:0};
       var frame=0;
       chart.__lytrizeResizeObserver=new ResizeObserver(function(){
@@ -2080,19 +2232,56 @@ function drawOne(key,nextModel,forceFresh){
     LytrizeEChartsAdapter.applySatelliteBasemap(chart,model,root);
     chart.__lytrizeSize={width:w,height:h};
 }
+var lazyPending=Object.create(null);
+var lazyObserver=null;
+function flushAllLazyCharts(){
+  if(lazyObserver){try{lazyObserver.disconnect();}catch(e){} lazyObserver=null;}
+  var rem=Object.keys(lazyPending);
+  lazyPending=Object.create(null);
+  rem.forEach(function(k){drawOne(k);});
+}
+window.__lytrizeDrawAllNow=flushAllLazyCharts;
+if(typeof window!=='undefined'&&window.addEventListener){
+  window.addEventListener('beforeprint',flushAllLazyCharts);
+}
 function draw(){
-  Object.keys(models).forEach(function(key){drawOne(key);});
+  var keys=Object.keys(models);
+  if(keys.length>6&&typeof IntersectionObserver==='function'){
+    if(lazyObserver){try{lazyObserver.disconnect();}catch(e){}}
+    lazyPending=Object.create(null);
+    lazyObserver=new IntersectionObserver(function(entries){
+      entries.forEach(function(entry){
+        if(!entry.isIntersecting)return;
+        var k=entry.target&&entry.target.getAttribute('data-ly-lazy-key');
+        if(!k)return;
+        delete lazyPending[k];
+        try{lazyObserver.unobserve(entry.target);}catch(e){}
+        drawOne(k);
+      });
+    },{rootMargin:'400px 0px'});
+    keys.forEach(function(key){
+      var root=document.getElementById('chart-'+key);
+      if(!root){drawOne(key);return;}
+      lazyPending[key]=true;
+      root.setAttribute('data-ly-lazy-key',key);
+      lazyObserver.observe(root);
+    });
+    return;
+  }
+  keys.forEach(function(key){drawOne(key);});
 }
 window.__lytrizeApplyModel=function(key,model,forceFresh){
   if(!key||!model)return;
+  models[key]=model;
+  try{if(modelsHolder)modelsHolder.textContent=JSON.stringify(models);}catch(error){}
   try{drawOne(key,model,!!forceFresh);}catch(error){if(typeof console!=='undefined'&&console.warn)console.warn('Lytrize applyModel failed',key,error);}
 };
 /* The in-app canvas injector calls this after inserting a card for a chart
    generated while the board is on screen. The static document keeps
    exporting exactly the same thing as before. */
-window.__lytrizeDrawChart=function(key){
+window.__lytrizeDrawChart=function(key,forceFresh){
   if(!key)return;
-  try{drawOne(key);}catch(error){}
+  try{drawOne(key,null,!!forceFresh);}catch(error){}
 };
 window.__lytrizeRegisterModel=function(key,model,deferCommit){
   if(!key||!model)return;
@@ -2183,7 +2372,7 @@ def _chart_runtime_script(map_register: str) -> str:
 
 _LIVE_STYLE_JS = """(function(){
 function put(el,key,value){if(el&&value!==undefined&&value!==null){if(String(key).indexOf('--')===0)el.style.setProperty(key,String(value));else el.style[key]=String(value);}}
-function lyHex(c){if(!c)return null;var s=String(c).trim().replace(/^#/,'');if(s.length===3||s.length===4){s=s.slice(0,3).replace(/(.)/g,'$1$1');}else if(s.length===8){s=s.slice(0,6);}else if(s.length!==6){return null;}var n=parseInt(s,16);return isFinite(n)?[(n>>16)&255,(n>>8)&255,n&255]:null;}
+function lyHex(c){if(!c)return null;var raw=String(c).trim(),low=raw.toLowerCase();if(low==='white')return [255,255,255];if(low==='black')return [0,0,0];var rm=low.match(/^rgba?\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)(?:\\s*,\\s*([\\d.]+))?/);if(rm){if(rm[4]!==undefined&&Number(rm[4])===0)return null;return [Number(rm[1]),Number(rm[2]),Number(rm[3])];}var s=raw.replace(/^#/,'');if(s.length===3||s.length===4){s=s.slice(0,3).replace(/(.)/g,'$1$1');}else if(s.length===8){if(parseInt(s.slice(6,8),16)===0)return null;s=s.slice(0,6);}else if(s.length!==6){return null;}var n=parseInt(s,16);return isFinite(n)?[(n>>16)&255,(n>>8)&255,n&255]:null;}
 function lyLum(rgb){var ch=rgb.map(function(c){c=c/255;return c<=0.03928?c/12.92:Math.pow((c+0.055)/1.055,2.4);});return 0.2126*ch[0]+0.7152*ch[1]+0.0722*ch[2];}
 function lyRatio(a,b){var x=lyLum(a),y=lyLum(b),hi=Math.max(x,y),lo=Math.min(x,y);return (hi+0.05)/(lo+0.05);}
 function lyHexOut(rgb){return '#'+rgb.map(function(c){var v=Math.max(0,Math.min(255,Math.round(c))).toString(16);return v.length<2?'0'+v:v;}).join('');}
@@ -2217,6 +2406,7 @@ window.__lytrizeApplyDashboardStyle=function(s,changed){
   if(document.documentElement){put(document.documentElement,'backgroundColor',s.ex_bg);}
   boards.forEach(function(board){put(board,'backgroundColor',s.ex_bg);put(board,'color',s.ex_text);});
   var radius=Math.max(0,Number(s.ex_radius||0));
+  var chartThemeChanged=false;
   document.querySelectorAll('.tile').forEach(function(el){
     var bg=s.ex_card,bd=s.ex_border,ink=s.ex_text;
     if(el.classList.contains('kpi-card'))bg=s.ex_kpi;
@@ -2232,7 +2422,7 @@ window.__lytrizeApplyDashboardStyle=function(s,changed){
     if(!isTitleTrans&&!el.hasAttribute('data-ly-nostyle-bd'))put(el,'borderColor',lyContrastBorder(bd,s.ex_bg));
     if(!isTitleTrans)put(el,'backgroundColor',bg);
     var tileRgb=lyHex(bg||s.ex_card||s.ex_bg);
-    if(tileRgb){el.setAttribute('data-ly-card-theme',lyLum(tileRgb)>0.45?'light':'dark');}
+    if(tileRgb){var nextTheme=lyLum(tileRgb)>0.45?'light':'dark';if(el.classList.contains('chart-card')&&el.getAttribute('data-ly-card-theme')!==nextTheme){chartThemeChanged=true;}el.setAttribute('data-ly-card-theme',nextTheme);}
     if(!el.hasAttribute('data-ly-nostyle-color'))put(el,'color',ink);
     if(!el.hasAttribute('data-ly-nostyle-radius'))el.style.borderRadius=radius+'px';
   });
@@ -2249,10 +2439,13 @@ window.__lytrizeApplyDashboardStyle=function(s,changed){
   document.querySelectorAll('.kpi-sparkline').forEach(function(el){if(!el.hasAttribute('data-ly-nostyle-align')){el.style.marginLeft=kpiValAlign==='left'?'0':'auto';el.style.marginRight=kpiValAlign==='right'?'0':'auto';}});
   var slAcc=s.ex_slicer_accent||s.ex_accent;
   var bgRgb=lyHex(s.ex_bg);var isLightBg=bgRgb?(lyLum(bgRgb)>0.45):true;
-  document.querySelectorAll('.slicer-title').forEach(function(el){if(!el.hasAttribute('data-ly-nostyle-color'))put(el,'color',s.ex_slicer_label_color||s.ex_slicer_text||s.ex_text);if(!el.hasAttribute('data-ly-nostyle-size'))put(el,'fontSize',Number(s.ex_slicer_label_size||13)+'px');});
-  document.querySelectorAll('.slicer-select').forEach(function(el){if(!el.hasAttribute('data-ly-nostyle-color'))put(el,'color',s.ex_slicer_value_color||s.ex_slicer_text||s.ex_text);if(!el.hasAttribute('data-ly-nostyle-size'))put(el,'fontSize',Number(s.ex_slicer_value_size||13)+'px');el.style.accentColor=slAcc;el.style.colorScheme=isLightBg?'light':'dark';el.style.borderColor=s.ex_slicer_bd||s.ex_border;Array.prototype.forEach.call(el.options||[],function(opt){opt.style.backgroundColor=s.ex_slicer_bg||s.ex_card;opt.style.color=s.ex_slicer_text||s.ex_text;});});
-  document.querySelectorAll('.slicer-search').forEach(function(el){if(!el.hasAttribute('data-ly-nostyle-color'))put(el,'color',s.ex_slicer_value_color||s.ex_slicer_text||s.ex_text);if(!el.hasAttribute('data-ly-nostyle-size'))put(el,'fontSize',Number(s.ex_slicer_value_size||13)+'px');el.style.accentColor=slAcc;el.style.borderColor=s.ex_slicer_bd||s.ex_border;});
-  document.querySelectorAll('.slicer-body').forEach(function(el){if(!el.hasAttribute('data-ly-nostyle-size'))put(el,'fontSize',Number(s.ex_slicer_value_size||13)+'px');el.style.accentColor=slAcc;el.querySelectorAll('input,select').forEach(function(ctrl){ctrl.style.accentColor=slAcc;ctrl.style.colorScheme=isLightBg?'light':'dark';if(ctrl.tagName==='SELECT'||ctrl.classList.contains('ly-range-date')||ctrl.getAttribute('data-ly-role')==='n'){put(ctrl,'color',s.ex_slicer_value_color||s.ex_slicer_text||s.ex_text);ctrl.style.borderColor=s.ex_slicer_bd||s.ex_border;Array.prototype.forEach.call(ctrl.options||[],function(opt){opt.style.backgroundColor=s.ex_slicer_bg||s.ex_card;opt.style.color=s.ex_slicer_text||s.ex_text;});}});});
+  var slicerLabelAlign=['left','center','right'].indexOf(String(s.ex_slicer_label_align||'left'))>=0?String(s.ex_slicer_label_align||'left'):'left';
+  document.querySelectorAll('.slicer-title').forEach(function(el){if(!el.hasAttribute('data-ly-nostyle-color'))put(el,'color',s.ex_slicer_label_color||s.ex_slicer_text||s.ex_text);if(!el.hasAttribute('data-ly-nostyle-size'))put(el,'fontSize',Number(s.ex_slicer_label_size||13)+'px');if(!el.hasAttribute('data-ly-nostyle-align'))put(el,'textAlign',slicerLabelAlign);});
+  function _slicerCardThemeIsLight(node){var c=node&&node.closest?node.closest('.slicer-card'):null;if(c){var ct=c.getAttribute('data-ly-card-theme');if(ct==='light')return true;if(ct==='dark')return false;}return isLightBg;}
+  function _slicerOptColors(ctrl){var c=ctrl&&ctrl.closest?ctrl.closest('.slicer-card'):null;var obg=(c&&c.hasAttribute('data-ly-nostyle-bg')&&c.style.backgroundColor)?c.style.backgroundColor:(s.ex_slicer_bg||s.ex_card);var ocol=(ctrl.hasAttribute('data-ly-nostyle-color')&&ctrl.style.color)?ctrl.style.color:(s.ex_slicer_value_color||s.ex_slicer_text||s.ex_text);return {bg:obg,col:ocol};}
+  document.querySelectorAll('.slicer-select').forEach(function(el){if(!el.hasAttribute('data-ly-nostyle-color'))put(el,'color',s.ex_slicer_value_color||s.ex_slicer_text||s.ex_text);if(!el.hasAttribute('data-ly-nostyle-size'))put(el,'fontSize',Number(s.ex_slicer_value_size||13)+'px');el.style.accentColor=slAcc;el.style.colorScheme=_slicerCardThemeIsLight(el)?'light':'dark';if(!el.hasAttribute('data-ly-nostyle-bd'))el.style.borderColor=s.ex_slicer_bd||s.ex_border;var oc=_slicerOptColors(el);Array.prototype.forEach.call(el.options||[],function(opt){opt.style.backgroundColor=oc.bg;opt.style.color=oc.col;});});
+  document.querySelectorAll('.slicer-search').forEach(function(el){if(!el.hasAttribute('data-ly-nostyle-color'))put(el,'color',s.ex_slicer_value_color||s.ex_slicer_text||s.ex_text);if(!el.hasAttribute('data-ly-nostyle-size'))put(el,'fontSize',Number(s.ex_slicer_value_size||13)+'px');el.style.accentColor=slAcc;if(!el.hasAttribute('data-ly-nostyle-bd'))el.style.borderColor=s.ex_slicer_bd||s.ex_border;});
+  document.querySelectorAll('.slicer-body').forEach(function(el){if(!el.hasAttribute('data-ly-nostyle-size'))put(el,'fontSize',Number(s.ex_slicer_value_size||13)+'px');el.style.accentColor=slAcc;var bodyNoCol=el.hasAttribute('data-ly-nostyle-color');el.querySelectorAll('input,select').forEach(function(ctrl){ctrl.style.accentColor=slAcc;ctrl.style.colorScheme=_slicerCardThemeIsLight(ctrl)?'light':'dark';if(ctrl.tagName==='SELECT'||ctrl.classList.contains('ly-range-date')||ctrl.getAttribute('data-ly-role')==='n'){if(!ctrl.hasAttribute('data-ly-nostyle-color')&&!bodyNoCol)put(ctrl,'color',s.ex_slicer_value_color||s.ex_slicer_text||s.ex_text);if(!ctrl.hasAttribute('data-ly-nostyle-bd'))ctrl.style.borderColor=s.ex_slicer_bd||s.ex_border;var oc=_slicerOptColors(ctrl);Array.prototype.forEach.call(ctrl.options||[],function(opt){opt.style.backgroundColor=oc.bg;opt.style.color=oc.col;});}});});
   var tabBar=document.getElementById('ly-tabs');
   if(tabBar){
     if(s.ex_border)tabBar.style.borderColor=s.ex_border;
@@ -2308,16 +2501,15 @@ window.__lytrizeApplyDashboardStyle=function(s,changed){
     var overrides=s.chart_note_styles||{};
     Object.keys(overrides).forEach(function(uid){
       var cfg=overrides[uid]||{};
-      /* Match by ATTRIBUTE VALUE, not by building a selector out of the uid:
-         a uid containing a quote or backslash would make the selector throw and
-         silently drop every override. */
       Array.prototype.slice.call(document.querySelectorAll('.notes'))
         .filter(function(el){return el.getAttribute('data-note-uid')===uid;})
         .forEach(function(el){
-        var mode=String(cfg.background_mode||(cfg.bg? 'custom':'inherit')).toLowerCase();
+        var mode=String(cfg.background_mode||(cfg.bg||cfg.bg_opacity!=null?'custom':'inherit')).toLowerCase();
         if(mode==='none'||mode==='transparent'){el.style.backgroundColor='transparent';el.style.borderWidth='0';el.style.borderColor='transparent';el.style.boxShadow='none';}
         else if(mode==='custom'){
-          if(cfg.bg)el.style.backgroundColor=cfg.bg;
+          var nb=noteBgWithOpacity(cfg.bg||s.ex_not_bg,cfg.bg_opacity!=null?cfg.bg_opacity:100);
+          if(nb==='transparent')el.style.backgroundColor='transparent';
+          else if(nb)el.style.backgroundColor=nb;
           if(cfg.border){el.style.borderStyle='solid';el.style.borderWidth='1px';el.style.borderColor=cfg.border;}
         }
         if(cfg.color)el.style.color=cfg.color;
@@ -2326,22 +2518,88 @@ window.__lytrizeApplyDashboardStyle=function(s,changed){
         if(cfg.style){var st2=String(cfg.style).toLowerCase();el.style.fontWeight=st2.indexOf('bold')>=0?'700':'400';el.style.fontStyle=st2.indexOf('italic')>=0?'italic':'normal';}
       });
     });
+    var cardOverrides=s.chart_card_styles||{};
+    Array.prototype.slice.call(document.querySelectorAll('.chart-card[data-uid]')).forEach(function(el){
+      var cuid=String(el.getAttribute('data-uid')||'');
+      var cfg=cardOverrides[cuid];
+      if(!cfg||typeof cfg!=='object'){
+        if(el.hasAttribute('data-ly-card-styled')){
+          el.removeAttribute('data-ly-card-styled');
+          el.removeAttribute('data-ly-nostyle-bg');
+          el.removeAttribute('data-ly-nostyle-bd');
+          el.removeAttribute('data-ly-nostyle-radius');
+          el.style.removeProperty('box-shadow');
+          el.style.removeProperty('border-width');
+          el.style.removeProperty('border-style');
+          put(el,'backgroundColor',s.ex_card);
+          put(el,'borderColor',lyContrastBorder(s.ex_border,s.ex_bg));
+          el.style.borderRadius=radius+'px';
+          var defRgb=lyHex(s.ex_card||s.ex_bg);
+          if(defRgb){var dt=lyLum(defRgb)>0.45?'light':'dark';if(el.getAttribute('data-ly-card-theme')!==dt)chartThemeChanged=true;el.setAttribute('data-ly-card-theme',dt);}
+        }
+        return;
+      }
+      el.setAttribute('data-ly-card-styled','1');
+      var bgMode=String(cfg.bg_mode||'inherit').toLowerCase();
+      if(bgMode==='none'||bgMode==='transparent'){
+        el.setAttribute('data-ly-nostyle-bg','1');
+        el.style.backgroundColor='transparent';
+        el.style.boxShadow='none';
+        var bRgb=lyHex(s.ex_bg);
+        if(bRgb){var bt=lyLum(bRgb)>0.45?'light':'dark';if(el.getAttribute('data-ly-card-theme')!==bt)chartThemeChanged=true;el.setAttribute('data-ly-card-theme',bt);}
+      }else if(bgMode==='custom'&&cfg.bg_color){
+        el.setAttribute('data-ly-nostyle-bg','1');
+        el.style.removeProperty('box-shadow');
+        var cbg=noteBgWithOpacity(cfg.bg_color,cfg.bg_opacity!=null?cfg.bg_opacity:100);
+        el.style.backgroundColor=cbg||'transparent';
+        var cRgb=lyHex(cfg.bg_color);
+        if(cRgb){var ct=lyLum(cRgb)>0.45?'light':'dark';if(el.getAttribute('data-ly-card-theme')!==ct)chartThemeChanged=true;el.setAttribute('data-ly-card-theme',ct);}
+      }else{
+        el.removeAttribute('data-ly-nostyle-bg');
+        el.style.removeProperty('box-shadow');
+        put(el,'backgroundColor',s.ex_card);
+      }
+      var bdMode=String(cfg.border_mode||'inherit').toLowerCase();
+      if(bdMode==='none'||bdMode==='transparent'){
+        el.setAttribute('data-ly-nostyle-bd','1');
+        el.style.borderWidth='0';
+        el.style.borderColor='transparent';
+      }else if(bdMode==='custom'){
+        el.setAttribute('data-ly-nostyle-bd','1');
+        var bw=Math.max(0,Math.min(8,Number(cfg.border_width==null?1:cfg.border_width)));
+        if(bw<=0){el.style.borderWidth='0';el.style.borderColor='transparent';}
+        else{el.style.borderStyle='solid';el.style.borderWidth=bw+'px';if(cfg.border_color)el.style.borderColor=cfg.border_color;}
+      }else{
+        el.removeAttribute('data-ly-nostyle-bd');
+        el.style.removeProperty('border-width');
+        el.style.removeProperty('border-style');
+        put(el,'borderColor',lyContrastBorder(s.ex_border,s.ex_bg));
+      }
+      if(cfg.radius!==undefined&&cfg.radius!==null&&cfg.radius!==''){
+        el.setAttribute('data-ly-nostyle-radius','1');
+        el.style.borderRadius=Math.max(0,Math.min(48,Number(cfg.radius)))+'px';
+      }else{
+        el.removeAttribute('data-ly-nostyle-radius');
+        el.style.borderRadius=radius+'px';
+      }
+    });
   })();
   var titleGap=Math.max(0,Number(s.ex_title_gap||0));
   var titlePad=Math.max(0,Number(s.ex_title_pad==null?8:s.ex_title_pad));
   document.querySelectorAll('.title-card .text-object').forEach(function(el){put(el,'color',s.ex_title_color||s.ex_text);put(el,'fontSize',Number(s.ex_title_size||28)+'px');put(el,'fontFamily',s.ex_title_font);var st=String(s.ex_title_style||'').toLowerCase();el.style.fontWeight=st.indexOf('bold')>=0?'700':'600';el.style.fontStyle=st.indexOf('italic')>=0?'italic':'normal';el.style.display='flex';el.style.flexDirection='column';el.style.alignItems='center';el.style.justifyContent='center';el.style.textAlign='center';el.style.lineHeight=titleGap>0?('calc(1em + '+titleGap+'px)'):'1';el.style.padding=titlePad+'px';});
   var changedSet=Object.create(null);(changed||[]).forEach(function(k){changedSet[k]=true;});
   var chartOverrideIds=Object.create(null);(s.ex_chart_image_override_ids||[]).forEach(function(id){chartOverrideIds[String(id)]=true;});
-  function safeCssUrl(u){u=String(u||'').trim();if(!u)return 'none';var okData=/^data:image\\/(png|jpe?g|gif|webp|svg\\+xml);base64,[A-Za-z0-9+/=]+$/i.test(u);if(okData)return 'url("'+u+'")';if(/["'()\\\\;\\r\\n]/.test(u))return 'none';if(!/^(?:https?|file):\\/\\//i.test(u))return 'none';return 'url("'+u+'")';}
+  function safeCssUrl(u){u=String(u||'').trim();if(!u)return 'none';var okData=/^data:image\\/(png|jpe?g|gif|webp|svg\\+xml);base64,[A-Za-z0-9+/=]+$/i.test(u);if(okData)return 'url("'+u+'")';if(/["'()\\\\;\\r\\n]/.test(u))return 'none';if(!/^(?:https?|file|lytrize-asset):\\/\\//i.test(u))return 'none';return 'url("'+u+'")';}
   function cardImage(group,prefix){if(!boards.length)return; boards.forEach(function(board){var key=prefix+'_image',prop='--ly-'+group+'-tile-image';if(changedSet[key]){var uri=s[key]||'';board.style.setProperty(prop,safeCssUrl(uri));}key=prefix+'_image_opacity';if(changedSet[key])put(board,'--ly-'+group+'-tile-image-opacity',Number(s[key]||0)/100);key=prefix+'_blend';if(changedSet[key])put(board,'--ly-'+group+'-tile-image-blend',s[key]||'normal');key=prefix+'_image_fit';if(changedSet[key]){var rawFit=s[key]||(group==='title'?'stretch':'cover');var cssFit=rawFit==='stretch'?'100% 100%':(rawFit==='tile'?'auto':rawFit);put(board,'--ly-'+group+'-tile-image-fit',cssFit);put(board,'--ly-'+group+'-tile-image-repeat',rawFit==='tile'?'repeat':'no-repeat');}key=prefix+'_image_position';if(changedSet[key])put(board,'--ly-'+group+'-tile-image-position',String(s[key]||'center').replace(/-/g,' '));});}
   if(changedSet.ex_chart_image_overrides)document.querySelectorAll('.chart-card[data-ly-image-override]').forEach(function(el){var uid=String(el.getAttribute('data-uid')||'');if(chartOverrideIds[uid])return;['--tile-image','--tile-image-opacity','--tile-image-blend','--tile-image-fit','--tile-image-repeat','--tile-image-position'].forEach(function(key){el.style.removeProperty(key);});el.removeAttribute('data-ly-image-override');});
   cardImage('chart','ex_chart');cardImage('kpi','ex_kpi');cardImage('title','ex_title');
-  if(changedSet.ex_chart_image_overrides||changedSet.ex_chart_image_override_appearance){var target=String(s.ex_chart_image_target||''),override=s.ex_chart_image_override||{};if(chartOverrideIds[target])document.querySelectorAll('.chart-card[data-uid]').forEach(function(el){if(String(el.getAttribute('data-uid'))!==target)return;el.setAttribute('data-ly-image-override','true');if(changedSet.ex_chart_image_overrides){var uri=override.image||'';el.style.setProperty('--tile-image',safeCssUrl(uri));}put(el,'--tile-image-opacity',Number(override.opacity==null?100:override.opacity)/100);put(el,'--tile-image-blend',override.blend||'normal');put(el,'--tile-image-fit',override.fit==='tile'?'auto':(override.fit||'cover'));put(el,'--tile-image-repeat',override.fit==='tile'?'repeat':'no-repeat');put(el,'--tile-image-position',String(override.position||'center').replace(/-/g,' '));});}
+  if(changedSet.ex_chart_image_overrides||changedSet.ex_chart_image_override_appearance){var target=String(s.ex_chart_image_target||''),override=s.ex_chart_image_override||{};if(chartOverrideIds[target])document.querySelectorAll('.chart-card[data-uid]').forEach(function(el){if(String(el.getAttribute('data-uid'))!==target)return;el.setAttribute('data-ly-image-override','true');put(el,'--tile-image-opacity',Number(override.opacity==null?100:override.opacity)/100);put(el,'--tile-image-blend',override.blend||'normal');var oFit=override.fit||'cover';put(el,'--tile-image-fit',oFit==='stretch'?'100% 100%':(oFit==='tile'?'auto':oFit));put(el,'--tile-image-repeat',oFit==='tile'?'repeat':'no-repeat');put(el,'--tile-image-position',String(override.position||'center').replace(/-/g,' '));if(changedSet.ex_chart_image_overrides){var uri=override.image||'';var cssUrl=safeCssUrl(uri);el.style.setProperty('--tile-image','none');void el.offsetWidth;el.style.setProperty('--tile-image',cssUrl);}});}
   document.querySelectorAll('.ly-bg-layer').forEach(function(bgLayer){
     if(changedSet.ex_bg_image){var bgi=s.ex_bg_image||'';bgLayer.style.backgroundImage=safeCssUrl(bgi);}
     if(changedSet.ex_bg_image_opacity)put(bgLayer,'opacity',Number(s.ex_bg_image_opacity||0)/100);
     if(changedSet.ex_bg_blend||changedSet.ex_bg_image_blend)put(bgLayer,'mixBlendMode',s.ex_bg_blend||'normal');
   });
+  if((chartThemeChanged||changedSet.ex_card||changedSet.ex_bg)&&typeof window.__lytrizeDrawChart==='function'){clearTimeout(window.__lytrizeLiveRedrawTimer);window.__lytrizeLiveRedrawTimer=setTimeout(function(){var run=function(){document.querySelectorAll('.chart-card .chart[id^="chart-"]').forEach(function(cEl){var k=cEl.id.replace(/^chart-/,'');if(k)window.__lytrizeDrawChart(k,true);});};if(typeof requestAnimationFrame==='function'){requestAnimationFrame(run);}else{run();}},90);}
   var banner=document.getElementById('ly-live-banner');if(banner){banner.hidden=!s.ex_meta;banner.style.display=s.ex_meta?'':'none';}
 };
 })();"""
@@ -2363,7 +2621,7 @@ def _safe_css_url(uri: str) -> str:
     if any(ch in raw for ch in ("'", '"', "(", ")", "\\", "\r", "\n", ";")):
         return "none"
     low = raw.lower()
-    if low.startswith(("https://", "http://", "file:///")):
+    if low.startswith(("https://", "http://", "file:///", "lytrize-asset://")):
         return f"url('{raw}')"
     return "none"
 
@@ -2373,15 +2631,23 @@ def _safe_css_url(uri: str) -> str:
 # stacked column, while breaking cleanly between dashboard pages.
 _PRINT_CSS = (
     "@media print{"
-    "@page{margin:8mm}"
+    "@page{margin:10mm}"
     "html,body{margin:0 !important;padding:0 !important;overflow:visible !important;"
     "-webkit-print-color-adjust:exact;print-color-adjust:exact}"
-    "#board,.ly-canvas{width:100% !important;overflow:visible !important}"
+    "#board:not(.ly-print-fitted),.ly-canvas:not(.ly-print-fitted){width:100% !important;overflow:visible !important}"
     "#ly-tabs{display:none !important}"
-    ".ly-page{display:block !important;position:relative !important;width:100% !important;"
+    ".ly-page:not(.ly-print-fitted){display:block !important;position:relative !important;width:100% !important;"
     "overflow:visible !important;box-sizing:border-box;page-break-inside:avoid;"
     "break-inside:avoid;page-break-after:always;break-after:page}"
-    ".ly-page:last-of-type{page-break-after:auto;break-after:auto}"
+    ".ly-page:not(.ly-print-fitted):last-of-type{page-break-after:auto;break-after:auto}"
+    ".ly-print-sheet{display:block !important;position:relative !important;overflow:hidden !important;"
+    "margin:0 auto !important;padding:0 !important;box-sizing:border-box !important;"
+    "page-break-inside:avoid !important;break-inside:avoid !important;"
+    "page-break-after:always !important;break-after:page !important}"
+    ".ly-print-sheet:last-of-type{page-break-after:auto !important;break-after:auto !important}"
+    ".ly-print-fitted{display:block !important;position:relative !important;min-height:0 !important;"
+    "overflow:hidden !important;margin:0 !important;padding:0 !important;box-sizing:border-box !important;"
+    "page-break-after:auto !important;break-after:auto !important}"
     ".ly-bg-layer{display:none !important}"
     ".tile{page-break-inside:avoid;break-inside:avoid}"
     ".notes{max-height:none !important;overflow:visible !important}"
@@ -2393,6 +2659,7 @@ _PRINT_CSS = (
 _PRINT_REFIT_JS = (
     "<script>(function(){"
     "function refitAll(){"
+    "if(document.documentElement&&document.documentElement.getAttribute('data-ly-print-fitted')==='1')return;"
     "document.querySelectorAll('.chart').forEach(function(root){"
     "var chart=window.echarts&&window.echarts.getInstanceByDom(root);"
     "if(!chart)return;"
@@ -2420,12 +2687,12 @@ _CARD_RESPONSIVE_CSS = (
     ".kpi-delta{line-height:1.15}"
     ".slicer-body:has(> .slicer-select:not([multiple])){overflow:hidden;align-items:center}"
     "@container (max-height:112px),(max-width:210px){"
-    ".kpi{padding:3px 6px !important}"
+    ".kpi:not([data-ly-nostyle-pad]){padding:3px 6px !important}"
     ".kpi-sparkline{height:20px !important;margin-top:2px !important}"
     ".kpi-delta{margin-top:1px;line-height:1.1}"
     "}"
     "@container (max-height:88px){"
-    ".kpi{padding:2px 6px !important}"
+    ".kpi:not([data-ly-nostyle-pad]){padding:2px 6px !important}"
     ".kpi-sparkline{height:14px !important;margin-top:1px !important}"
     "}"
     "@container (max-height:70px){"
@@ -2448,6 +2715,20 @@ _CARD_RESPONSIVE_CSS = (
     "@container (max-height:64px),(max-width:210px){"
     ".story-card .story-content{padding:6px 8px !important;gap:3px !important}"
     ".ly-timestamp{padding:2px 6px !important}"
+    "}"
+    "@container (max-width:240px){"
+    ".ly-daterange{flex-direction:column !important;align-items:stretch !important;gap:2px !important}"
+    ".ly-daterange-sep{display:none !important}"
+    ".ly-daterange input[type=date]{width:100% !important;min-width:0 !important}"
+    ".ly-range-ends{flex-wrap:wrap !important;gap:2px !important}"
+    "}"
+    "@container (min-width:280px) and (max-height:115px){"
+    ".slicer-list:not(.slicer-list-horizontal){display:flex !important;flex-direction:row !important;flex-wrap:wrap !important;gap:4px 8px !important;align-content:flex-start !important}"
+    ".slicer-list:not(.slicer-list-horizontal) label{flex:0 1 auto !important;white-space:nowrap !important}"
+    "}"
+    "@container (max-width:170px){"
+    ".kpi-label{font-size:clamp(9px,9cqw,12px) !important;line-height:1.1 !important}"
+    ".kpi-value{font-size:clamp(14px,16cqw,24px) !important;line-height:1.1 !important}"
     "}"
 )
 
@@ -2699,7 +2980,16 @@ def _page_tiles(board, *, width, text_color, index_offset=0, page_id=None,
         if kind == "chart":
             # The same markup the in-app injector emits, so a rebuild and an
             # injection can never diverge.
-            tile_html, rendered = chart_tile_html(obj, index, width, z_index)
+            _cid = str(obj.get("id") or "")
+            _rs = report_style or {}
+            _c_note_style = (_rs.get("chart_note_styles") or {}).get(_cid)
+            _c_card_style = (_rs.get("chart_card_styles") or {}).get(_cid)
+            tile_html, rendered = chart_tile_html(
+                obj, index, width, z_index,
+                card_bg=card_bg or _rs.get("ex_card"),
+                note_style=_c_note_style,
+                card_style=_c_card_style,
+            )
             if rendered is not None:
                 charts[str(index)] = rendered
             tiles.append(tile_html)
@@ -2761,11 +3051,24 @@ def _page_tiles(board, *, width, text_color, index_offset=0, page_id=None,
         kpi_font = str(kpi_style.get("font_family") or "").strip()
         kpi_val_fstyle = str(kpi_style.get("value_font_style") or "").strip().lower()
         kpi_label_fstyle = str(kpi_style.get("label_font_style") or "").strip().lower()
+        kpi_bg_image = _optional_image_uri(kpi_style.get("bg_image"), "kpi background")
+        _raw_kpi_bg_op = kpi_style.get("bg_image_opacity")
+        try:
+            kpi_bg_opacity = max(0.0, min(1.0, float(_raw_kpi_bg_op) / 100.0)) if _raw_kpi_bg_op not in (None, "") else 1.0
+        except (TypeError, ValueError):
+            kpi_bg_opacity = 1.0
 
         kpi_nostyle = ""
         if kpi_card_bg:
-            style_attr += f"background:{escape(kpi_card_bg)};"
+            style_attr += f"background-color:{escape(kpi_card_bg)};"
             kpi_nostyle += ' data-ly-nostyle="1" data-ly-nostyle-bg="1"'
+        if kpi_bg_image:
+            safe_kpi_bg = escape(kpi_bg_image).replace("'", "%27")
+            style_attr += (
+                f"--tile-image:url('{safe_kpi_bg}');"
+                "--tile-image-fit:100% 100%;--tile-image-repeat:no-repeat;"
+                f"--tile-image-position:center;--tile-image-opacity:{kpi_bg_opacity:.2f};"
+            )
         if kpi_border_color:
             style_attr += f"border-color:{escape(kpi_border_color)};"
             kpi_nostyle += ' data-ly-nostyle-bd="1"'
@@ -2841,6 +3144,7 @@ def _page_tiles(board, *, width, text_color, index_offset=0, page_id=None,
             st_css.append(f"font-style:{'italic' if 'italic' in slicer_label_style else 'normal'}")
         if slicer_label_align in ("left", "center", "right"):
             st_css.append(f"text-align:{slicer_label_align}")
+            st_flags += ' data-ly-nostyle-align="1"'
         slicer_title_attrs = (f' style="{";".join(st_css)}"' if st_css else "") + st_flags
 
         sc_css, sc_flags = [], ""
@@ -3805,11 +4109,18 @@ def board_to_html(document: dict = None, *, editor: bool = False,
         gi_offset = 0
         for _pg in pages:
             _pdoc = validate_board(_pg["document"])
+            _pg_card_bg = color(
+                (_pg.get("theme") or {}).get("ex_card")
+                or (_pdoc.get("style") or {}).get("card")
+                or card_bg,
+                "#ffffff",
+            )
             _tiles, _charts, _height, _count = _page_tiles(
                 _pdoc, width=width, text_color=text_color, index_offset=gi_offset,
                 page_id=_pg.get("id"), color=color, live=live,
                 temporal_bounds=_temporal_bounds,
                 payload_values=_payload_values,
+                card_bg=_pg_card_bg,
                 report_style=report_style)
             _pg_out = dict(_pg)
             # The report timestamp is a CARD. It arrives as its own page key
@@ -3850,12 +4161,14 @@ def board_to_html(document: dict = None, *, editor: bool = False,
                                           raw_style=raw_style, board_style=style,
                                           board_background=background)
     else:
+        _eff_card_bg = color((report_style or {}).get("ex_card") or card_bg, "#ffffff")
         tiles, charts, canvas_height, _count = _page_tiles(
             board, width=width, text_color=text_color, index_offset=0,
             page_id=None, color=color, live=live,
             temporal_bounds=_temporal_bounds,
-                payload_values=_payload_values,
-                report_style=report_style)
+            payload_values=_payload_values,
+            card_bg=_eff_card_bg,
+            report_style=report_style)
         # The report timestamp is a CARD emitted outside the board document
         # (it is stamped at export time, not stored as an object).
         if isinstance(timestamp, dict):
@@ -3883,7 +4196,7 @@ def board_to_html(document: dict = None, *, editor: bool = False,
     allow_satellite = bool(online_imagery or (editor and any(
         isinstance(m, dict) and m.get("chart_type") == "map_plot" for m in charts.values()
     )))
-    image_sources = "data: blob: https://services.arcgisonline.com" if allow_satellite else "data: blob:"
+    image_sources = "'self' data: blob: file: lytrize-asset: https://services.arcgisonline.com" if allow_satellite else "'self' data: blob: file: lytrize-asset:"
     # The live canvas has its page FETCH the dataset from a sibling file after
     # the board is painted (see report_canvas._attach_payload). `default-src
     # 'none'` refuses that request before it is even attempted, and the symptom
@@ -4019,6 +4332,10 @@ def board_to_html(document: dict = None, *, editor: bool = False,
     for key in ("ex_bg_image", "ex_bg_image_name", "ex_card_image",
                 "ex_card_image_name"):
         initial_style.pop(key, None)
+    if "ex_not_bd" in initial_style:
+        initial_style["ex_not_bd"] = _safe_css_color(initial_style.get("ex_not_bd"), "")
+    if "ex_not_bg" in initial_style:
+        initial_style["ex_not_bg"] = _safe_css_color(initial_style.get("ex_not_bg"), "")
     overrides = initial_style.pop("ex_chart_image_overrides", {})
     initial_style["ex_chart_image_override_ids"] = (
         list(overrides) if isinstance(overrides, dict) else [])
@@ -4033,8 +4350,9 @@ def board_to_html(document: dict = None, *, editor: bool = False,
         )
     style_patch_script = "<script>" + _LIVE_STYLE_JS + initial_style_script + "</script>"
     _raw_not_bd = str((report_style or {}).get("ex_not_bd") or "").strip()
-    notes_border_css = _raw_not_bd if _raw_not_bd else border
+    notes_border_css = _safe_css_color(_raw_not_bd, border)
     _raw_not_bg = str((report_style or {}).get("ex_not_bg") or "").strip()
+    _safe_not_bg = _safe_css_color(_raw_not_bg, "")
     _raw_not_op = (report_style or {}).get("ex_not_bg_opacity")
     try:
         _not_op = 100 if _raw_not_op is None else max(0, min(100, int(_raw_not_op)))
@@ -4042,10 +4360,10 @@ def board_to_html(document: dict = None, *, editor: bool = False,
         _not_op = 100
     if _not_op <= 0:
         notes_bg_css = "background:transparent;"
-    elif _raw_not_bg and _not_op < 100:
-        notes_bg_css = f"background:{_hex_to_rgba(_raw_not_bg, _not_op / 100.0)};"
-    elif _raw_not_bg:
-        notes_bg_css = f"background:{_raw_not_bg};"
+    elif _safe_not_bg and _not_op < 100:
+        notes_bg_css = f"background:{_hex_to_rgba(_safe_not_bg, _not_op / 100.0)};"
+    elif _safe_not_bg:
+        notes_bg_css = f"background:{_safe_not_bg};"
     else:
         notes_bg_css = ""
     print_css = _PRINT_CSS
@@ -4063,10 +4381,10 @@ def board_to_html(document: dict = None, *, editor: bool = False,
 {background_layer_css}
 .tile{{position:absolute;overflow:hidden;border:1px solid {border};border-radius:10px;background:{card_bg};color:{text_color};box-shadow:0 1px 3px rgba(15,23,42,0.08);transition:background-color 160ms ease,border-color 160ms ease,color 160ms ease}}.tile::before{{content:'';position:absolute;inset:0;z-index:0;pointer-events:none;background-image:var(--tile-image);background-size:var(--tile-image-fit,cover);background-position:var(--tile-image-position,center);background-repeat:var(--tile-image-repeat,no-repeat);opacity:var(--tile-image-opacity,0);mix-blend-mode:var(--tile-image-blend,normal)}}.tile>*{{position:relative;z-index:1}}.tile.ly-focus-tile{{z-index:900!important}}.ly-focus-card{{z-index:900!important}}
 .chart-card{{--tile-image:var(--ly-chart-tile-image,none);--tile-image-opacity:var(--ly-chart-tile-image-opacity,0);--tile-image-blend:var(--ly-chart-tile-image-blend,normal);--tile-image-fit:var(--ly-chart-tile-image-fit,cover);--tile-image-repeat:var(--ly-chart-tile-image-repeat,no-repeat);--tile-image-position:var(--ly-chart-tile-image-position,center)}}.kpi-card{{--tile-image:var(--ly-kpi-tile-image,none);--tile-image-opacity:var(--ly-kpi-tile-image-opacity,0);--tile-image-blend:var(--ly-kpi-tile-image-blend,normal);--tile-image-fit:var(--ly-kpi-tile-image-fit,cover);--tile-image-repeat:var(--ly-kpi-tile-image-repeat,no-repeat);--tile-image-position:var(--ly-kpi-tile-image-position,center)}}.title-card{{--tile-image:var(--ly-title-tile-image,none);--tile-image-opacity:var(--ly-title-tile-image-opacity,0);--tile-image-blend:var(--ly-title-tile-image-blend,normal);--tile-image-fit:var(--ly-title-tile-image-fit,100% 100%);--tile-image-repeat:var(--ly-title-tile-image-repeat,no-repeat);--tile-image-position:var(--ly-title-tile-image-position,center)}}{title_transparent_css}
-.chart{{width:100%;height:100%;min-height:0}}.chart-card{{display:flex;flex-direction:column;padding:8px}}.chart-card.ly-map-card{{padding:10px}}.chart-card .chart{{flex:1;min-height:0}}.notes{{max-height:24%;overflow:auto;padding:4px 8px;font-size:12px;border:1px solid {notes_border_css};border-radius:6px;{notes_bg_css}}}
-.slicer,.text-object{{height:100%;width:100%;padding:14px;display:flex;flex-direction:column;justify-content:center;overflow:hidden;min-width:0;min-height:0}}.ly-range{{position:relative;--ly-range-h:24px;--ly-range-thumb:16px;height:var(--ly-range-h);display:block;margin:2px 0;flex:0 0 auto;min-height:var(--ly-range-h);width:100%;max-width:100%;box-sizing:border-box}}.ly-range-ends{{flex:0 0 auto}}.ly-range::before{{content:'';position:absolute;left:0;right:0;top:50%;height:3px;margin-top:-1.5px;border-radius:3px;background:rgba(148,163,184,.45)}}.ly-range-fill{{position:absolute;top:50%;height:4px;margin-top:-2px;border-radius:4px;background:var(--ly-range-accent,{accent});pointer-events:none}}.ly-range input[type=range]{{position:absolute;left:0;top:0;width:100%;height:var(--ly-range-h);margin:0;padding:0;border:0;min-height:0;box-sizing:border-box;background:transparent;-webkit-appearance:none;appearance:none;pointer-events:none}}.ly-range input[type=range]::-webkit-slider-runnable-track{{background:transparent;border:none;height:var(--ly-range-h)}}.ly-range input[type=range]::-moz-range-track{{background:transparent;border:none;height:var(--ly-range-h)}}.ly-range input[type=range]::-webkit-slider-thumb{{-webkit-appearance:none;appearance:none;pointer-events:auto;width:var(--ly-range-thumb);height:var(--ly-range-thumb);border-radius:50%;margin-top:calc((var(--ly-range-h) - var(--ly-range-thumb))/2);background:var(--ly-range-accent,{accent});border:2px solid #fff;box-shadow:0 1px 3px rgba(15,23,42,.35);cursor:grab}}.ly-range input[type=range]::-moz-range-thumb{{pointer-events:auto;width:var(--ly-range-thumb);height:var(--ly-range-thumb);border-radius:50%;background:var(--ly-range-accent,{accent});border:2px solid #fff;box-shadow:0 1px 3px rgba(15,23,42,.35);cursor:grab}}.ly-range input[type=range][data-ly-role=low]{{z-index:2}}.ly-range input[type=range][data-ly-role=high]{{z-index:3}}.ly-range-body{{flex-direction:column;align-items:stretch;overflow:visible;min-width:0;max-width:100%}}.ly-range-ends{{display:flex;gap:8px;margin:0 0 2px;flex:0 0 auto}}.ly-range-ends .ly-range-date{{flex:1 1 0;min-width:0;font:inherit;font-size:11px;font-variant-numeric:tabular-nums;padding:2px 5px;border-radius:5px;border:1px solid var(--ly-range-border,rgba(148,163,184,.55));background:var(--ly-range-box,transparent);color:inherit;text-align:center;box-sizing:border-box;height:22px}}.ly-range-ends .ly-range-date:focus{{outline:none;border-color:var(--ly-range-accent,#6163df)}}.ly-range-ends .ly-range-date.ly-range-date-tight{{padding:2px 2px;font-size:10px}}.ly-range-ends .ly-range-date.ly-range-date-tight::-webkit-calendar-picker-indicator{{display:none}}.ly-range-dates{{display:none}}.kpi{{height:100%;width:100%;padding:5px;row-gap:0;display:flex;flex-direction:column;justify-content:flex-start;overflow:hidden;min-width:0;min-height:0}}.title-card .text-object{{padding:{_t_pad}px;font-weight:600;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;line-height:{title_line_height}}}.timestamp-card{{display:flex;align-items:center;justify-content:center}}.ly-timestamp{{width:100%;height:100%;display:flex;align-items:center;justify-content:center;text-align:center;font-variant-numeric:tabular-nums;letter-spacing:.01em;opacity:.92;padding:4px 10px;box-sizing:border-box}}
+.chart{{width:100%;height:100%;min-height:0}}.chart-card{{display:flex;flex-direction:column;padding:0}}.chart-card.ly-map-card{{padding:0}}.chart-card .chart{{flex:1;min-height:0}}.notes{{max-height:24%;overflow:auto;padding:4px 8px;font-size:12px;border:1px solid {notes_border_css};border-radius:6px;{notes_bg_css}}}
+.slicer,.text-object{{height:100%;width:100%;padding:14px;display:flex;flex-direction:column;justify-content:center;overflow:hidden;min-width:0;min-height:0}}.ly-range{{position:relative;--ly-range-h:24px;--ly-range-thumb:16px;height:var(--ly-range-h);display:block;margin:2px 0;flex:0 0 auto;min-height:var(--ly-range-h);width:100%;max-width:100%;box-sizing:border-box}}.ly-range-ends{{flex:0 0 auto}}.ly-range::before{{content:'';position:absolute;left:0;right:0;top:50%;height:3px;margin-top:-1.5px;border-radius:3px;background:rgba(148,163,184,.45)}}.ly-range-fill{{position:absolute;top:50%;height:4px;margin-top:-2px;border-radius:4px;background:var(--ly-range-accent,{accent});pointer-events:none}}.ly-range input[type=range]{{position:absolute;left:0;top:0;width:100%;height:var(--ly-range-h);margin:0;padding:0;border:0;min-height:0;box-sizing:border-box;background:transparent;-webkit-appearance:none;appearance:none;pointer-events:none}}.ly-range input[type=range]::-webkit-slider-runnable-track{{background:transparent;border:none;height:var(--ly-range-h)}}.ly-range input[type=range]::-moz-range-track{{background:transparent;border:none;height:var(--ly-range-h)}}.ly-range input[type=range]::-webkit-slider-thumb{{-webkit-appearance:none;appearance:none;pointer-events:auto;width:var(--ly-range-thumb);height:var(--ly-range-thumb);border-radius:50%;margin-top:calc((var(--ly-range-h) - var(--ly-range-thumb))/2);background:var(--ly-range-accent,{accent});border:2px solid #fff;box-shadow:0 1px 3px rgba(15,23,42,.35);cursor:grab}}.ly-range input[type=range]::-moz-range-thumb{{pointer-events:auto;width:var(--ly-range-thumb);height:var(--ly-range-thumb);border-radius:50%;background:var(--ly-range-accent,{accent});border:2px solid #fff;box-shadow:0 1px 3px rgba(15,23,42,.35);cursor:grab}}.ly-range input[type=range][data-ly-role=low]{{z-index:2}}.ly-range input[type=range][data-ly-role=high]{{z-index:3}}.ly-range-body{{flex-direction:column;align-items:stretch;overflow:visible;min-width:0;max-width:100%}}.ly-range-ends{{display:flex;gap:8px;margin:0 0 2px;flex:0 0 auto}}.ly-range-ends .ly-range-date{{flex:1 1 0;min-width:0;font:inherit;font-size:11px;font-variant-numeric:tabular-nums;padding:2px 5px;border-radius:5px;border:1px solid var(--ly-range-border,rgba(148,163,184,.55));background:var(--ly-range-box,transparent);color:inherit;text-align:center;box-sizing:border-box;height:22px}}.ly-range-ends .ly-range-date:focus{{outline:none;border-color:var(--ly-range-accent,#6163df)}}.ly-range-ends .ly-range-date.ly-range-date-tight{{padding:2px 2px;font-size:10px}}.ly-range-ends .ly-range-date.ly-range-date-tight::-webkit-calendar-picker-indicator{{display:none}}.ly-range-dates{{display:none}}.kpi{{height:100%;width:100%;padding:5px;row-gap:0;display:flex;flex-direction:column;justify-content:center;overflow:hidden;min-width:0;min-height:0}}.title-card .text-object{{padding:{_t_pad}px;font-weight:600;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;line-height:{title_line_height}}}.timestamp-card{{display:flex;align-items:center;justify-content:center}}.ly-timestamp{{width:100%;height:100%;display:flex;align-items:center;justify-content:center;text-align:center;font-variant-numeric:tabular-nums;letter-spacing:.01em;opacity:.92;padding:4px 10px;box-sizing:border-box}}
 .kpi strong{{font-size:clamp(20px,4vw,52px);color:{accent};overflow-wrap:anywhere}}.slicer{{justify-content:flex-start;padding:10px 12px}}.slicer-head{{display:flex;align-items:center;justify-content:space-between;gap:6px;flex:0 0 auto;min-width:0}}.slicer-title{{display:block;flex:1 1 auto;min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}.slicer-clear{{appearance:none;border:none;background:rgba(148,163,184,.18);color:inherit;border-radius:4px;width:20px;height:20px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;font-size:12px;line-height:1;padding:0;flex:0 0 auto;opacity:.75;transition:opacity .15s,background-color .15s}}.slicer-clear:hover{{opacity:1;background:rgba(148,163,184,.34)}}body.ly-editing .slicer-clear{{display:none}}.slicer-body{{display:flex;flex:1 1 auto;min-height:0;min-width:0;margin-top:6px;overflow:auto}}.slicer-select{{display:block;width:100%;min-width:0;min-height:30px;max-height:100%;border:1px solid {border};border-radius:5px;padding:5px 8px;background:transparent;color:inherit;font:inherit;color-scheme:{"light" if _hex_luminance(page_bg) > 0.5 else "dark"}}}.slicer-select option{{background:{card_bg};color:{text_color}}}.slicer-select[multiple]{{height:100%;overflow:auto}}.ly-static-status{{position:fixed;left:8px;bottom:8px;z-index:50;padding:4px 8px;border-radius:4px;background:{card_bg};color:{text_color};font-size:11px;opacity:.8}}.image{{display:block;width:100%;height:100%}}.story-card{{display:flex;flex-direction:column;overflow:hidden}}.story-card .story-bg{{position:absolute;inset:0;width:100%;height:100%;z-index:0;pointer-events:none}}.story-card .story-scrim{{position:absolute;inset:0;z-index:0;pointer-events:none}}.story-card .story-content{{position:relative;z-index:1;width:100%;height:100%;display:flex;flex-direction:column;gap:6px;overflow:auto;min-width:0;min-height:0;box-sizing:border-box}}.story-card .story-heading{{font-weight:700;line-height:1.25;word-break:break-word}}.story-card .story-body{{line-height:1.45;word-break:break-word;opacity:.94}}.ly-story-tooltip{{display:none}}.ly-story-tooltip-portal{{position:fixed;z-index:99990;max-width:min(520px,92vw);max-height:80vh;overflow:auto;border-radius:10px;border:1px solid rgba(148,163,184,.35);box-shadow:0 12px 32px rgba(15,23,42,.32);backdrop-filter:blur(8px);padding:10px 14px;font-size:13px;line-height:1.45;pointer-events:auto;opacity:0;transition:opacity 140ms ease}}.ly-story-tooltip-portal.open{{opacity:1}}.ly-story-tooltip-portal.ly-story-tooltip-chart{{padding:8px;max-width:94vw;overflow:hidden}}.ly-story-tooltip-portal .ly-tip-chart{{width:100%;height:100%;min-width:220px;min-height:160px}}</style>
-{f'<style>{editor_css_block}</style>' if editor_css_block else ''}{mapgl_css}<style>.kpi-sparkline{{display:block;width:100%;max-width:100%;height:32px;margin-top:5px;overflow:visible}}.kpi-delta{{font-size:13px;font-weight:700}}.kpi-delta.up{{color:#059669}}.kpi-delta.down{{color:#dc2626}}html[style*="--ly-kpi-up"] .kpi-delta.up{{color:var(--ly-kpi-up)}}html[style*="--ly-kpi-down"] .kpi-delta.down{{color:var(--ly-kpi-down)}}.slicer-search{{width:100%;box-sizing:border-box;padding:5px 8px;border:1px solid {border};border-radius:6px;background:transparent;color:inherit;outline:none}}.slicer-search:focus{{border-color:{accent};box-shadow:0 0 0 2px rgba(99,102,241,0.22)}}input[type="range"]:focus-visible{{outline:2px solid {accent};outline-offset:2px}}.slicer-list{{display:flex;flex-direction:column;gap:4px;overflow:auto;width:100%}}.slicer-list.slicer-list-horizontal{{flex-direction:row;flex-wrap:wrap;column-gap:12px;row-gap:4px;align-content:flex-start}}.slicer-list.slicer-list-horizontal label{{white-space:nowrap;flex:0 0 auto}}.slicer-list label{{display:flex;gap:7px;align-items:center;min-height:24px;cursor:pointer}}.slicer-list input{{accent-color:{accent}}}</style><style>{_CARD_RESPONSIVE_CSS}</style><style>{print_css}</style></head>
+{f'<style>{editor_css_block}</style>' if editor_css_block else ''}{mapgl_css}<style>.kpi-sparkline{{display:block;width:100%;max-width:100%;height:32px;margin-top:5px;overflow:visible}}.kpi-delta{{font-size:13px;font-weight:700}}.kpi-delta:empty{{display:none}}.kpi-delta.up{{color:#059669}}.kpi-delta.down{{color:#dc2626}}html[style*="--ly-kpi-up"] .kpi-delta.up{{color:var(--ly-kpi-up)}}html[style*="--ly-kpi-down"] .kpi-delta.down{{color:var(--ly-kpi-down)}}.slicer-search{{width:100%;box-sizing:border-box;padding:5px 8px;border:1px solid {border};border-radius:6px;background:transparent;color:inherit;outline:none}}.slicer-search:focus{{border-color:{accent};box-shadow:0 0 0 2px rgba(99,102,241,0.22)}}input[type="range"]:focus-visible{{outline:2px solid {accent};outline-offset:2px}}.slicer-list{{display:flex;flex-direction:column;gap:4px;overflow:auto;width:100%}}.slicer-list.slicer-list-horizontal{{flex-direction:row;flex-wrap:wrap;column-gap:12px;row-gap:4px;align-content:flex-start}}.slicer-list.slicer-list-horizontal label{{white-space:nowrap;flex:0 0 auto}}.slicer-list label{{display:flex;gap:7px;align-items:center;min-height:24px;cursor:pointer}}.slicer-list input{{accent-color:{accent}}}</style><style>{_CARD_RESPONSIVE_CSS}</style><style>{print_css}</style></head>
 <body{body_class}>{body_boards}
 {live_banner}<template id="open-source-notices"><pre>{escape(notices)}</pre></template>
 <script>{echarts_js}</script><script>{adapter_js}</script><script>{map3d_js}</script>{mapgl_scripts}
@@ -4120,8 +4438,8 @@ function openFor(card){{
   if(chartEl&&window.echarts){{
     try{{
       var model=JSON.parse(chartEl.getAttribute('data-ly-tip-model')||'{{}}');
-      var opt=(window.LytrizeEChartsAdapter&&window.LytrizeEChartsAdapter.toOption)
-        ?window.LytrizeEChartsAdapter.toOption(model)
+      var opt=(window.LytrizeEChartsAdapter&&window.LytrizeEChartsAdapter.buildOption)
+        ?window.LytrizeEChartsAdapter.buildOption(model,chartEl.clientWidth||460,chartEl.clientHeight||300,chartEl)
         :(model&&model.option?model.option:null);
       if(opt){{
         var inst=echarts.init(chartEl);

@@ -278,7 +278,7 @@ def _parse_datetime_robust(series: Any) -> pl.Series:
     result = pl.Series([None] * len(s), dtype=pl.Datetime)
     # First pass: an explicit format, strictly in the column-detected order
     # so US and EU date orders are never mixed row-by-row within one column.
-    date_fmts = (("%d/%m/%Y",) if dayfirst else ("%m/%d/%Y",))
+    date_fmts = (("%d/%m/%Y", "%d-%m-%Y") if dayfirst else ("%m/%d/%Y", "%m-%d-%Y"))
     for fmt in date_fmts:
         try:
             parsed = s.str.to_datetime(fmt, strict=False)
@@ -294,7 +294,7 @@ def _parse_datetime_robust(series: Any) -> pl.Series:
     # ISO-8601 with a T). Exclude plain DD/MM/YYYY or MM/DD/YYYY slash dates
     # so the loose parser cannot re-introduce the opposite dayfirst order.
     try:
-        is_plain_slash = s.str.contains(r"^\d{1,2}/\d{1,2}/\d{4}$").fill_null(False)
+        is_plain_slash = s.str.contains(r"^\d{1,2}[/\-]\d{1,2}[/\-]\d{4}$").fill_null(False)
         s_loose = pl.DataFrame({"_s": s, "_sl": is_plain_slash}).select(
             pl.when(pl.col("_sl")).then(None).otherwise(pl.col("_s")).alias("_out")
         ).get_column("_out")
@@ -313,9 +313,9 @@ def _parse_datetime_robust(series: Any) -> pl.Series:
                   .str.replace(r"([AP]M)$", r" \1")
                   .str.replace(r"\s{2,}", " "))
     _slash_dt_fmts = (
-        ("%d/%m/%Y %I:%M %p", "%d/%m/%Y %H:%M")
+        ("%d/%m/%Y %I:%M %p", "%d/%m/%Y %H:%M", "%d-%m-%Y %I:%M %p", "%d-%m-%Y %H:%M")
         if dayfirst
-        else ("%m/%d/%Y %I:%M %p", "%m/%d/%Y %H:%M")
+        else ("%m/%d/%Y %I:%M %p", "%m/%d/%Y %H:%M", "%m-%d-%Y %I:%M %p", "%m-%d-%Y %H:%M")
     )
     for fmt in ("%I:%M %p", "%I:%M:%S %p", "%I:%M%p", "%I:%M:%S%p", "%I %p",
                 *_slash_dt_fmts):

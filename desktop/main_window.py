@@ -88,7 +88,7 @@ class MainWindow(QMainWindow):
         # Restore the last auto-saved draft. Deferred to the event loop so the
         # window is already up: restoring rebuilds the analysis tabs, and doing
         # that during __init__ meant painting them into a not-yet-shown window.
-        QTimer.singleShot(0, self._restore_draft_if_any)
+        QTimer.singleShot(0, self, self._restore_draft_if_any)
 
     # -- UI construction ----------------------------------------------------
 
@@ -412,7 +412,7 @@ class MainWindow(QMainWindow):
             finally:
                 self.setUpdatesEnabled(True)
 
-        QTimer.singleShot(0, _apply)
+        QTimer.singleShot(0, self, _apply)
 
     def _build_gpu_tooltip(self, diag: dict | None = None) -> str:
         """Build hover tooltip combining helper text and live GPU diagnostics."""
@@ -803,7 +803,7 @@ class MainWindow(QMainWindow):
                         pass
                     except Exception:
                         pass
-                for _list_attr in ("_retiring_workers", "_retired_workers"):
+                for _list_attr in ("_retiring_workers", "_retired_workers", "_retiring_cloud_workers"):
                     _wlist = getattr(_pg, _list_attr, None)
                     if isinstance(_wlist, list):
                         for _w in list(_wlist):

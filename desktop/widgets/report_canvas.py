@@ -101,7 +101,51 @@ _DATA_FILE = "lytrize-live-data.json"
 _WRITTEN_PAYLOAD = {"digest": "", "size": 0}
 _WRITE_LOCK = threading.Lock()
 _MAX_CACHED_HTML_FILES = 10
-_MAX_PAGE_SLOTS = 6
+_MAX_PAGE_SLOTS = 3
+_ASSET_SCHEME_INSTALLED = False
+_ASSET_SCHEME_HANDLER_REF = None
+
+
+def _ensure_asset_scheme_handler(profile) -> bool:
+    """Install the lytrize-asset:// QWebEngineUrlSchemeHandler once on *profile*."""
+    global _ASSET_SCHEME_INSTALLED, _ASSET_SCHEME_HANDLER_REF
+    if _ASSET_SCHEME_INSTALLED:
+        return True
+    if profile is None:
+        return False
+    try:
+        from PySide6.QtCore import QBuffer, QByteArray, QIODevice
+        from PySide6.QtWebEngineCore import QWebEngineUrlRequestJob, QWebEngineUrlSchemeHandler
+        from services.media_asset_store import SCHEME, get_media_asset_store
+
+        class _LytrizeAssetSchemeHandler(QWebEngineUrlSchemeHandler):
+            def requestStarted(self, job) -> None:  # noqa: N802
+                try:
+                    url = job.requestUrl()
+                    name = (url.path().lstrip("/") or url.host()).strip()
+                    resolved = get_media_asset_store().resolve_asset(name)
+                    if resolved is None:
+                        job.fail(QWebEngineUrlRequestJob.Error.UrlNotFound)
+                        return
+                    raw, mime = resolved
+                    buf = QBuffer(job)
+                    buf.setData(QByteArray(raw))
+                    buf.open(QIODevice.OpenModeFlag.ReadOnly)
+                    job.reply(mime.encode("ascii"), buf)
+                except Exception:
+                    try:
+                        job.fail(QWebEngineUrlRequestJob.Error.RequestFailed)
+                    except Exception:
+                        pass
+
+        handler = _LytrizeAssetSchemeHandler(profile)
+        profile.installUrlSchemeHandler(SCHEME.encode("ascii"), handler)
+        _ASSET_SCHEME_HANDLER_REF = handler
+        _ASSET_SCHEME_INSTALLED = True
+        return True
+    except Exception:
+        log.debug("lytrize-asset:// scheme handler not installed", exc_info=True)
+        return False
 
 
 def _prune_old_report_files(keep_path: Path) -> None:
@@ -129,11 +173,15 @@ class _ReportWriteTask(QRunnable):
 
     def __init__(self, html: str, payload_text: str,
                  signals: _ReportWriteSignals,
-                 page_id: str = "overview") -> None:
+                 page_id: str = "overview",
+                 html_digest: str = "") -> None:
         """Initialize the instance and its state."""
         super().__init__()
         self.page_id = str(page_id or "overview")
         self.html = html
+        self.html_digest = html_digest or hashlib.sha1(
+            html.encode("utf-8", errors="ignore")
+        ).hexdigest()
         self.payload_text = payload_text or ""
         self.payload_digest = ""
         self.signals = signals
@@ -165,11 +213,19 @@ class _ReportWriteTask(QRunnable):
                         temporary.replace(data_path)
                         _WRITTEN_PAYLOAD["digest"] = digest
                 self.payload_digest = digest
-            digest = hashlib.sha1(self.html.encode("utf-8")).hexdigest()[:12]
+            # Keep verified inline data:image/... URIs intact in the live
+            # report_<digest>.html document. Rewriting them to custom-scheme or
+            # relative file:// paths caused broken <img> icons in QtWebEngine 6
+            # on full set_report() rebuilds (page copy, KPI/slicer add). Drag
+            # smoothness and memory are protected by GPU translate3d +
+            # freezeAnimatedMedia(), BoardHistory SHA-1 interning, ingest WebP
+            # optimization, and LifecycleState.Frozen on hidden tabs.
+            render_html = self.html
+            digest = self.html_digest[:12]
             path = _REPORT_DIR / f"report_{digest}.html"
             if not path.exists():
                 temporary = path.with_suffix(f".{id(self):x}.tmp")
-                temporary.write_text(self.html, encoding="utf-8")
+                temporary.write_text(render_html, encoding="utf-8")
                 temporary.replace(path)
             _prune_old_report_files(path)
             if os.name != "nt":
@@ -180,13 +236,13 @@ class _ReportWriteTask(QRunnable):
                     except OSError:
                         pass
             try:
-                self.signals.written.emit(self.page_id, self.html, str(path),
+                self.signals.written.emit(self.page_id, self.html_digest, str(path),
                                           self.payload_digest)
             except RuntimeError:
                 pass
         except OSError as exc:
             try:
-                self.signals.written.emit(self.page_id, self.html, "", str(exc))
+                self.signals.written.emit(self.page_id, self.html_digest, "", str(exc))
             except RuntimeError:
                 pass
 
@@ -371,6 +427,7 @@ class ReportCanvas(QWidget):
 
         pid = str(page_id or "overview")
         view = QWebEngineView(self._stack or self)
+        _ensure_asset_scheme_handler(view.page().profile())
         view.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
         view.settings().setAttribute(
             QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls,
@@ -438,6 +495,13 @@ class ReportCanvas(QWidget):
 
     def _active_slot(self) -> Optional[_CanvasPageSlot]:
         return self._page_slots.get(self._active_page_id)
+
+    def invalidate_active_digest(self) -> None:
+        """Force the next render for the active page slot to reload HTML."""
+        cur = self._active_slot()
+        if cur is not None:
+            cur.last_html_digest = ""
+        self._last_html_digest = ""
 
     @staticmethod
     def _set_view_lifecycle(view, active: bool) -> None:
@@ -647,7 +711,14 @@ class ReportCanvas(QWidget):
             self._loading = True
             self._pending_payload_name = slot.pending_payload_name
         QThreadPool.globalInstance().start(
-            _ReportWriteTask(html, payload_text, self._write_signals, page_id=pid))
+            _ReportWriteTask(
+                html,
+                payload_text,
+                self._write_signals,
+                page_id=pid,
+                html_digest=html_digest,
+            )
+        )
 
     def _on_slot_render_process_terminated(self, page_id: str, status, exit_code: int) -> None:
         """Auto-recover on abnormal WebEngine termination and notify the GPU crash-loop guard."""
@@ -684,14 +755,20 @@ class ReportCanvas(QWidget):
             slot.last_html_digest = ""
             if str(page_id) == self._active_page_id:
                 self._last_html_digest = ""
-            QTimer.singleShot(250, slot.view.reload)
+            QTimer.singleShot(250, slot.view, slot.view.reload)
 
-    def _on_report_written(self, page_id: str, html: str, path: str, payload_digest: str) -> None:
+    def _on_report_written(self, page_id: str, html_or_digest: str, path: str, payload_digest: str) -> None:
         """Load only the most recent report for *page_id* after its file write completes."""
         slot = self._page_slots.get(str(page_id))
         if slot is None:
             return
-        cur_digest = hashlib.sha1(html.encode("utf-8", errors="ignore")).hexdigest()
+        if (
+            len(html_or_digest) == 40
+            and all(ch in "0123456789abcdefABCDEF" for ch in html_or_digest)
+        ):
+            cur_digest = html_or_digest.lower()
+        else:
+            cur_digest = hashlib.sha1(html_or_digest.encode("utf-8", errors="ignore")).hexdigest()
         if cur_digest != slot.last_html_digest:
             return
         if not path:
@@ -747,6 +824,21 @@ class ReportCanvas(QWidget):
         """Return whether editing."""
         return self._editing
 
+    def set_tiling(self, on: bool) -> None:
+        """Toggle Hyprland-style interactive tiling mode on the active page view."""
+        on = bool(on)
+        self._tiling = on
+        slot = self._active_slot()
+        view = slot.view if slot is not None else self._view
+        if view is None:
+            return
+        is_loading = slot.loading if slot is not None else self._loading
+        if is_loading:
+            return
+        self._set_view_lifecycle(view, True)
+        view.page().runJavaScript(
+            f"window.__lytrizeSetTilingMode && window.__lytrizeSetTilingMode({str(on).lower()});")
+
     def _attach_payload_to_view(self, view, name: str, digest: str = "") -> None:
         """Point *view*'s loaded document at its dataset sidecar and let it fetch."""
         if view is None or not name:
@@ -784,9 +876,11 @@ class ReportCanvas(QWidget):
         slot.pending_edit_mode = None
         if str(page_id) == self._active_page_id:
             self._pending_edit_mode = None
+        tiling_on = bool(getattr(self, "_tiling", False))
         slot.view.page().runJavaScript(
             "window.lySetEditing && window.lySetEditing(%s);"
-            % ("true" if mode else "false"))
+            "window.__lytrizeSetTilingMode && window.__lytrizeSetTilingMode(%s);"
+            % ("true" if mode else "false", "true" if tiling_on else "false"))
         pending = slot.pending_reveal
         if pending:
             slot.pending_reveal = ""

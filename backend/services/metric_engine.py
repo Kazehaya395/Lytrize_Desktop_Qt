@@ -28,6 +28,7 @@ MAX_METRIC_DEPTH = 24
 AGGREGATE_FUNCTIONS = {
     "SUM": "sum",
     "AVG": "mean",
+    "AVERAGE": "mean",
     "MEAN": "mean",
     "MIN": "min",
     "MAX": "max",
@@ -39,9 +40,14 @@ AGGREGATE_FUNCTIONS = {
     "DISTINCTCOUNT": "n_unique",
     "NUNIQUE": "n_unique",
     "SUM_IF": "sum_if",
+    "SUMIF": "sum_if",
     "AVG_IF": "mean_if",
+    "AVGIF": "mean_if",
+    "AVERAGE_IF": "mean_if",
+    "AVERAGEIF": "mean_if",
     "MEAN_IF": "mean_if",
     "COUNT_IF": "count_if",
+    "COUNTIF": "count_if",
     "SUMX": "sumx",
     "AVERAGEX": "avgx",
     "AVGX": "avgx",
@@ -63,7 +69,10 @@ TIME_INTEL_FUNCTIONS = {
     "PREVIOUS_QUARTER": "prev_quarter",
     "PREVIOUSQUARTER": "prev_quarter",
     "ROLLING_SUM": "rolling_sum",
+    "MOVING_SUM": "rolling_sum",
     "ROLLING_AVG": "rolling_avg",
+    "MOVING_AVG": "rolling_avg",
+    "ROLLING_MEAN": "rolling_avg",
 }
 
 SCOPE_FUNCTIONS = {
@@ -125,7 +134,7 @@ METRIC_FUNCTION_DOCS: Dict[str, str] = {
     "COUNT": "COUNT(col) — count of non-empty values",
     "COUNT_ROWS": "COUNT_ROWS(Table) — total row count",
     "COUNT_DISTINCT": "COUNT_DISTINCT(col) — count of unique values",
-    "SUM_IF": "SUM_IF(col, condition) — conditional sum (e.g. SUM_IF(Balance, Exited == 1))",
+    "SUM_IF": "SUM_IF(col, condition) — conditional sum (e.g. SUM_IF(Balance, Exited = 1))",
     "AVG_IF": "AVG_IF(col, condition) — conditional average",
     "COUNT_IF": "COUNT_IF(condition) — count of rows matching condition",
     "DIVIDE": "DIVIDE(num, den, fallback=0) — safe division avoiding divide-by-zero",
@@ -135,6 +144,7 @@ METRIC_FUNCTION_DOCS: Dict[str, str] = {
     "ROUND": "ROUND(x, decimals=2) — round numeric result",
     "ABS": "ABS(x) — absolute value",
     "COALESCE": "COALESCE(a, b) — first non-null value",
+    "IFERROR": "IFERROR(expr, fallback) — return fallback when expr is null/empty",
     "SUMX": "SUMX(Table, expr) — row-level cross-table expression sum (e.g. SUMX(Sales, Sales.Qty * RELATED(Products.UnitPrice)))",
     "AVERAGEX": "AVERAGEX(Table, expr) — row-level expression average across Table",
     "MINX": "MINX(Table, expr) — row-level expression minimum across Table",
@@ -154,6 +164,8 @@ METRIC_FUNCTION_DOCS: Dict[str, str] = {
     "PREVIOUS_QUARTER": "PREVIOUS_QUARTER(expr[, date_col]) — same period shifted back 1 quarter",
     "ROLLING_SUM": "ROLLING_SUM(expr, date_col, days) — trailing rolling sum over N days/periods",
     "ROLLING_AVG": "ROLLING_AVG(expr, date_col, days) — trailing rolling average over N days/periods",
+    "MOVING_AVG": "MOVING_AVG(expr, date_col, days) — trailing moving average over N days/periods",
+    "MOVING_SUM": "MOVING_SUM(expr, date_col, days) — trailing moving sum over N days/periods",
 }
 
 
@@ -433,6 +445,8 @@ class _Parser:
             # Function call: IDENT(...)
             if self._peek(1) == ("OP", "("):
                 fn_name = self._eat("IDENT")[1].upper()
+                if fn_name == "IFERROR":
+                    fn_name = "COALESCE"
                 self._eat("OP", "(")
                 args: List[dict] = []
                 if self._peek() != ("OP", ")"):
@@ -1144,6 +1158,65 @@ def compile_metric(
 
             # 3. Post-aggregation functions
             if fn in POST_AGG_FUNCTIONS:
+                # LyCalc · Measure: allow row-level filter conditions inside IF(row_cond, agg_then[, agg_else])
+                # e.g. IF(city = "Berlin", MAX(mean_temp_c), AVG(mean_temp_c))
+                if fn == "IF" and len(args) in (2, 3):
+                    def _has_agg_or_metric(nd: dict) -> bool:
+                        if not isinstance(nd, dict):
+                            return False
+                        nop = nd.get("op")
+                        if nop == "bracket":
+                            nm = str(nd.get("name") or "")
+                            if catalog is not None and catalog.find_by_name(nm) is not None:
+                                return True
+                        if nop == "call":
+                            cf = str(nd.get("func") or "").upper()
+                            if cf in AGGREGATE_FUNCTIONS or cf in SCOPE_FUNCTIONS:
+                                return True
+                            return any(_has_agg_or_metric(ca) for ca in (nd.get("args") or []))
+                        if nop in ("cmp", "bin"):
+                            return _has_agg_or_metric(nd.get("left")) or _has_agg_or_metric(nd.get("right"))
+                        if nop == "logic":
+                            return any(_has_agg_or_metric(ca) for ca in (nd.get("args") or []))
+                        if nop in ("not", "neg"):
+                            return _has_agg_or_metric(nd.get("expr"))
+                        return False
+
+                    if not _has_agg_or_metric(args[0]):
+                        cond_ast = _rewrite_condition_ast(
+                            args[0], resolved_default, table_cols, alias_map, resolved_default
+                        )
+                        cond_tables = _collect_condition_tables(cond_ast)
+                        cond_tbl = next(iter(cond_tables)) if len(cond_tables) == 1 else resolved_default
+                        match_cnt_leaf = _add_leaf(
+                            "count_rows",
+                            cond_tbl,
+                            None,
+                            _and_conditions(extra_cond, cond_ast),
+                            ignore_all,
+                            ignore_dims,
+                            ignore_grouping_only=ignore_grouping_only,
+                            override_dims=override_dims,
+                            time_intel=time_intel,
+                            use_relationship=use_relationship,
+                        )
+                        then_kw = dict(ctx_kw)
+                        then_kw["extra_cond"] = _and_conditions(extra_cond, cond_ast)
+                        then_compiled = _compile_node(args[1], **then_kw)
+                        if len(args) == 3:
+                            else_kw = dict(ctx_kw)
+                            else_kw["extra_cond"] = _and_conditions(extra_cond, {"op": "not", "expr": cond_ast})
+                            else_compiled = _compile_node(args[2], **else_kw)
+                        else:
+                            else_compiled = {"op": "lit", "value": None}
+                        cond_check = {
+                            "op": "cmp",
+                            "cmp": ">",
+                            "left": match_cnt_leaf,
+                            "right": {"op": "lit", "value": 0},
+                        }
+                        return {"op": "call", "func": "IF", "args": [cond_check, then_compiled, else_compiled]}
+
                 compiled_args = [
                     _compile_node(a, **ctx_kw)
                     for a in args

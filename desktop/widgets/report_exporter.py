@@ -45,30 +45,39 @@ SETTLE_JS = (
     "var isMap=!!(rs[i].querySelector('canvas.maplibregl-canvas,canvas.lytrize-map-3d'));"
     "if(isMap){maps++;continue;}"
     "var c=echarts.getInstanceByDom(rs[i]);"
-    "if(!c){return 'wait';}"
-    "c.resize();}"
+    "if(!c){return 'wait';}}"
     "return 'ok:'+maps;"
     "}catch(e){return 'ok:0';}})()"
 )
 
 
 def build_pre_print_fit_js(orientation: str = "Landscape") -> str:
-    """Build JS that reveals all pages (1..N), resizes charts, and fits each
-    ``.ly-page`` proportionally onto a single PDF page without splitting tiles.
+    """Build JS that reveals all pages (1..N) or a single-page ``#board``,
+    resizes charts, and wraps each canvas page inside an exact A4 print-sheet
+    box scaled via ``transform: scale(...)`` so charts never leak across sheets.
     """
     key = "portrait" if str(orientation or "").lower().startswith("port") else "landscape"
     avail_w, avail_h = _A4_PRINT_BOX_PX[key]
     return (
         "(function(){try{"
-        f"var availW={avail_w},availH={avail_h};"
+        f"var availW={avail_w},availH={avail_h},orient='{key}';"
+        "if(document.documentElement){document.documentElement.setAttribute('data-ly-print-fitted','1');}"
+        "var stId='ly-print-page-orient';"
+        "var stEl=document.getElementById(stId);"
+        "if(!stEl){stEl=document.createElement('style');stEl.id=stId;document.head.appendChild(stEl);}"
+        "stEl.textContent='@page{size:A4 '+orient+';margin:10mm}';"
         "var tabs=document.getElementById('ly-tabs');if(tabs){tabs.style.display='none';}"
-        "var pages=document.querySelectorAll('.ly-page');"
+        "var pages=Array.prototype.slice.call(document.querySelectorAll('.ly-page'));"
+        "if(!pages.length){"
+        "var single=document.getElementById('board')||document.querySelector('.ly-canvas');"
+        "if(single){pages=[single];}"
+        "}"
         "for(var p=0;p<pages.length;p++){"
         "var pg=pages[p];"
-        "pages[p].classList.add('on');pg.style.display='block';"
+        "pg.classList.add('on');"
+        "pg.style.display='block';"
         "pg.style.zoom='1';pg.style.transform='';"
-        "var mh=parseInt(pg.getAttribute('data-min-height')||'0',10);"
-        "if(mh>0){pg.style.minHeight=mh+'px';}"
+        "pg.style.minHeight='0px';pg.style.height='auto';"
         "}"
         "var cs=document.querySelectorAll('.chart');"
         "for(var i=0;i<cs.length;i++){"
@@ -84,24 +93,40 @@ def build_pre_print_fit_js(orientation: str = "Landscape") -> str:
         "for(var p=0;p<pages.length;p++){"
         "var pg=pages[p];"
         "var pr=pg.getBoundingClientRect();"
-        "var maxR=pg.scrollWidth||pg.clientWidth||availW;"
-        "var maxB=Math.max(pg.scrollHeight||0,parseInt(pg.getAttribute('data-min-height')||'0',10));"
-        "var tiles=pg.querySelectorAll('.tile,.card,.kpi-card,.slicer-card,.story-card,.title-card');"
+        "var tiles=pg.querySelectorAll('.tile,.card,.kpi-card,.slicer-card,.story-card,.title-card,.timestamp-card,.chart-card');"
+        "var maxR=0,maxB=0;"
         "for(var t=0;t<tiles.length;t++){"
         "var tr=tiles[t].getBoundingClientRect();"
         "if(tr.width>0&&tr.height>0){"
-        "maxR=Math.max(maxR,Math.ceil(tr.right-pr.left)+12);"
-        "maxB=Math.max(maxB,Math.ceil(tr.bottom-pr.top)+12);"
+        "maxR=Math.max(maxR,Math.ceil(tr.right-pr.left)+8);"
+        "maxB=Math.max(maxB,Math.ceil(tr.bottom-pr.top)+8);"
         "}}"
+        "if(maxR<=0){maxR=pg.scrollWidth||pg.clientWidth||availW;}"
+        "if(maxB<=0){maxB=pg.scrollHeight||pg.clientHeight||availH;}"
         "maxR=Math.max(320,maxR);maxB=Math.max(240,maxB);"
-        "var scale=Math.min(1.0,availW/maxR,availH/maxB);"
+        "var scale=Math.max(0.10,Math.min(1.0,availW/maxR,availH/maxB));"
+        "var offsetX=Math.max(0,Math.floor((availW-maxR*scale)/2));"
+        "var sheet=pg.parentNode&&pg.parentNode.classList&&pg.parentNode.classList.contains('ly-print-sheet')?pg.parentNode:null;"
+        "if(!sheet){"
+        "sheet=document.createElement('div');"
+        "sheet.className='ly-print-sheet';"
+        "if(pg.parentNode){pg.parentNode.insertBefore(sheet,pg);sheet.appendChild(pg);}"
+        "}"
+        "sheet.style.width=availW+'px';"
+        "sheet.style.height=availH+'px';"
+        "sheet.style.overflow='hidden';"
+        "sheet.style.pageBreakInside='avoid';sheet.style.breakInside='avoid';"
+        "sheet.style.pageBreakAfter=(p<pages.length-1)?'always':'auto';"
+        "sheet.style.breakAfter=(p<pages.length-1)?'page':'auto';"
+        "pg.classList.add('ly-print-fitted');"
         "pg.style.width=maxR+'px';"
         "pg.style.height=maxB+'px';"
         "pg.style.overflow='hidden';"
-        "pg.style.zoom=String(Math.max(0.25,Math.min(1.0,scale)));"
+        "pg.style.zoom='1';"
+        "pg.style.transformOrigin='top left';"
+        "pg.style.transform='translate('+offsetX+'px,0px) scale('+scale.toFixed(6)+')';"
         "pg.style.pageBreakInside='avoid';pg.style.breakInside='avoid';"
         "}"
-        "window.dispatchEvent(new Event('resize'));"
         "return 'revealed:'+pages.length;"
         "}catch(e){return 'revealed:0';}})()"
     )
@@ -212,7 +237,8 @@ class OffscreenPdfExporter:
             self._view.page().runJavaScript(SETTLE_JS, self._on_settle_result)
         except Exception:
             log.debug("PDF settle probe failed; printing after fallback delay", exc_info=True)
-            QTimer.singleShot(1200, self._trigger_print)
+            if self._view is not None and not self._finished:
+                QTimer.singleShot(1200, self._view, self._trigger_print)
 
     def _on_settle_result(self, result) -> None:
         from PySide6.QtCore import QTimer
@@ -236,7 +262,8 @@ class OffscreenPdfExporter:
         if expired:
             self._trigger_print()
             return
-        QTimer.singleShot(SETTLE_INTERVAL_MS, self._poll_settle)
+        if self._view is not None and not self._finished:
+            QTimer.singleShot(SETTLE_INTERVAL_MS, self._view, self._poll_settle)
 
     def _trigger_print(self) -> None:
         if self._view is None or self._finished:
@@ -272,7 +299,11 @@ class OffscreenPdfExporter:
                     build_pre_print_fit_js(self._orientation)
                     if self._orientation.lower().startswith("port")
                     else PRE_PRINT_REVEAL_JS,
-                    lambda _res: QTimer.singleShot(180, lambda: _do_print(_res)),
+                    lambda _res: (
+                        QTimer.singleShot(180, self._view, lambda: _do_print(_res))
+                        if (self._view is not None and not self._finished)
+                        else None
+                    ),
                 )
             except Exception:
                 _do_print()
@@ -453,7 +484,8 @@ class OffscreenPngExporter:
         try:
             self._view.page().runJavaScript(SETTLE_JS, self._on_settle_result)
         except Exception:
-            QTimer.singleShot(1200, self._grab_current_page)
+            if self._view is not None and not self._finished:
+                QTimer.singleShot(1200, self._view, self._grab_current_page)
 
     def _on_settle_result(self, result) -> None:
         from PySide6.QtCore import QTimer
@@ -477,7 +509,8 @@ class OffscreenPngExporter:
         if expired:
             self._grab_current_page()
             return
-        QTimer.singleShot(SETTLE_INTERVAL_MS, self._poll_settle)
+        if self._view is not None and not self._finished:
+            QTimer.singleShot(SETTLE_INTERVAL_MS, self._view, self._poll_settle)
 
     def _grab_current_page(self) -> None:
         if self._view is None or self._finished:

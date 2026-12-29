@@ -525,13 +525,13 @@ def legend_position_row(layout_opts, on_change, label='Legend position',
     """
     combo = QComboBox()
     items = _chart_option_list('legend_position',
-                               ['Top Right', 'Top Left', 'Top Center',
-                                'Bottom Right', 'Bottom Left', 'Bottom Center',
+                               ['Top Center', 'Top Right', 'Top Left',
+                                'Bottom Center', 'Bottom Right', 'Bottom Left',
                                 'Left', 'Right'])
     combo.addItems(items)
-    want = str(layout_opts.get('legend_position', 'Top Right') or 'Top Right')
+    want = str(layout_opts.get('legend_position', 'Top Center') or 'Top Center')
     if want not in items:
-        want = 'Top Right'
+        want = 'Top Center'
     combo.setCurrentText(want)
     combo.setToolTip('Where the legend sits: in a side column, or as a\n'
                      'horizontal band above / below the plot.')

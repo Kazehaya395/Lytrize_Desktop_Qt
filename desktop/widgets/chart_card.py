@@ -60,7 +60,7 @@ _TYPE_NAME = {
     "pie_chart": "Pie & Donut",
     "time_series": "Time Series",
     "line_area": "Line & Area Chart",
-    "scatter_plot": "Scatter Plot",
+    "scatter_plot": "Scatter / Bubble",
     "matrix_heatmap": "Matrix Heatmap",
     "matrix_table": "Pivot Table",
     "map_plot": "Map Plot",
@@ -71,6 +71,8 @@ _TYPE_NAME = {
     "waterfall": "Waterfall",
     "funnel": "Funnel",
     "radial_gauge": "Radial Gauge",
+    "pace_chart": "Pace Chart",
+    "waffle_chart": "Parliament / Waffle",
     "data_table": "Data Table",
     "outlier": "Outliers",
 }

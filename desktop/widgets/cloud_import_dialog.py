@@ -46,9 +46,10 @@ class GoogleDriveImportWorker(QThread):
     cancelled = Signal()
     failed = Signal(str)
 
-    def __init__(self, parent=None) -> None:
+    def __init__(self, parent=None, *, interactive: bool = True) -> None:
         """Initialize the instance and its state."""
         super().__init__(parent)
+        self._interactive = bool(interactive)
         self._cancel_event = threading.Event()
 
     def request_cancel(self) -> None:
@@ -675,6 +676,12 @@ class ImportSourceDialog(QDialog):
             retire_worker(_w)
         if hasattr(self, "_retiring_workers"):
             self._retiring_workers.clear()
+
+    def done(self, result: int) -> None:
+        """Retire any active cloud workers before closing via accept/reject/Esc."""
+        self._finish_worker(cancel=True)
+        self._wait_retiring_workers()
+        super().done(result)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         """Handle widget close cleanup."""

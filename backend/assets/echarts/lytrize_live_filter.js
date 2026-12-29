@@ -3,6 +3,26 @@
  * kpi_service semantics: null-safe, NaN-as-missing, per-chart scoping. */
 (function (global) {
 "use strict";
+  function _arrMin(arr) {
+    if (!arr || !arr.length) return Infinity;
+    var m = arr[0];
+    for (var i = 1; i < arr.length; i++) {
+      var v = arr[i];
+      if (v !== v) return NaN;
+      if (v < m) m = v;
+    }
+    return m;
+  }
+  function _arrMax(arr) {
+    if (!arr || !arr.length) return -Infinity;
+    var m = arr[0];
+    for (var i = 1; i < arr.length; i++) {
+      var v = arr[i];
+      if (v !== v) return NaN;
+      if (v > m) m = v;
+    }
+    return m;
+  }
 function strVal(v) {
   if (v === null || v === undefined) return "";
   if (typeof v === "number" && !isFinite(v)) return "";
@@ -524,6 +544,9 @@ function filterIdx(payload, slicers, sel, uid, cache, page) {
   if (cache) cache[cacheKey] = res;
   return res;
 }
+function isMissing(v) {
+  return v === null || v === undefined || v === "" || (typeof v === "number" && !isFinite(v));
+}
 function aggr(payload, idx, dim, met, op) {
   op = String(op || (met ? "mean" : "count")).toLowerCase();
   var ci = Object.create(null);
@@ -533,17 +556,26 @@ function aggr(payload, idx, dim, met, op) {
   var g = Object.create(null), order = [];
   idx.forEach(function (r) {
     var raw = dC ? dC[r] : "(all)";
-    if (raw === null || raw === undefined || raw === "") return;
+    if (isMissing(raw)) return;
     var k = strVal(raw);
     if (!Object.prototype.hasOwnProperty.call(g, k)) {
-      g[k] = {count: 0, nonNull: 0, valid: 0, sum: 0, min: Infinity, max: -Infinity, values: []};
+      g[k] = {count: 0, nonNull: 0, valid: 0, sum: 0, min: Infinity, max: -Infinity, values: [], uniq: op === "nunique" ? Object.create(null) : null, uniqCount: 0};
       order.push(k);
     }
     var bucket = g[k];
     bucket.count++;
     if (mC) {
       var rawM = mC[r];
-      if (rawM !== null && rawM !== undefined && rawM !== "") bucket.nonNull++;
+      if (!isMissing(rawM)) {
+        bucket.nonNull++;
+        if (op === "nunique") {
+          var uk = String(rawM);
+          if (!Object.prototype.hasOwnProperty.call(bucket.uniq, uk)) {
+            bucket.uniq[uk] = true;
+            bucket.uniqCount++;
+          }
+        }
+      }
     }
     var q = mC ? numVal(mC[r]) : 1;
     if (q === null) return;
@@ -555,6 +587,7 @@ function aggr(payload, idx, dim, met, op) {
   });
   function calc(bucket) {
     if (op === "count") return mC ? bucket.nonNull : bucket.count;
+    if (op === "nunique") return mC ? bucket.uniqCount : (bucket.count ? 1 : 0);
     if (!bucket.valid) return null;
     if (op === "sum") return bucket.sum;
     if (op === "min") return bucket.min;
@@ -568,7 +601,7 @@ function aggr(payload, idx, dim, met, op) {
   }
   return order.map(function (k) { return [k, calc(g[k])]; });
 }
-function sortP(pairs, sort, topN, sortOrder) {
+function sortP(pairs, sort, topN, sortOrder, op) {
   var m = String(sort || "value_desc").toLowerCase();
   var s = pairs.slice();
   var rank = null;
@@ -621,9 +654,12 @@ function sortP(pairs, sort, topN, sortOrder) {
   if (topN && topN > 0 && s.length > topN) {
     var head = s.slice(0, topN);
     var rest = s.slice(topN);
-    var sumOther = 0;
-    for (var oi = 0; oi < rest.length; oi++) sumOther += Number(rest[oi][1] || 0);
-    head.push(["Other (" + rest.length + ")", sumOther]);
+    var normOp = String(op || "").toLowerCase();
+    if (normOp === "sum" || normOp === "count") {
+      var sumOther = 0;
+      for (var oi = 0; oi < rest.length; oi++) sumOther += Number(rest[oi][1] || 0);
+      head.push(["Other (" + rest.length + ")", sumOther]);
+    }
     s = head;
   }
   return s;
@@ -671,7 +707,7 @@ function distinctSlicerOptions(payload, slicer, limit, allowedIndexes, preserveS
       }
     });
   }
-  var sortOrder = (payload && payload.sort_orders) ? (payload.sort_orders[col] || payload.sort_orders[String(col).split(".").pop()]) : null;
+  var sortOrder = (payload && payload.sort_orders) ? (payload.sort_orders[column] || payload.sort_orders[String(column).split(".").pop()]) : null;
   if (Array.isArray(sortOrder) && sortOrder.length) {
     var rankMap = Object.create(null);
     for (var si = 0; si < sortOrder.length; si++) {
@@ -686,7 +722,7 @@ function distinctSlicerOptions(payload, slicer, limit, allowedIndexes, preserveS
   } else if (dtype === "number") {
     first.sort(function (a, b) { return Number(rawByKey[a]) - Number(rawByKey[b]); });
   } else if (dtype === "datetime") {
-    first.sort(function (a, b) { return Date.parse(a) - Date.parse(b); });
+    first.sort(function (a, b) { return (_parseDateUtcMs(a) || 0) - (_parseDateUtcMs(b) || 0); });
   } else {
     first.sort(function (a, b) { return counts[b] - counts[a]; });
   }
@@ -748,8 +784,8 @@ function calcList(vals, op) {
   for (var i = 0; i < vals.length; i++) if (vals[i] !== null && isFinite(vals[i])) ns.push(vals[i]);
   if (!ns.length) return null;
   if (op === "sum") return ns.reduce(function (a, b) { return a + b; }, 0);
-  if (op === "min") return Math.min.apply(null, ns);
-  if (op === "max") return Math.max.apply(null, ns);
+  if (op === "min") return _arrMin(ns);
+  if (op === "max") return _arrMax(ns);
   if (op === "median") {
     var s = ns.slice().sort(function (a, b) { return a - b; }), m = Math.floor(s.length / 2);
     return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
@@ -966,7 +1002,7 @@ function rebuild(model, payload, idx, rootPayloadArg, idxByTableArg, nonDateIdxB
       met = firstCol(cfg, METK);
       var hasM = !!(met && payload.columns.indexOf(met) >= 0);
       var soPie = (payload && payload.sort_orders && dim) ? payload.sort_orders[dim] : null;
-      pairs = sortP(aggr(payload, idx, dim, hasM ? met : null, hasM ? op : "count"), sort, topN, soPie);
+      pairs = sortP(aggr(payload, idx, dim, hasM ? met : null, hasM ? op : "count"), sort, topN, soPie, hasM ? op : "count");
       var s0 = (model.data.series || [])[0] || {};
       out.data.series = [{id: s0.id || "main", name: s0.name || "value", type: "pie", values: pairs}];
       if (hasM && (op === "mean" || op === "median")) {
@@ -988,8 +1024,8 @@ function rebuild(model, payload, idx, rootPayloadArg, idxByTableArg, nonDateIdxB
       }
       var statFns = [
         ["Mean", function (ns) { return ns.reduce(function (a, b) { return a + b; }, 0) / ns.length; }],
-        ["Min", function (ns) { return Math.min.apply(null, ns); }],
-        ["Max", function (ns) { return Math.max.apply(null, ns); }],
+        ["Min", function (ns) { return _arrMin(ns); }],
+        ["Max", function (ns) { return _arrMax(ns); }],
         ["Std Dev", function (ns) { if (ns.length < 2) return null; var mu = ns.reduce(function (a, b) { return a + b; }, 0) / ns.length; return Math.sqrt(ns.reduce(function (a, b) { return a + (b - mu) * (b - mu); }, 0) / (ns.length - 1)); }]
       ];
       if (statDim && statMets.length) {
@@ -1221,7 +1257,7 @@ function rebuild(model, payload, idx, rootPayloadArg, idxByTableArg, nonDateIdxB
       var ser = [];
       list.forEach(function (m, si) {
         var soCat = (payload && payload.sort_orders && dim) ? payload.sort_orders[dim] : null;
-        var pr = sortP(aggr(payload, idx, dim, m, m ? catOp : "count"), catSort, (ct === "waterfall" || ct === "funnel") ? 60 : topN, soCat);
+        var pr = sortP(aggr(payload, idx, dim, m, m ? catOp : "count"), catSort, (ct === "waterfall" || ct === "funnel") ? 60 : topN, soCat, m ? catOp : "count");
         var og = (model.data.series || [])[si] || {};
         ser.push({id: og.id || ("series-" + si), name: og.name || (m || "Count"),
           type: og.type || "bar", axis: og.axis || 0, values: pr});
@@ -1385,7 +1421,7 @@ function rebuild(model, payload, idx, rootPayloadArg, idxByTableArg, nonDateIdxB
       out.display.heatmap_rows = xt.rows;
       out.display.heatmap_columns = xt.cols;
       if (hVals.length) {
-        var hmin = Math.min.apply(null, hVals), hmax = Math.max.apply(null, hVals);
+        var hmin = _arrMin(hVals), hmax = _arrMax(hVals);
         if (hmin === hmax) { hmin -= 0.5; hmax += 0.5; }
         out.display.heatmap_min = hmin;
         out.display.heatmap_max = hmax;
@@ -1399,6 +1435,93 @@ function rebuild(model, payload, idx, rootPayloadArg, idxByTableArg, nonDateIdxB
       var scCol = cfg.color_col && cfg.color_col !== "None" && payload.columns.indexOf(cfg.color_col) >= 0 ? cfg.color_col : null;
       var ssCol = cfg.size_col && cfg.size_col !== "None" && payload.columns.indexOf(cfg.size_col) >= 0 ? cfg.size_col : null;
       var sci = scCol ? payload.columns.indexOf(scCol) : -1, ssi = ssCol ? payload.columns.indexOf(ssCol) : -1;
+      var isBubbleMode = String(cfg.chart_mode || "").toLowerCase().indexOf("bubble") >= 0;
+      var origCats = (model.display && Array.isArray(model.display.x_categories) && model.display.x_categories.length)
+        ? model.display.x_categories : null;
+      var xIsCat = !!origCats;
+      if (!xIsCat && idx.length) {
+        var sampleLim = Math.min(idx.length, 40), numHit = 0, nonNullHit = 0;
+        for (var si = 0; si < sampleLim; si++) {
+          var rawX = payload.rows[sxi][idx[si]];
+          if (rawX !== null && rawX !== undefined && String(rawX).trim() !== "") {
+            nonNullHit++;
+            if (numVal(rawX) !== null) numHit++;
+          }
+        }
+        if (nonNullHit > 0 && numHit === 0) xIsCat = true;
+      }
+      if (isBubbleMode || xIsCat) {
+        var bAgg = String(cfg.agg || "Avg").toLowerCase();
+        var aggArr = function (arr) {
+          if (!arr.length) return 0;
+          if (bAgg === "sum") {
+            var s = 0; for (var k = 0; k < arr.length; k++) s += arr[k]; return s;
+          }
+          if (bAgg === "min") return _arrMin(arr);
+          if (bAgg === "max") return _arrMax(arr);
+          if (bAgg === "median") {
+            var cp = arr.slice().sort(function (a, b) { return a - b; });
+            var mid = Math.floor(cp.length / 2);
+            return cp.length % 2 ? cp[mid] : (cp[mid - 1] + cp[mid]) / 2;
+          }
+          var sum = 0; for (var k2 = 0; k2 < arr.length; k2++) sum += arr[k2];
+          return sum / arr.length;
+        };
+        var buckets = Object.create(null), bKeys = [], catSet = Object.create(null), catList = [];
+        for (var bi = 0; bi < idx.length; bi++) {
+          var br = idx[bi], by = numVal(payload.rows[syi][br]);
+          if (by === null) continue;
+          var bx = xIsCat ? (strVal(payload.rows[sxi][br]) || "(Missing)") : numVal(payload.rows[sxi][br]);
+          if (bx === null) continue;
+          var bgrp = sci >= 0 ? (strVal(payload.rows[sci][br]) || "(Missing)") : (xIsCat ? String(bx) : "__all__");
+          var bk = xIsCat ? (bgrp + "\u0000" + String(bx)) : bgrp;
+          if (!buckets[bk]) {
+            buckets[bk] = {grp: bgrp, xCat: xIsCat ? String(bx) : null, xs: [], ys: [], szs: [], count: 0};
+            bKeys.push(bk);
+          }
+          var bkObj = buckets[bk];
+          if (!xIsCat) bkObj.xs.push(bx);
+          bkObj.ys.push(by);
+          bkObj.count++;
+          if (ssi >= 0) {
+            var bsz = numVal(payload.rows[ssi][br]);
+            if (bsz !== null) bkObj.szs.push(bsz);
+          }
+          if (xIsCat && !catSet[String(bx)]) {
+            catSet[String(bx)] = true;
+            catList.push(String(bx));
+          }
+        }
+        catList.sort();
+        var bRows = [], bSzList = [];
+        bKeys.forEach(function (bk) {
+          var o = buckets[bk];
+          var xOut = xIsCat ? o.xCat : Math.round(aggArr(o.xs) * 10000) / 10000;
+          var yOut = Math.round(aggArr(o.ys) * 10000) / 10000;
+          var rawSz = (ssi >= 0 && o.szs.length) ? Math.round(aggArr(o.szs) * 10000) / 10000 : o.count;
+          bSzList.push(rawSz);
+          bRows.push({grp: o.grp, x: xOut, y: yOut, sz: rawSz});
+        });
+        var bSzMin = bSzList.length ? _arrMin(bSzList) : 0;
+        var bSzMax = bSzList.length ? _arrMax(bSzList) : 0;
+        var bGroups = Object.create(null);
+        bRows.forEach(function (r) {
+          var scaled = bSzMax > bSzMin ? (10 + ((r.sz - bSzMin) / (bSzMax - bSzMin)) * 32) : 22;
+          scaled = Math.round(scaled * 100) / 100;
+          if (!bGroups[r.grp]) bGroups[r.grp] = [];
+          bGroups[r.grp].push([r.x, r.y, scaled, r.sz]);
+        });
+        out.data.series = Object.keys(bGroups).sort().map(function (gn) {
+          return {id: gn, name: gn === "__all__" ? syCol : gn, type: "scatter", values: bGroups[gn]};
+        });
+        out.display = out.display || {};
+        out.display.size_by_value = true;
+        if (xIsCat) {
+          out.display.x_is_category = true;
+          out.display.x_categories = catList;
+        }
+        return out;
+      }
       var step = idx.length > 3500 ? Math.ceil(idx.length / 3500) : 1;
       var sGroups = Object.create(null), sRaw = [], szList = [];
       for (var ii = 0; ii < idx.length; ii += step) {
@@ -1409,12 +1532,13 @@ function rebuild(model, payload, idx, rootPayloadArg, idxByTableArg, nonDateIdxB
         if (vsz !== null) szList.push(vsz);
         sRaw.push([sgrp, vx2, vy2, vsz]);
       }
-      var szMin = szList.length ? Math.min.apply(null, szList) : 0, szMax = szList.length ? Math.max.apply(null, szList) : 0;
+      var szMin = szList.length ? _arrMin(szList) : 0, szMax = szList.length ? _arrMax(szList) : 0;
       sRaw.forEach(function (item) {
         var pt = [item[1], item[2]];
         if (ssi >= 0 && szList.length) {
           var sv = item[3] !== null ? item[3] : szMin;
           pt.push(szMax > szMin ? 4 + ((sv - szMin) / (szMax - szMin)) * 24 : 12);
+          pt.push(sv);
         }
         if (!sGroups[item[0]]) sGroups[item[0]] = [];
         sGroups[item[0]].push(pt);
@@ -1486,7 +1610,7 @@ function rebuild(model, payload, idx, rootPayloadArg, idxByTableArg, nonDateIdxB
         var ms0 = (model.data.series || [])[0] || {};
         out.data.series = [{id: ms0.id || "choropleth", name: ms0.name || model.title, type: "map", values: mRows}];
         if (mVals.length && out.display) {
-          var mlo = Math.min.apply(null, mVals), mhi = Math.max.apply(null, mVals);
+          var mlo = _arrMin(mVals), mhi = _arrMax(mVals);
           out.display.heatmap_min = mlo;
           out.display.heatmap_max = mhi === mlo ? mlo + 1 : mhi;
         }
@@ -1526,7 +1650,7 @@ function rebuild(model, payload, idx, rootPayloadArg, idxByTableArg, nonDateIdxB
       }
       function _scaleSize(vals, v, loPx, hiPx) {
         if (!vals.length || v === null || !isFinite(v)) return Math.max(loPx, 8);
-        var slo = Math.min.apply(null, vals), shi = Math.max.apply(null, vals);
+        var slo = _arrMin(vals), shi = _arrMax(vals);
         if (shi <= slo) return Math.max(loPx, 8);
         var t = Math.max(0, Math.min(1, (v - slo) / (shi - slo)));
         return loPx + Math.sqrt(t) * (hiPx - loPx);
@@ -1580,7 +1704,7 @@ function rebuild(model, payload, idx, rootPayloadArg, idxByTableArg, nonDateIdxB
           });
           out.data.series = [{id: "density", name: "Density", type: "heatmap", values: dPts}];
           if (dMetrics.length && out.display) {
-            var dlo = Math.min.apply(null, dMetrics), dhi = Math.max.apply(null, dMetrics);
+            var dlo = _arrMin(dMetrics), dhi = _arrMax(dMetrics);
             out.display.heatmap_min = dlo; out.display.heatmap_max = dhi === dlo ? dlo + 1 : dhi;
             out.display.heatmap_color_min = dlo; out.display.heatmap_color_max = out.display.heatmap_max;
           }
@@ -1635,7 +1759,7 @@ function rebuild(model, payload, idx, rootPayloadArg, idxByTableArg, nonDateIdxB
             return {id: "locations-" + ci2, name: isCatModel ? cLab : (colC || "Locations"), type: "scatter", values: grpMap[cLab]};
           }).sort(function (a, b) { return (b.values ? b.values.length : 0) - (a.values ? a.values.length : 0); });
           if (lNums.length && out.display && !isCatModel) {
-            var llo = Math.min.apply(null, lNums), lhi = Math.max.apply(null, lNums);
+            var llo = _arrMin(lNums), lhi = _arrMax(lNums);
             out.display.heatmap_min = llo; out.display.heatmap_max = lhi === llo ? llo + 1 : lhi;
           }
           return out;
@@ -1671,7 +1795,7 @@ function rebuild(model, payload, idx, rootPayloadArg, idxByTableArg, nonDateIdxB
             return {id: "locations-" + ci3, name: isCatModel ? cLab : (colC || "Locations"), type: "scatter", values: rGrp[cLab]};
           }).sort(function (a, b) { return (b.values ? b.values.length : 0) - (a.values ? a.values.length : 0); });
           if (rNums.length && out.display && !isCatModel) {
-            var rlo = Math.min.apply(null, rNums), rhi = Math.max.apply(null, rNums);
+            var rlo = _arrMin(rNums), rhi = _arrMax(rNums);
             out.display.heatmap_min = rlo; out.display.heatmap_max = rhi === rlo ? rlo + 1 : rhi;
           }
           return out;
@@ -1989,6 +2113,123 @@ function rebuild(model, payload, idx, rootPayloadArg, idxByTableArg, nonDateIdxB
       out.data.gauge = prevGauge;
       var gS0 = (out.data.series && out.data.series[0]) || {id: gValCol || "count", name: prevGauge.metric_name || "Value", type: "gauge"};
       out.data.series = [Object.assign({}, gS0, {values: [[gS0.name || prevGauge.metric_name || "Value", gNewVal]]})];
+      return out;
+    }
+    if (ct === "pace_chart") {
+      var pDim = firstCol(cfg, ["x", "x_cols"]) || (model.data.dimensions && model.data.dimensions[0]);
+      var pdi = pDim ? payload.columns.indexOf(pDim) : -1;
+      if (pdi < 0) return null;
+      var pValCol = firstCol(cfg, METK);
+      var pvi = (pValCol && pValCol !== "Row count") ? payload.columns.indexOf(pValCol) : -1;
+      var pGoalMode = String(cfg.goal_mode || "Fixed number").trim().toLowerCase();
+      var pGoalCol = (cfg.goal_col && cfg.goal_col !== "None") ? cfg.goal_col : null;
+      var pgi = pGoalCol ? payload.columns.indexOf(pGoalCol) : -1;
+      var pPaceMode = String(cfg.pace_mode || "Fixed % elapsed").trim().toLowerCase();
+      var pPaceCol = (cfg.pace_col && cfg.pace_col !== "None") ? cfg.pace_col : null;
+      var ppi = pPaceCol ? payload.columns.indexOf(pPaceCol) : -1;
+      var pFixedGoal = Number(String(cfg.goal_value || "").replace(/,/g, ""));
+      if (!isFinite(pFixedGoal) || pFixedGoal <= 0) pFixedGoal = null;
+      var pFixedPace = Number(String(cfg.pace_pct || "75").replace(/[,%]/g, ""));
+      if (!isFinite(pFixedPace)) pFixedPace = 75;
+      var pTol = Number((model.display && model.display.pace_tolerance != null) ? model.display.pace_tolerance : 5);
+      if (!isFinite(pTol) || pTol < 0) pTol = 5;
+      var pBk = Object.create(null), pOrd = [];
+      idx.forEach(function (r) {
+        var dk = strVal(payload.rows[pdi][r]);
+        if (!dk) return;
+        if (!pBk[dk]) { pBk[dk] = {vals: [], ents: [], goals: [], paces: []}; pOrd.push(dk); }
+        var b = pBk[dk];
+        var v = pvi >= 0 ? numVal(payload.rows[pvi][r]) : 1;
+        if (v !== null && isFinite(v)) b.vals.push(v);
+        if (op === "nunique") b.ents.push(pvi >= 0 ? payload.rows[pvi][r] : r);
+        if (pgi >= 0) { var gv = numVal(payload.rows[pgi][r]); if (gv !== null && isFinite(gv)) b.goals.push(gv); }
+        if (ppi >= 0) { var pv = numVal(payload.rows[ppi][r]); if (pv !== null && isFinite(pv)) b.paces.push(pv); }
+      });
+      var rawCapP = String(cfg.top_n || "20").trim().toLowerCase();
+      var capP = (rawCapP === "" || rawCapP === "all" || rawCapP === "0") ? null : Math.max(1, parseInt(rawCapP, 10) || 20);
+      if (capP && pOrd.length > capP) pOrd = pOrd.slice(0, capP);
+      var maxAct = 0, rawPaces = [];
+      var rowsP = pOrd.map(function (dk) {
+        var b = pBk[dk];
+        var act = advCalc(b.vals, b.ents, pvi >= 0 ? op : "count");
+        if (!isFinite(act)) act = 0;
+        if (Math.abs(act) > maxAct) maxAct = Math.abs(act);
+        var gl = (pGoalMode.indexOf("column") >= 0 && b.goals.length) ? advCalc(b.goals, [], op === "count" ? "mean" : op) : null;
+        var pv = (pPaceMode.indexOf("column") >= 0 && b.paces.length) ? advCalc(b.paces, [], pPaceMode.indexOf("value") >= 0 && op === "sum" ? "sum" : "mean") : null;
+        if (pv !== null && isFinite(pv)) rawPaces.push(pv);
+        return {name: dk, act: act, gl: gl, pv: pv};
+      });
+      var fbGoal = maxAct > 0 ? maxAct * 1.15 : 100;
+      var paceFrac = rawPaces.length > 0 && _arrMax(rawPaces) <= 1.5 && _arrMin(rawPaces) >= 0;
+      var newItems = [], newPairs = [];
+      rowsP.forEach(function (r) {
+        var gl = (r.gl !== null && isFinite(r.gl) && Math.abs(r.gl) > 1e-12) ? r.gl : (pFixedGoal || fbGoal);
+        var actPct = Math.round((r.act / gl) * 10000) / 100;
+        var expPct = pFixedPace;
+        if (r.pv !== null && isFinite(r.pv)) {
+          expPct = pPaceMode.indexOf("value") >= 0 ? Math.round((r.pv / gl) * 10000) / 100 : Math.round((paceFrac ? r.pv * 100 : r.pv) * 100) / 100;
+        }
+        var st = actPct >= expPct ? "On Pace" : (actPct >= expPct - pTol ? "Slightly Behind Pace" : "Behind Pace");
+        newItems.push({name: r.name, actual: r.act, goal: gl, actual_pct: actPct, expected_pct: expPct, variance_pct: Math.round((actPct - expPct) * 100) / 100, status: st});
+        newPairs.push([r.name, actPct]);
+      });
+      out.data.pace_items = newItems;
+      out.data.series = [{id: pValCol || "count", name: "% of Goal", type: "bar", values: newPairs}];
+      return out;
+    }
+    if (ct === "waffle_chart") {
+      var wDim = firstCol(cfg, ["x", "x_cols"]) || (model.data.dimensions && model.data.dimensions[0]);
+      var wdi = wDim ? payload.columns.indexOf(wDim) : -1;
+      if (wdi < 0) return null;
+      var wValCol = firstCol(cfg, METK);
+      var wvi = (wValCol && wValCol !== "Row count") ? payload.columns.indexOf(wValCol) : -1;
+      var wBk = Object.create(null);
+      idx.forEach(function (r) {
+        var dk = strVal(payload.rows[wdi][r]);
+        if (!dk) return;
+        if (!wBk[dk]) wBk[dk] = {vals: [], ents: []};
+        var v = wvi >= 0 ? numVal(payload.rows[wvi][r]) : 1;
+        if (v !== null && isFinite(v)) wBk[dk].vals.push(v);
+        if (op === "nunique") wBk[dk].ents.push(wvi >= 0 ? payload.rows[wvi][r] : r);
+      });
+      var wItems = [];
+      Object.keys(wBk).forEach(function (dk) {
+        var v = advCalc(wBk[dk].vals, wBk[dk].ents, wvi >= 0 ? op : "count");
+        if (isFinite(v) && v > 0) wItems.push([dk, v]);
+      });
+      wItems.sort(function (a, b) { return b[1] - a[1] || a[0].localeCompare(b[0]); });
+      var wMeta = Object.assign({}, (model.data && model.data.waffle_meta) || {});
+      var isGridW = wMeta.layout === "grid";
+      var rawCapW = String(cfg.top_n || "10").trim().toLowerCase();
+      var capW = (rawCapW === "" || rawCapW === "all" || rawCapW === "0") ? null : Math.max(2, parseInt(rawCapW, 10) || 10);
+      if (capW && wItems.length > capW) {
+        var oSum = 0;
+        for (var oi = capW; oi < wItems.length; oi++) oSum += wItems[oi][1];
+        wItems = wItems.slice(0, capW).concat([["Other (" + (wItems.length - capW) + ")", oSum]]);
+      }
+      var totV = wItems.reduce(function (acc, it) { return acc + it[1]; }, 0);
+      var totDots = Math.max(10, Number(wMeta.total_dots || (isGridW ? 100 : 200)));
+      var exactS = wItems.map(function (it) { return totV > 0 ? (it[1] / totV) * totDots : 0; });
+      var seatsW = exactS.map(function (e) { return Math.floor(e); });
+      var remW = totDots - seatsW.reduce(function (a, b) { return a + b; }, 0);
+      var remOrd = wItems.map(function (_, i) { return i; }).sort(function (a, b) { return (exactS[b] - seatsW[b]) - (exactS[a] - seatsW[a]); });
+      for (var ri = 0; ri < remW && ri < remOrd.length; ri++) seatsW[remOrd[ri]] += 1;
+      // Reuse existing dot coordinates from original waffle_groups so geometry stays stable
+      var allPts = [];
+      ((model.data && model.data.waffle_groups) || []).forEach(function (g) {
+        (g.points || []).forEach(function (pt) { allPts.push(pt); });
+      });
+      var newWGroups = [], curW = 0;
+      wItems.forEach(function (it, i) {
+        var cnt = seatsW[i] || 0;
+        var pts = allPts.slice(curW, curW + cnt);
+        curW += cnt;
+        newWGroups.push({name: it[0], value: Math.round(it[1] * 10000) / 10000, pct: totV > 0 ? Math.round((it[1] / totV) * 10000) / 100 : 0, dots: cnt, points: pts});
+      });
+      wMeta.total_value = Math.round(totV * 10000) / 10000;
+      out.data.waffle_groups = newWGroups;
+      out.data.waffle_meta = wMeta;
+      out.data.series = [{id: wValCol || "count", name: wMeta.metric_name || "Value", type: "scatter", values: wItems}];
       return out;
     }
     if (ct === "funnel") {
@@ -2424,7 +2665,7 @@ function _semEvalRowExpr(node, tbl, rowIdx, tableName) {
     if (fn === "MIN" || fn === "MAX") {
       var nums = args.map(numVal).filter(function (x) { return x !== null; });
       if (!nums.length) return null;
-      return fn === "MIN" ? Math.min.apply(null, nums) : Math.max.apply(null, nums);
+      return fn === "MIN" ? _arrMin(nums) : _arrMax(nums);
     }
     if (fn === "AND") return args.every(Boolean);
     if (fn === "OR") return args.some(Boolean);
@@ -2575,7 +2816,7 @@ function _semEvalPostNode(node, leafMap) {
     if (fn === "MIN" || fn === "MAX") {
       var pNums = args.map(numVal).filter(function (x) { return x !== null; });
       if (!pNums.length) return null;
-      return fn === "MIN" ? Math.min.apply(null, pNums) : Math.max.apply(null, pNums);
+      return fn === "MIN" ? _arrMin(pNums) : _arrMax(pNums);
     }
     if (fn === "AND") return args.every(Boolean);
     if (fn === "OR") return args.some(Boolean);
@@ -3075,8 +3316,8 @@ function kpiMain(recipe, payload, idx, rootPayloadArg, idxByTableArg, nonDateIdx
       var s3 = li.reduce(function (a, b) { return a + b; }, 0);
       if (fn === "SUM") return {value: fN(s3), delta: null};
       if (fn === "AVG" || fn === "MEAN") return {value: fN(s3 / li.length), delta: null};
-      if (fn === "MIN") return {value: fN(Math.min.apply(null, li)), delta: null};
-      if (fn === "MAX") return {value: fN(Math.max.apply(null, li)), delta: null};
+      if (fn === "MIN") return {value: fN(_arrMin(li)), delta: null};
+      if (fn === "MAX") return {value: fN(_arrMax(li)), delta: null};
     }
     try {
       var customVal = evalRowFormula(f, payload, idx);

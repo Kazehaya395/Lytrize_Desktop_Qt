@@ -17,9 +17,10 @@ a Qt event loop:
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 
 @dataclass(frozen=True)
@@ -85,6 +86,11 @@ _TABLE_CLAUSE_RE = re.compile(
 _QUALIFIED_DOT_RE = re.compile(
     r"([A-Za-z_\"`][A-Za-z0-9_\"`]*)\.([A-Za-z0-9_\"`]*)$"
 )
+# Matches comparison value context in formulas: e.g. `city=amster`, `` `city` == "Amster ``, `is_active = t`
+_VALUE_COMPARE_RE = re.compile(
+    r"(?:(?:[A-Za-z_][A-Za-z0-9_]*\.)?`([^`]+)`|(?:[A-Za-z_][A-Za-z0-9_]*\.)?([A-Za-z_][A-Za-z0-9_]*))"
+    r"\s*(?:==|!=|<>|=)\s*([\"']?)([^\"',)\r\n]*)$"
+)
 
 
 def _quote_sql_ident(name: str) -> str:
@@ -102,16 +108,44 @@ def extract_token_at_cursor(text_before_cursor: str, mode: str = "formula") -> T
     """Return ``(prefix, replace_len)`` for the identifier currently being typed."""
     s = text_before_cursor or ""
     if mode == "formula":
+        # Comparison RHS value: `city=amster` or `city == "Amster`
+        m_val = _VALUE_COMPARE_RE.search(s)
+        if m_val:
+            quote = m_val.group(3) or ""
+            frag = m_val.group(4) or ""
+            tok = quote + frag
+            return tok, len(tok)
         # Inside a saved metric reference: `[Net Rev`
         m_metric = re.search(r"(\[[^\[\]]*)$", s)
         if m_metric:
             tok = m_metric.group(1)
             return tok, len(tok)
-        # Backtick-quoted column: `` `Total Sales ``
-        m_bt = re.search(r"(`[^`]*)$", s)
-        if m_bt:
-            tok = m_bt.group(1)
-            return tok, len(tok)
+        # Open (unclosed) backtick-quoted column: `` `Total Sales ``
+        # Walk string-aware so closed `` `col` `` or backticks inside "..." never
+        # swallow subsequent tokens.
+        _in_q: Optional[str] = None
+        _esc = False
+        _in_bt = False
+        for _ch in s:
+            if _in_q is not None:
+                if _esc:
+                    _esc = False
+                elif _ch == "\\":
+                    _esc = True
+                elif _ch == _in_q:
+                    _in_q = None
+            elif _in_bt:
+                if _ch == "`":
+                    _in_bt = False
+            elif _ch in ("'", '"'):
+                _in_q = _ch
+            elif _ch == "`":
+                _in_bt = True
+        if _in_bt:
+            m_bt = re.search(r"(`[^`]*)$", s)
+            if m_bt:
+                tok = m_bt.group(1)
+                return tok, len(tok)
         # Standard identifier or Table.Column fragment
         m_id = re.search(r"([A-Za-z_][A-Za-z0-9_.]*)$", s)
         if m_id:
@@ -149,9 +183,11 @@ def suggest_formula_completions(
     columns: Sequence[Tuple[str, str, str]] = (),
     metrics: Sequence[str] = (),
     functions: Sequence[Tuple[str, str]] = (),
+    column_values: Optional[Mapping[str, Sequence[str]]] = None,
+    bool_columns: Sequence[str] = (),
     limit: int = 24,
 ) -> List[CompletionItem]:
-    """Build ranked completion candidates for the Semantic Metrics Formula Editor.
+    """Build ranked completion candidates for formula editors (Metrics & Column Manager).
 
     Parameters
     ----------
@@ -161,11 +197,85 @@ def suggest_formula_completions(
         Sequence of saved metric display names (with or without ``[...]``).
     functions:
         Sequence of ``(template_text, doc_summary)`` pairs (e.g. ``("SUM()", "...")``).
+    column_values:
+        Optional mapping of ``column_name -> distinct_string_values`` for value auto-fill
+        after ``=``, ``==``, ``!=``, or ``<>`` (e.g. ``SUM_IF(city=amster, ...)``).
+    bool_columns:
+        Optional sequence of boolean column names for ``True`` / ``False`` value auto-fill.
     """
+    # 0. Comparison RHS value completion for string / categorical and boolean columns
+    m_val = _VALUE_COMPARE_RE.search(text_before_cursor or "")
+    if m_val:
+        col_ref = (m_val.group(1) or m_val.group(2) or "").strip()
+        col_low = col_ref.lower()
+        val_q = (m_val.group(4) or "").strip().lower()
+        bool_set = {str(b).strip().lower() for b in (bool_columns or ()) if str(b or "").strip()}
+        for disp, tok, kind in columns:
+            if str(kind or "").lower() in ("bool", "boolean"):
+                bool_set.add(str(tok or "").strip("`").lower())
+                if disp:
+                    bool_set.add(str(disp).strip().lower())
+        if col_low in bool_set:
+            bool_items: List[Tuple[int, str, CompletionItem]] = []
+            for lit in ("True", "False"):
+                rk = _score_match(val_q, lit)
+                if rk is not None:
+                    bool_items.append(
+                        (
+                            rk,
+                            lit.lower(),
+                            CompletionItem(
+                                label=lit,
+                                insert_text=lit,
+                                category="Bool",
+                                detail=f"Boolean value for {col_ref}",
+                                cursor_back=0,
+                            ),
+                        )
+                    )
+            if bool_items:
+                bool_items.sort(key=lambda r: (r[0], r[1]))
+                return [it for _, _, it in bool_items[:limit]]
+        if column_values:
+            matched_vals: Optional[Sequence[str]] = None
+            if col_ref in column_values:
+                matched_vals = column_values[col_ref]
+            else:
+                for ck, vals in column_values.items():
+                    ck_s = str(ck or "").strip()
+                    if ck_s.lower() == col_low or ck_s.rsplit(".", 1)[-1].lower() == col_low:
+                        matched_vals = vals
+                        break
+            if matched_vals:
+                val_scored: List[Tuple[int, str, CompletionItem]] = []
+                for raw_v in matched_vals:
+                    v_str = str(raw_v)
+                    rk = _score_match(val_q, v_str)
+                    if rk is not None:
+                        escaped = v_str.replace("\\", "\\\\").replace('"', '\\"')
+                        quoted = f'"{escaped}"'
+                        val_scored.append(
+                            (
+                                rk,
+                                v_str.lower(),
+                                CompletionItem(
+                                    label=quoted,
+                                    insert_text=quoted,
+                                    category="Value",
+                                    detail=f"Value of {col_ref}",
+                                    cursor_back=0,
+                                ),
+                            )
+                        )
+                if val_scored:
+                    val_scored.sort(key=lambda r: (r[0], r[1]))
+                    return [it for _, _, it in val_scored[:limit]]
+
     prefix, _ = extract_token_at_cursor(text_before_cursor, mode="formula")
     q = prefix.strip("`[]").lower()
-    want_metric_only = prefix.startswith("[")
-    want_col_only = prefix.startswith("`") or ("." in prefix)
+    bracket_prefix = prefix.startswith("[")
+    want_metric_only = bracket_prefix and bool(metrics)
+    want_col_only = prefix.startswith("`") or ("." in prefix) or (bracket_prefix and not metrics)
 
     scored: List[Tuple[int, int, str, CompletionItem]] = []
 
@@ -244,7 +354,7 @@ def suggest_formula_completions(
                             label=tpl,
                             insert_text=tpl,
                             category="Func",
-                            detail=(doc or "")[:80],
+                            detail=str(doc or "").strip(),
                             cursor_back=back,
                         ),
                     )
@@ -442,6 +552,137 @@ def build_sql_starter_snippet(
     return f"SELECT *\nFROM {tbl}\nLIMIT 100"
 
 
+
+def extract_active_function_call(text_before: str) -> Optional[Tuple[str, int]]:
+    """Return ``(FUNC_NAME, active_arg_index)`` for the innermost open call at cursor.
+
+    Respects single/double quoted strings, backticked identifiers, and nested
+    parentheses so commas inside inner calls or strings do not advance the
+    outer argument index. Returns ``None`` when the cursor is not inside a call.
+    """
+    if not text_before:
+        return None
+    in_quote: Optional[str] = None
+    escaped = False
+    # Stack entries: (func_name_or_empty, comma_count)
+    stack: List[Tuple[str, int]] = []
+    n = len(text_before)
+    i = 0
+    while i < n:
+        ch = text_before[i]
+        if in_quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\" and in_quote != "`":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            in_quote = ch
+            i += 1
+            continue
+        if ch == "(":
+            # Look backward for immediately preceding identifier
+            j = i - 1
+            while j >= 0 and text_before[j].isspace():
+                j -= 1
+            end_id = j + 1
+            while j >= 0 and (text_before[j].isalnum() or text_before[j] == "_"):
+                j -= 1
+            fn = text_before[j + 1 : end_id].upper() if end_id > j + 1 else ""
+            stack.append((fn, 0))
+            i += 1
+            continue
+        if ch == ")":
+            if stack:
+                stack.pop()
+            i += 1
+            continue
+        if ch == "," and stack:
+            fn, commas = stack[-1]
+            stack[-1] = (fn, commas + 1)
+        i += 1
+
+    # Walk stack from innermost outward for the nearest named function call
+    for fn, commas in reversed(stack):
+        if fn:
+            return fn, commas
+    return None
+
+
+def parse_signature_doc(doc: str) -> Tuple[str, Tuple[str, ...], str]:
+    """Parse ``'FN(arg1, arg2) — description'`` into ``(fn, args_tuple, desc)``."""
+    raw = str(doc or "").strip()
+    if not raw:
+        return "", (), ""
+    # Split description on em-dash or spaced hyphen
+    sig_part = raw
+    desc = ""
+    for sep in (" — ", " -- ", " - "):
+        if sep in raw:
+            sig_part, desc = raw.split(sep, 1)
+            break
+    m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\(([^)]*)\)", sig_part.strip())
+    if not m:
+        return sig_part.strip().upper(), (), desc.strip()
+    fn = m.group(1).upper()
+    raw_args = m.group(2).strip()
+    if not raw_args:
+        return fn, (), desc.strip()
+    args = tuple(a.strip() for a in raw_args.split(",") if a.strip())
+    return fn, args, desc.strip()
+
+
+def format_signature_calltip(
+    func_name: str,
+    arg_index: int,
+    signature_docs: Optional[Dict[str, str]],
+    *,
+    engine_label: str = "LyCalc",
+) -> str:
+    """Build a rich-text HTML calltip highlighting the active argument."""
+    if not func_name or not signature_docs:
+        return ""
+    up = func_name.upper()
+    doc = signature_docs.get(up)
+    if not doc:
+        # Case-insensitive fallback
+        for k, v in signature_docs.items():
+            if k.upper() == up:
+                doc = v
+                break
+    if not doc:
+        return ""
+    fn, args, desc = parse_signature_doc(doc)
+    fn_disp = fn or up
+    esc = lambda s: (
+        str(s)
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+    rendered_args: List[str] = []
+    if args:
+        # Clamp active index when variadic "..." is present
+        last_idx = len(args) - 1
+        active = min(max(0, arg_index), last_idx)
+        for idx, arg in enumerate(args):
+            a_esc = esc(arg)
+            if idx == active:
+                rendered_args.append(
+                    f'<span style="color:#0284c7;font-weight:700;text-decoration:underline;">{a_esc}</span>'
+                )
+            else:
+                rendered_args.append(a_esc)
+    sig_html = f"<b>{esc(fn_disp)}</b>({', '.join(rendered_args)})"
+    badge = f'<span style="color:#6366f1;font-weight:700;">{esc(engine_label)}</span>'
+    if desc:
+        return f'{badge} &middot; {sig_html}<br><span style="opacity:0.78;">{esc(desc)}</span>'
+    return f"{badge} &middot; {sig_html}"
+
+
 def clamp_popup_position(
     x: int,
     y: int,
@@ -471,171 +712,402 @@ def clamp_popup_position(
 # ── Qt Popup Widget (lazy-imported so pure helpers work headless) ────────────
 
 try:
-    from PySide6.QtCore import QEvent, QObject, QPoint, Qt
-    from PySide6.QtGui import QGuiApplication, QTextCursor
-    from PySide6.QtWidgets import QListWidget, QListWidgetItem, QPlainTextEdit
+    from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QTimer
+    from PySide6.QtGui import QTextCursor
+    from PySide6.QtWidgets import (
+        QFrame,
+        QLabel,
+        QLineEdit,
+        QListWidget,
+        QListWidgetItem,
+        QPlainTextEdit,
+        QVBoxLayout,
+        QWidget,
+    )
 
     class SchemaCodeCompleter(QObject):
-        """Attach context-aware popup autocomplete to any ``QPlainTextEdit``."""
+        """Attach cross-platform in-window overlay autocomplete + live calltip
+        to any ``QPlainTextEdit`` or ``QLineEdit``.
+
+        Renders as an in-window child overlay on ``editor.window()`` rather than
+        a separate OS-level ``ToolTip`` window so it works identically on
+        Windows, Linux X11, and Linux Wayland without stealing focus or getting
+        clipped by the compositor.
+        """
 
         def __init__(
             self,
-            editor: QPlainTextEdit,
+            editor: "QPlainTextEdit | QLineEdit",
             provider: Callable[[str], List[CompletionItem]],
             *,
             mode: str = "formula",
+            signature_docs: Optional[Dict[str, str]] = None,
+            engine_label: str = "LyCalc",
             parent: Optional[QObject] = None,
         ) -> None:
             super().__init__(parent or editor)
             self._editor = editor
+            self._is_line_edit = isinstance(editor, QLineEdit)
             self._provider = provider
             self._mode = mode
+            self._signature_docs: Dict[str, str] = dict(signature_docs or {})
+            self._engine_label = str(engine_label or "LyCalc")
+            self._accepting = False
 
-            self._popup = QListWidget(editor)
-            self._popup.setWindowFlags(Qt.WindowType.ToolTip | Qt.WindowType.FramelessWindowHint)
+            self._host: Optional[QWidget] = None
+            self._container = QFrame(None)
+            self._container.setObjectName("ly_code_completer_overlay")
+            self._container.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            self._container.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+            self._container.setStyleSheet(
+                "QFrame#ly_code_completer_overlay { "
+                "border: 1px solid palette(mid); border-radius: 8px; "
+                "background: palette(base); }"
+            )
+            lay = QVBoxLayout(self._container)
+            lay.setContentsMargins(4, 4, 4, 4)
+            lay.setSpacing(3)
+
+            self._sig_label = QLabel(self._container)
+            self._sig_label.setTextFormat(Qt.TextFormat.RichText)
+            self._sig_label.setWordWrap(True)
+            self._sig_label.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            self._sig_label.setStyleSheet(
+                "QLabel { font-size: 11px; padding: 4px 6px; border-radius: 5px; "
+                "background: rgba(99, 102, 241, 0.09); color: palette(window-text); }"
+            )
+            self._sig_label.setVisible(False)
+            lay.addWidget(self._sig_label)
+
+            self._popup = QListWidget(self._container)
             self._popup.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             self._popup.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            self._popup.setMinimumWidth(320)
-            self._popup.setMaximumHeight(220)
             self._popup.setStyleSheet(
-                "QListWidget { border: 1px solid palette(mid); border-radius: 6px; "
-                "background: palette(base); color: palette(window-text); padding: 2px; }"
+                "QListWidget { border: none; background: transparent; "
+                "color: palette(window-text); outline: none; }"
                 "QListWidget::item { padding: 4px 8px; border-radius: 4px; }"
                 "QListWidget::item:selected { background: #3d8ca8; color: #ffffff; }"
             )
-            self._popup.itemClicked.connect(self._accept_item)
+            self._popup.itemPressed.connect(self._accept_item)
+            self._popup.currentItemChanged.connect(self._on_current_item_changed)
+            lay.addWidget(self._popup)
+
+            self._detail_label = QLabel(self._container)
+            self._detail_label.setTextFormat(Qt.TextFormat.RichText)
+            self._detail_label.setWordWrap(True)
+            self._detail_label.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            self._detail_label.setStyleSheet(
+                "QLabel { font-size: 11px; padding: 5px 8px; border-radius: 5px; "
+                "background: palette(alternate-base); color: palette(window-text); "
+                "border-top: 1px solid palette(mid); }"
+            )
+            self._detail_label.setVisible(False)
+            lay.addWidget(self._detail_label)
+            self._container.hide()
+
+            self._debounce = QTimer(self)
+            self._debounce.setSingleShot(True)
+            self._debounce.setInterval(25)
+            self._debounce.timeout.connect(self._on_debounced_trigger)
 
             self._editor.installEventFilter(self)
+            if self._is_line_edit:
+                self._editor.textEdited.connect(self._schedule_trigger)
+                self._editor.cursorPositionChanged.connect(self._on_cursor_moved)
+            else:
+                self._editor.textChanged.connect(self._schedule_trigger)
+                self._editor.cursorPositionChanged.connect(self._on_cursor_moved)
+
+        def set_signature_docs(self, docs: Dict[str, str], engine_label: Optional[str] = None) -> None:
+            """Update function signature documentation dynamically."""
+            self._signature_docs = dict(docs or {})
+            if engine_label is not None:
+                self._engine_label = str(engine_label)
+
+        def _ensure_overlay_host(self) -> Optional[QWidget]:
+            host = self._editor.window()
+            if host is None or host is self._container:
+                return None
+            if host is not self._host:
+                self._host = host
+                self._container.setParent(host)
+                self._container.setWindowFlags(Qt.WindowType.Widget)
+                self._container.hide()
+            return self._host
+
+        def _schedule_trigger(self, *_args) -> None:
+            if self._accepting or not self._editor.hasFocus():
+                return
+            self._debounce.start()
+
+        def _on_cursor_moved(self, *_args) -> None:
+            if self._accepting or not self._editor.hasFocus():
+                return
+            if self._container.isVisible():
+                self._debounce.start()
+
+        def _on_debounced_trigger(self) -> None:
+            if not self._accepting and self._editor.hasFocus():
+                self.trigger(force=False)
+
+        def _text_before_cursor(self) -> str:
+            if self._is_line_edit:
+                pos = self._editor.cursorPosition()
+                return self._editor.text()[:pos]
+            cursor = self._editor.textCursor()
+            return self._editor.toPlainText()[: cursor.position()]
+
+        def _popup_anchor_in_host(self, host: QWidget) -> Tuple[QPoint, QPoint]:
+            if self._is_line_edit:
+                h = self._editor.height()
+                pos = self._editor.mapTo(host, QPoint(0, h + 4))
+                top_pos = self._editor.mapTo(host, QPoint(0, 0))
+                return pos, top_pos
+            rect = self._editor.cursorRect()
+            vp = self._editor.viewport()
+            pos = vp.mapTo(host, QPoint(rect.left(), rect.bottom() + 4))
+            top_pos = vp.mapTo(host, QPoint(rect.left(), rect.top()))
+            return pos, top_pos
 
         def hide_popup(self) -> None:
-            if self._popup.isVisible():
-                self._popup.hide()
+            if self._container.isVisible():
+                self._container.hide()
+
+        def _hide_if_unfocused(self) -> None:
+            if not self._editor.hasFocus() and not self._popup.hasFocus():
+                self.hide_popup()
 
         def trigger(self, *, force: bool = False) -> None:
-            """Refresh and display suggestions at the current editor cursor."""
-            cursor = self._editor.textCursor()
-            text_before = self._editor.toPlainText()[: cursor.position()]
+            """Refresh and display calltip + suggestions inside the app window."""
+            host = self._ensure_overlay_host()
+            if host is None:
+                return
+            text_before = self._text_before_cursor()
+
+            # 1. Live parameter signature calltip when cursor is inside FN(...)
+            calltip_html = ""
+            if self._signature_docs:
+                active_call = extract_active_function_call(text_before)
+                if active_call is not None:
+                    calltip_html = format_signature_calltip(
+                        active_call[0],
+                        active_call[1],
+                        self._signature_docs,
+                        engine_label=self._engine_label,
+                    )
+
+            # 2. Completion candidates
             prefix, _ = extract_token_at_cursor(text_before, mode=self._mode)
+            stripped_tail = text_before.rstrip()
             auto_trigger = bool(
                 prefix
                 or (self._mode == "sql" and bool(_TABLE_CLAUSE_RE.search(text_before)))
-                or text_before.endswith((".", "`", "["))
+                or (self._mode == "formula" and bool(_VALUE_COMPARE_RE.search(text_before)))
+                or text_before.endswith((".", "`", "[", "("))
+                or (self._mode == "formula" and stripped_tail.endswith(("(", ",", "=")))
             )
-            if not force and not auto_trigger:
+            items: List[CompletionItem] = []
+            if force or auto_trigger:
+                try:
+                    items = self._provider(text_before) or []
+                except Exception as exc:
+                    logging.getLogger(__name__).warning("SchemaCodeCompleter provider error: %s", exc)
+                    items = []
+
+            if not items and not calltip_html:
                 self.hide_popup()
                 return
 
-            items = self._provider(text_before)
-            if not items:
-                self.hide_popup()
+            if calltip_html:
+                self._sig_label.setText(calltip_html)
+                self._sig_label.setVisible(True)
+            else:
+                self._sig_label.setVisible(False)
+
+            self._popup.blockSignals(True)
+            try:
+                self._popup.clear()
+                if items:
+                    for it in items:
+                        short_desc = it.detail or ""
+                        # Avoid repeating "FN(...)" twice when detail already starts with the signature
+                        if it.category == "Func" and short_desc:
+                            _fn, _args, _desc = parse_signature_doc(short_desc)
+                            if _desc:
+                                short_desc = _desc
+                        detail_part = f"  ·  {short_desc}" if short_desc else ""
+                        row_text = f"[{it.category}]  {it.label}{detail_part}"
+                        li = QListWidgetItem(row_text)
+                        li.setData(Qt.ItemDataRole.UserRole, it)
+                        if it.detail:
+                            li.setToolTip(it.detail)
+                        self._popup.addItem(li)
+                    self._popup.setCurrentRow(0)
+                    self._popup.setVisible(True)
+                    self._update_detail_footer(items[0])
+                else:
+                    self._popup.setVisible(False)
+                    self._detail_label.setVisible(False)
+            finally:
+                self._popup.blockSignals(False)
+
+            self._layout_overlay(host)
+            self._container.raise_()
+            self._container.show()
+
+        def _measure_label_height(self, lbl: QLabel, inner_w: int, min_h: int) -> int:
+            lbl.setFixedWidth(inner_w)
+            lbl.adjustSize()
+            h_fw = lbl.heightForWidth(inner_w) if lbl.hasHeightForWidth() else -1
+            h_sh = lbl.sizeHint().height()
+            h = max(min_h, h_fw, h_sh) + 6
+            lbl.setFixedHeight(h)
+            return h
+
+        def _layout_overlay(self, host: QWidget) -> None:
+            """Size and clamp the overlay inside *host* using heightForWidth for wrapped labels."""
+            host_rect = host.rect()
+            max_w = max(340, min(600, host_rect.width() - 16))
+            pop_w = min(max_w, max(400, self._editor.width()))
+            inner_w = max(240, pop_w - 12)
+
+            sig_h = 0
+            if self._sig_label.isVisible():
+                sig_h = self._measure_label_height(self._sig_label, inner_w, 32)
+            list_h = 0
+            if self._popup.isVisible() and self._popup.count() > 0:
+                row_h = max(24, self._popup.sizeHintForRow(0) + 4)
+                list_h = min(200, row_h * min(self._popup.count(), 7) + 6)
+                self._popup.setFixedHeight(list_h)
+            det_h = 0
+            if self._detail_label.isVisible():
+                det_h = self._measure_label_height(self._detail_label, inner_w, 28)
+
+            sections = sum(1 for h in (sig_h, list_h, det_h) if h > 0)
+            total_h = sig_h + list_h + det_h + (10 + max(0, sections - 1) * 4)
+
+            pos, top_pos = self._popup_anchor_in_host(host)
+            cx, cy = clamp_popup_position(
+                pos.x(),
+                pos.y(),
+                top_pos.y(),
+                pop_w,
+                total_h,
+                host_rect.left() + 6,
+                host_rect.top() + 6,
+                host_rect.right() - 6,
+                host_rect.bottom() - 6,
+            )
+            self._container.setGeometry(cx, cy, pop_w, total_h)
+
+        def _update_detail_footer(self, comp: Optional[CompletionItem]) -> None:
+            """Display full unwrapped guidance for the highlighted completion item."""
+            if comp is None or not comp.detail:
+                self._detail_label.setVisible(False)
                 return
-
-            self._popup.clear()
-            for it in items:
-                detail_part = f"  —  {it.detail}" if it.detail else ""
-                row_text = f"[{it.category}]  {it.label}{detail_part}"
-                li = QListWidgetItem(row_text)
-                li.setData(Qt.ItemDataRole.UserRole, it)
-                self._popup.addItem(li)
-            self._popup.setCurrentRow(0)
-
-            rect = self._editor.cursorRect()
-            pos = self._editor.viewport().mapToGlobal(
-                QPoint(rect.left(), rect.bottom() + 4)
+            esc = lambda s: (
+                str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
             )
-            top_pos = self._editor.viewport().mapToGlobal(
-                QPoint(rect.left(), rect.top())
-            )
-            row_h = max(24, self._popup.sizeHintForRow(0) + 4)
-            pop_h = min(220, row_h * min(len(items), 8) + 8)
-            pop_w = min(460, max(320, self._editor.width() - 24))
-            screen = QGuiApplication.screenAt(pos) or QGuiApplication.primaryScreen()
-            if screen is not None:
-                avail = screen.availableGeometry()
-                cx, cy = clamp_popup_position(
-                    pos.x(), pos.y(), top_pos.y(), pop_w, pop_h,
-                    avail.left(), avail.top(), avail.right() + 1, avail.bottom() + 1,
+            self._detail_label.setText(
+                f"<b>{esc(comp.label)}</b> &middot; {esc(comp.detail)}"
+                if comp.category != "Func"
+                else f"<b>{esc(comp.detail.split(' — ', 1)[0])}</b>"
+                + (
+                    f"<br><span style='opacity:0.82;'>{esc(comp.detail.split(' — ', 1)[1])}</span>"
+                    if " — " in comp.detail
+                    else ""
                 )
-                pos = QPoint(cx, cy)
-            self._popup.resize(pop_w, pop_h)
-            self._popup.move(pos)
-            self._popup.show()
+            )
+            self._detail_label.setVisible(True)
+
+        def _on_current_item_changed(
+            self, current: Optional[QListWidgetItem], _previous: Optional[QListWidgetItem]
+        ) -> None:
+            if current is None:
+                self._detail_label.setVisible(False)
+                return
+            comp: Optional[CompletionItem] = current.data(Qt.ItemDataRole.UserRole)
+            self._update_detail_footer(comp)
+            if self._container.isVisible():
+                host = self._ensure_overlay_host()
+                if host is not None:
+                    self._layout_overlay(host)
 
         def _accept_item(self, list_item: Optional[QListWidgetItem]) -> None:
-            if list_item is None:
+            if list_item is None or self._accepting:
                 return
             comp: Optional[CompletionItem] = list_item.data(Qt.ItemDataRole.UserRole)
             if comp is None:
                 return
-            cursor = self._editor.textCursor()
-            text_before = self._editor.toPlainText()[: cursor.position()]
-            _prefix, replace_len = extract_token_at_cursor(text_before, mode=self._mode)
-            if replace_len > 0:
-                cursor.movePosition(
-                    QTextCursor.MoveOperation.Left,
-                    QTextCursor.MoveMode.KeepAnchor,
-                    replace_len,
-                )
-            cursor.insertText(comp.insert_text)
-            if comp.cursor_back > 0:
-                cursor.movePosition(
-                    QTextCursor.MoveOperation.Left,
-                    QTextCursor.MoveMode.MoveAnchor,
-                    comp.cursor_back,
-                )
-            self._editor.setTextCursor(cursor)
-            self.hide_popup()
-            self._editor.setFocus()
+            self._accepting = True
+            try:
+                text_before = self._text_before_cursor()
+                _prefix, replace_len = extract_token_at_cursor(text_before, mode=self._mode)
+                if self._is_line_edit:
+                    pos = self._editor.cursorPosition()
+                    full = self._editor.text()
+                    start = max(0, pos - replace_len)
+                    new_text = full[:start] + comp.insert_text + full[pos:]
+                    new_pos = start + len(comp.insert_text) - max(0, comp.cursor_back)
+                    self._editor.setText(new_text)
+                    self._editor.setCursorPosition(max(0, new_pos))
+                else:
+                    cursor = self._editor.textCursor()
+                    if replace_len > 0:
+                        cursor.movePosition(
+                            QTextCursor.MoveOperation.Left,
+                            QTextCursor.MoveMode.KeepAnchor,
+                            replace_len,
+                        )
+                    cursor.insertText(comp.insert_text)
+                    if comp.cursor_back > 0:
+                        cursor.movePosition(
+                            QTextCursor.MoveOperation.Left,
+                            QTextCursor.MoveMode.MoveAnchor,
+                            comp.cursor_back,
+                        )
+                    self._editor.setTextCursor(cursor)
+                self.hide_popup()
+                self._editor.setFocus()
+            finally:
+                self._accepting = False
+            # If we just inserted a function like IF(), immediately show its calltip
+            if comp.cursor_back > 0 and self._signature_docs:
+                QTimer.singleShot(10, lambda: self.trigger(force=False))
 
         def eventFilter(self, obj: QObject, event: QEvent) -> bool:
             if obj is not self._editor:
                 return False
             etype = event.type()
-            if etype == QEvent.Type.FocusOut:
+            if etype == QEvent.Type.Hide:
                 self.hide_popup()
+                return False
+            if etype == QEvent.Type.FocusOut:
+                QTimer.singleShot(120, self._hide_if_unfocused)
                 return False
             if etype == QEvent.Type.KeyPress:
                 key = event.key()
                 mods = event.modifiers()
-                # Manual trigger: Ctrl+Space
                 if key == Qt.Key.Key_Space and (mods & Qt.KeyboardModifier.ControlModifier):
                     self.trigger(force=True)
                     return True
-                if self._popup.isVisible():
-                    if key in (Qt.Key.Key_Down,):
+                if self._container.isVisible():
+                    has_list = self._popup.isVisible() and self._popup.count() > 0
+                    if has_list and key == Qt.Key.Key_Down:
                         nxt = (self._popup.currentRow() + 1) % self._popup.count()
                         self._popup.setCurrentRow(nxt)
                         return True
-                    if key in (Qt.Key.Key_Up,):
+                    if has_list and key == Qt.Key.Key_Up:
                         prv = (self._popup.currentRow() - 1) % self._popup.count()
                         self._popup.setCurrentRow(prv)
                         return True
-                    if key in (Qt.Key.Key_Tab, Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                    if has_list and key in (Qt.Key.Key_Tab, Qt.Key.Key_Return, Qt.Key.Key_Enter):
                         self._accept_item(self._popup.currentItem())
                         return True
                     if key == Qt.Key.Key_Escape:
                         self.hide_popup()
                         return True
-                # Let editor process the key first, then update popup
                 return False
-            if etype == QEvent.Type.KeyRelease:
-                key = event.key()
-                if key in (
-                    Qt.Key.Key_Up,
-                    Qt.Key.Key_Down,
-                    Qt.Key.Key_Tab,
-                    Qt.Key.Key_Return,
-                    Qt.Key.Key_Enter,
-                    Qt.Key.Key_Escape,
-                    Qt.Key.Key_Control,
-                    Qt.Key.Key_Shift,
-                    Qt.Key.Key_Alt,
-                ):
-                    return False
-                if key in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Home, Qt.Key.Key_End):
-                    self.hide_popup()
-                    return False
-                self.trigger(force=False)
             return False
 
 except ImportError:

@@ -194,16 +194,22 @@ class _LazySheets(Mapping):
         return list(self._cache)
 
 
-def _xlsx_row_count(file_path: Optional[str], sheet_name: str) -> Optional[int]:
-    """Row count for *sheet_name* read straight from the xlsx XML."""
-    if not file_path or not sheet_name:
+def _xlsx_row_count(
+    file_path: Optional[str],
+    sheet_name: str,
+    *,
+    zip_handle: Any = None,
+) -> Optional[int]:
+    """Row count for *sheet_name* read straight from the xlsx XML with a 10 MB cap."""
+    if (not file_path and zip_handle is None) or not sheet_name:
         return None
+    _MAX_SHEET_XML_BYTES = 10 * 1024 * 1024
     try:
         import re
         import zipfile
         from xml.etree import ElementTree
 
-        with zipfile.ZipFile(file_path) as zf:
+        def _read_from_zip(zf: Any) -> Optional[int]:
             names = zf.namelist()
             index = _xlsx_sheet_part(zf, sheet_name, ElementTree)
             if index is None or index not in names:
@@ -214,12 +220,21 @@ def _xlsx_row_count(file_path: Optional[str], sheet_name: str) -> Optional[int]:
                 if len(parts) != 1:
                     return None
                 index = parts[0]
-            with zf.open(index) as fh:
+            info = zf.getinfo(index)
+            if info.file_size > _MAX_SHEET_XML_BYTES:
+                log.debug("Skipping oversized sheet XML %r (%d bytes)", index, info.file_size)
+                return None
+            with zf.open(info) as fh:
                 head = fh.read(8192).decode("utf-8", "ignore")
-        match = re.search(r'<dimension[^>]*ref="[A-Z]+\d+:([A-Z]+)(\d+)"', head)
-        if not match:
-            return None
-        return int(match.group(2)) - 1
+            match = re.search(r'<dimension[^>]*ref="[A-Z]+\d+:([A-Z]+)(\d+)"', head)
+            if not match:
+                return None
+            return int(match.group(2)) - 1
+
+        if zip_handle is not None:
+            return _read_from_zip(zip_handle)
+        with zipfile.ZipFile(file_path) as zf:
+            return _read_from_zip(zf)
     except Exception as exc:
         log.debug("_xlsx_row_count failed for %r: %s", sheet_name, exc)
         return None
@@ -604,17 +619,32 @@ class ExcelLoaderPanel(QWidget):
                 lambda name: read_excel_fast(file_path, name),
             )
 
-            self.list_sheets.clear()
-            for name in self._sheet_names:
-                shape = self._peek_shape(name)
-                if shape is None:
-                    label = name
-                else:
-                    label = f"{name} — {shape[0]:,} rows × {shape[1]} cols"
-                item = QListWidgetItem(label)
-                item.setData(Qt.UserRole, name)
-                self.list_sheets.addItem(item)
+            import zipfile
 
+            shared_zf = None
+            try:
+                if file_path and str(file_path).lower().endswith((".xlsx", ".xlsm")):
+                    shared_zf = zipfile.ZipFile(file_path)
+            except Exception:
+                shared_zf = None
+
+            self.list_sheets.clear()
+            try:
+                for name in self._sheet_names:
+                    shape = self._peek_shape(name, zip_handle=shared_zf)
+                    if shape is None:
+                        label = name
+                    else:
+                        label = f"{name} — {shape[0]:,} rows × {shape[1]} cols"
+                    item = QListWidgetItem(label)
+                    item.setData(Qt.UserRole, name)
+                    self.list_sheets.addItem(item)
+            finally:
+                if shared_zf is not None:
+                    try:
+                        shared_zf.close()
+                    except Exception:
+                        pass
             self.cmb_single_sheet.blockSignals(True)
             self.cmb_single_sheet.clear()
             self.cmb_single_sheet.addItems(self._sheet_names)
@@ -666,14 +696,14 @@ class ExcelLoaderPanel(QWidget):
         self._col_cache[name] = cols
         return cols
 
-    def _peek_shape(self, name: str) -> Optional[tuple[int, int]]:
+    def _peek_shape(self, name: str, *, zip_handle: Any = None) -> Optional[tuple[int, int]]:
         """``(rows, cols)`` for *name* without parsing its cells."""
         if name in self._shape_cache:
             return self._shape_cache[name]
         try:
             cols = self._sheet_columns(name)
             width = len(cols)
-            rows = _xlsx_row_count(self._file_path, name)
+            rows = _xlsx_row_count(self._file_path, name, zip_handle=zip_handle)
             res = (rows, width) if (rows is not None and width > 0) else None
             self._shape_cache[name] = res
             return res
@@ -962,7 +992,7 @@ class ExcelLoaderPanel(QWidget):
                 self.btn_preview_merge.setEnabled(False)
                 self.btn_build_merged.setText("⏳ Joining sheets…")
                 self.merge_progress.setVisible(True)
-                worker = ExcelMergeWorker(fact_source, join_configs, parent=self)
+                worker = ExcelMergeWorker(fact_source, join_configs, parent=None)
                 worker.finished_ok.connect(self._on_merge_worker_ok)
                 worker.failed.connect(self._on_merge_worker_failed)
                 worker.finished.connect(worker.deleteLater)

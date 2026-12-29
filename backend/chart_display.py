@@ -23,7 +23,7 @@ FONT_FAMILIES = ["Inter", "Arial", "Georgia", "Times New Roman", "Verdana", "Cou
 FONT_STYLES = ["Normal", "Bold", "Italic", "Bold Italic", "Underline"]
 LABEL_POSITIONS = ["outside", "inside", "auto"]
 BAR_MODES = ["group", "stack", "relative", "overlay"]
-LEGEND_POSITIONS = ["Top Right", "Top Left", "Top Center", "Bottom Right", "Bottom Left", "Bottom Center", "Left", "Right"]
+LEGEND_POSITIONS = ["Top Center", "Top Right", "Top Left", "Bottom Center", "Bottom Right", "Bottom Left", "Left", "Right"]
 LEGEND_ORIENTATIONS = ["Auto", "Vertical", "Horizontal"]
 LEGEND_ORDERS = ["Normal", "Reversed"]
 COLORBAR_POSITIONS = ["Right", "Left", "Top", "Bottom"]
@@ -303,7 +303,7 @@ def default_layout_opts() -> dict:
         "y_label": "",
         "y2_label": "",
         "legend_title": "",
-        "legend_position": "Top Right",
+        "legend_position": "Top Center",
         "legend_orientation": "Auto",
         "legend_order": "Normal",
         "legend_itemclick": "toggle",
@@ -318,7 +318,7 @@ def default_layout_opts() -> dict:
         "border_width": 1,
         "border_radius": 10,
         "padding": 12,
-        "title_align": "left",
+        "title_align": "center",
         "title_position": "top",
         "title_gap": 16,
         "show_legend": True,
@@ -341,7 +341,7 @@ def default_typo_opts() -> dict:
         "header_size": 20,
         "header_font_style": "Bold",
         "header_color": "auto",
-        "header_align": "left",
+        "header_align": "center",
         "font_size": 12,
         "font_style": "Normal",
         "font_color": "auto",
@@ -377,7 +377,7 @@ def default_typo_opts() -> dict:
     }
 
 
-def _clamp_halign(value, default: str = "left") -> str:
+def _clamp_halign(value, default: str = "center") -> str:
     """The three alignments ECharts honours; anything else falls back."""
     a = str(value or "").strip().lower()
     return a if a in ("left", "center", "right") else default
@@ -506,7 +506,7 @@ def apply_display_options(model: dict, layout_opts: dict, typo_opts: dict,
         "border_radius": int(layout_opts.get("border_radius", 10)),
         "padding": int(layout_opts.get("padding", 12)),
         "title_align": _clamp_halign(typo_opts.get(
-            "header_align", layout_opts.get("title_align", "left"))),
+            "header_align", layout_opts.get("title_align", "center"))),
         "title_position": layout_opts.get("title_position", "top"),
         "title_gap": int(layout_opts.get("title_gap", 16)),
         "show_legend": bool(layout_opts.get("show_legend", True)),
@@ -944,16 +944,14 @@ def extract_tooltip_fields(chart_model: dict | None = None, config: dict | None 
             _add("__y__", "Y Dim", display.get("y_title") or _cfg_str("y", "row_col", "y_col") or "Y")
             _add("__value__", "Value", display.get("value_title") or _cfg_str("value_col", "metric", "z") or "Value")
         elif is_scatter:
-            _add("__x__", "X Metric", display.get("x_title") or _cfg_str("x", "x_col") or "X")
+            _add("__x__", "X Axis", display.get("x_title") or _cfg_str("x", "x_col") or "X")
             _add("__y__", "Y Metric", display.get("y_title") or _cfg_str("y", "y_col") or "Y")
-            series_list = data.get("series") if isinstance(data.get("series"), list) else []
-            for idx, s in enumerate(series_list, start=1):
-                sname = str((s or {}).get("name") or "").strip() if isinstance(s, dict) else ""
-                if sname and sname.lower() not in ("series", "data", "points"):
-                    _add(sname, f"Series {idx}" if len(series_list) > 1 else "Series", sname)
+            grp = _cfg_str("color_col", "color")
+            if grp:
+                _add("__group__", "Color / Group", grp)
             sz = _cfg_str("size_col", "size")
             if sz:
-                _add(sz, "Size", sz)
+                _add("__size__", "Bubble Size", sz)
         elif ctype == "radial_gauge":
             gmeta = data.get("gauge") if isinstance(data.get("gauge"), dict) else {}
             mname = str(gmeta.get("metric_name") or display.get("value_title") or _cfg_str("value_col") or "Value")
@@ -962,6 +960,16 @@ def extract_tooltip_fields(chart_model: dict | None = None, config: dict | None 
             if gmeta.get("target") is not None or _cfg_str("target_col", "target_value"):
                 tname = str(gmeta.get("target_label") or "Target")
                 _add("__target__", "Target", tname)
+        elif ctype == "pace_chart":
+            pmeta = data.get("pace_meta") if isinstance(data.get("pace_meta"), dict) else {}
+            _add("__header__", "KPI", display.get("x_title") or _cfg_str("x") or "KPI")
+            _add("__value__", "Actual", str(pmeta.get("metric_name") or display.get("value_title") or "Actual"))
+            _add("__goal__", "Goal", str(pmeta.get("goal_label") or "Goal"))
+            _add("__pace__", "Expected Pace", str(pmeta.get("pace_label") or "Expected Pace"))
+        elif ctype == "waffle_chart":
+            wmeta = data.get("waffle_meta") if isinstance(data.get("waffle_meta"), dict) else {}
+            _add("__header__", "Category", display.get("x_title") or _cfg_str("x") or "Category")
+            _add("__value__", "Metric", str(wmeta.get("metric_name") or display.get("value_title") or "Value"))
         elif ctype == "data_table":
             recipe_ct = str((model.get("recipe") or {}).get("chart_type") or "").strip().lower()
             dims = data.get("dimensions") if isinstance(data.get("dimensions"), list) else []

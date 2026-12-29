@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 
+from contextvars import ContextVar
 import logging
 import math
 import uuid
@@ -150,17 +151,17 @@ def _shorten(f: float, unit: str) -> str:
     scale = dict(_UNIT_STEPS)[want]
     a = abs(f) / scale
     if a >= 1e4:
-        # Too many digits to read: step UP only as far as needed, never past
-        # the unit the user asked for. "K" on 73,937,969 gives "73,938K",
-        # because that is what "K" means -- not "73.94M".
-        for name, sc in _UNIT_STEPS:                 # T, B, M, K
-            if name == want:
-                break
-            if abs(f) / sc <= 9999:
-                want, scale, a = name, sc, abs(f) / sc
+        # Step UP monotonically from smallest to largest until the value fits in <= 9999.
+        for name, sc in reversed(_UNIT_STEPS):       # K, M, B, T
+            if sc <= scale:
+                continue
+            cand = abs(f) / sc
+            if cand <= 9999 or name == "T":
+                want, scale, a = name, sc, cand
                 break
     if a < 1.0:                                      # unit bigger than the value
-        for name, sc in reversed(_UNIT_STEPS):       # K, M, B, T
+        # Step DOWN monotonically from largest to smallest to the biggest unit >= 1.0.
+        for name, sc in _UNIT_STEPS:                 # T, B, M, K
             if abs(f) / sc >= 1.0:
                 want, scale, a = name, sc, abs(f) / sc
                 break
@@ -196,7 +197,7 @@ def fmt_num(v, unit: str = None) -> str:
         return "--"
     if math.isinf(f):
         return "\u221e" if f > 0 else "-\u221e"
-    shortened = _shorten(f, _CURRENT_UNIT if unit is None else unit)
+    shortened = _shorten(f, _CURRENT_UNIT.get() if unit is None else unit)
     if shortened:
         return shortened
     if f.is_integer() and abs(f) < 1e15:
@@ -468,7 +469,10 @@ def _kpi_std(df: pl.DataFrame, col: str) -> Any:
 
 def _kpi_nunique(df: pl.DataFrame, col: str) -> Any:
     """Perform kpi nunique."""
-    return df.select(pl.col(col).n_unique()).item()
+    expr = pl.col(col)
+    if df[col].dtype.is_float():
+        expr = expr.fill_nan(None)
+    return df.select(expr.drop_nulls().n_unique()).item()
 
 
 def _kpi_missing(df: pl.DataFrame, col: str) -> Any:
@@ -1117,9 +1121,7 @@ def calc_kpi(df, kpi_type: str, **kwargs) -> dict:
         "unit": str(kwargs.get("unit") or "auto"),
     }
 
-    global _CURRENT_UNIT
-    _prev_unit = _CURRENT_UNIT
-    _CURRENT_UNIT = str(kwargs.get("unit") or "auto")
+    _unit_tok = _CURRENT_UNIT.set(str(kwargs.get("unit") or "auto"))
     try:
         value, out_label, prefix, suffix, change_pct = _evaluate(
             df, key, col, group_col, metric_col, filter_col, filter_val,
@@ -1128,7 +1130,7 @@ def calc_kpi(df, kpi_type: str, **kwargs) -> dict:
         log.debug("KPI %r failed", kpi_type, exc_info=True)
         value = "Err: %s" % (str(exc)[:60] or exc.__class__.__name__)
     finally:
-        _CURRENT_UNIT = _prev_unit
+        _CURRENT_UNIT.reset(_unit_tok)
 
     result = {"icon": spec["icon"], "label": out_label, "value": value,
             "prefix": prefix, "suffix": suffix, "change_pct": change_pct,
@@ -1212,13 +1214,11 @@ def _calc_semantic_kpi(df, kpi_type: str, spec: dict, kwargs: dict) -> dict:
                 suffix=effective_spec.suffix,
             )
         else:
-            global _CURRENT_UNIT
-            _prev_u = _CURRENT_UNIT
-            _CURRENT_UNIT = unit
+            _unit_tok = _CURRENT_UNIT.set(unit)
             try:
                 value_text = fmt_num(scalar)
             finally:
-                _CURRENT_UNIT = _prev_u
+                _CURRENT_UNIT.reset(_unit_tok)
     except Exception as exc:
         log.debug("Semantic KPI %r failed: %s", target_ref, exc, exc_info=True)
         value_text = "Err: %s" % (str(exc)[:60] or exc.__class__.__name__)
@@ -1241,7 +1241,7 @@ def _calc_semantic_kpi(df, kpi_type: str, spec: dict, kwargs: dict) -> dict:
         return result
 
 
-_CURRENT_UNIT = "auto"
+_CURRENT_UNIT: ContextVar[str] = ContextVar("kpi_current_unit", default="auto")
 
 
 def _evaluate(df: pl.DataFrame, key: str, col, group_col, metric_col,

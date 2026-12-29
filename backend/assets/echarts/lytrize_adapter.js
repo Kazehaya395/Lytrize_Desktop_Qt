@@ -152,7 +152,8 @@
 
   function fontStyle(typography, part, size, color) {
     var heading = part === "header";
-    var style = String((typography || {})[heading ? "header_font_style" : "font_style"] || "Normal").toLowerCase();
+    var tObj = typography || {};
+    var style = String((heading ? (tObj.header_font_style || tObj.header_style || tObj.font_style) : (tObj.font_style || tObj.style)) || "Normal").toLowerCase();
     var fallbackColor = heading ? "#111827" : "#263247";
     return {
       fontFamily: String((typography || {})[heading ? "header_family" : "family"] || "Inter"),
@@ -164,23 +165,94 @@
   }
 
   function parseColor(value) {
-    var match = String(value || "").match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?/i);
+    var raw = String(value || "").trim();
+    if (!raw) return null;
+    var lower = raw.toLowerCase();
+    if (lower === "white") return [255, 255, 255];
+    if (lower === "black") return [0, 0, 0];
+    var match = raw.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?/i);
     if (match && match[4] !== undefined && Number(match[4]) === 0) return null;
     if (match) return [Number(match[1]), Number(match[2]), Number(match[3])];
-    var hex = String(value || "").trim().replace(/^#/, "");
+    var hex = raw.replace(/^#/, "");
     if (/^[0-9a-f]{3}$/i.test(hex)) hex = hex.split("").map(function (c) { return c + c; }).join("");
+    if (/^[0-9a-f]{8}$/i.test(hex)) {
+      if (parseInt(hex.slice(6, 8), 16) === 0) return null;
+      hex = hex.slice(0, 6);
+    }
     if (/^[0-9a-f]{6}$/i.test(hex)) return [parseInt(hex.slice(0, 2), 16), parseInt(hex.slice(2, 4), 16), parseInt(hex.slice(4, 6), 16)];
     return null;
   }
 
-  function cardHostTheme(root) {
+  function relativeLuminance(rgb) {
+    if (!rgb || rgb.length < 3) return 0;
+    var ch = [rgb[0] / 255, rgb[1] / 255, rgb[2] / 255].map(function (c) {
+      return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2];
+  }
+
+  function contrastRatio(rgbA, rgbB) {
+    var la = relativeLuminance(rgbA);
+    var lb = relativeLuminance(rgbB);
+    return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+  }
+
+  function surfaceThemeFromRgb(rgb) {
+    if (!rgb) return "";
+    var lum = (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) / 255;
+    return lum > 0.45 ? "light" : "dark";
+  }
+
+  function cardHostSurface(root) {
     var node = root;
+    var docTheme = "";
     while (node && typeof node.getAttribute === "function") {
-      var t = node.getAttribute("data-ly-card-theme") || node.getAttribute("data-ly-theme-mode");
-      if (t === "light" || t === "dark") return t;
+      var isCardSurface = node === root || (node.classList && (
+        node.classList.contains("chart-card") ||
+        node.classList.contains("tile")
+      ));
+      /* Inline backgroundColor on a card surface reflects the target fill
+       * immediately, even mid-transition or if a stale data-ly-card-theme
+       * attribute lags behind a live colour change. */
+      if (isCardSurface && node.style && node.style.backgroundColor) {
+        var inlineRgb = parseColor(node.style.backgroundColor);
+        if (inlineRgb) {
+          return {theme: surfaceThemeFromRgb(inlineRgb), rgb: inlineRgb};
+        }
+      }
+      var cardTheme = node.getAttribute("data-ly-card-theme");
+      if (cardTheme === "light" || cardTheme === "dark") {
+        var attrRgb = null;
+        if (isCardSurface && typeof getComputedStyle === "function") {
+          try {
+            var compRgb = parseColor(getComputedStyle(node).backgroundColor);
+            if (compRgb && surfaceThemeFromRgb(compRgb) === cardTheme) attrRgb = compRgb;
+          } catch (e) {}
+        }
+        return {theme: cardTheme, rgb: attrRgb};
+      }
+      /* Check the chart container or its tile surface background before
+       * falling back to document-level data-ly-theme-mode (which reflects
+       * the canvas background, not necessarily the card fill). */
+      if (isCardSurface && typeof getComputedStyle === "function") {
+        try {
+          var bgRgb = parseColor(getComputedStyle(node).backgroundColor);
+          if (bgRgb) {
+            return {theme: surfaceThemeFromRgb(bgRgb), rgb: bgRgb};
+          }
+        } catch (e) {}
+      }
+      if (!docTheme) {
+        var tm = node.getAttribute("data-ly-theme-mode");
+        if (tm === "light" || tm === "dark") docTheme = tm;
+      }
       node = node.parentElement;
     }
-    return "";
+    return {theme: docTheme, rgb: null};
+  }
+
+  function cardHostTheme(root) {
+    return cardHostSurface(root).theme;
   }
 
   function contrastColor(root, fallback, themeMode) {
@@ -349,8 +421,9 @@
     if (!isFinite(headerPx) || headerPx <= 0) { headerPx = 20; }
     var effectiveHeaderPx = isTight ? Math.min(headerPx, 14) :
       (isCompact ? Math.min(headerPx, 16) : headerPx);
-    var titleBand = titleText ? Math.max(isCompact ? 26 : 34, effectiveHeaderPx + (isCompact ? 10 : 16)) : 8;
-    var legendPos = String(legend.position || "bottom center").toLowerCase().replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
+    var subtitleText = String(display.subtitle || "").trim();
+    var titleBand = titleText ? Math.max(isCompact ? 26 : 34, effectiveHeaderPx + (isCompact ? 10 : 16) + (subtitleText ? 16 : 0)) : 8;
+    var legendPos = String(legend.position || "top center").toLowerCase().replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
     var legendTitle = String(legend.title || "");
     var _rawSeries = (model.data && Array.isArray(model.data.series)) ? model.data.series : [];
     var _isCatChart = model.chart_type === "categorical" || model.chart_type === "bar";
@@ -370,35 +443,70 @@
     if (legendOrientation !== "vertical" && legendOrientation !== "horizontal") {
       legendOrientation = (atLeft || atRight) ? "vertical" : "horizontal";
     }
-    var legendEntryCount = 0;
+    var _ct = String(model.chart_type || "");
+    var _sliceLegendChart = _ct === "pie_chart" || _ct === "pie" || _ct === "nightingale_rose" ||
+      _ct === "waffle_chart" || (_isCatChart && !!display.category_colors);
+    var _legendLabels = [];
     if (hasLegend) {
       if (Array.isArray(legend.data) && legend.data.length) {
-        legendEntryCount = legend.data.length;
+        _legendLabels = legend.data.map(function (d) {
+          return String((d && typeof d === "object") ? (d.name || "") : (d == null ? "" : d));
+        });
+      } else if (_ct === "pace_chart") {
+        _legendLabels = ["On Pace", "Slightly Behind Pace", "Behind Pace"];
+      } else if (_ct === "waterfall") {
+        _legendLabels = ["Increase", "Decrease", "Total"];
+      } else if (_ct === "waffle_chart" && model.data && Array.isArray(model.data.waffle_items) && model.data.waffle_items.length) {
+        _legendLabels = model.data.waffle_items.map(function (it) { return String((it && it.name) || ""); });
       } else if (_rawSeries.length > 1) {
-        legendEntryCount = _rawSeries.length;
+        _legendLabels = _rawSeries.map(function (s) { return String((s && s.name) || ""); });
       } else if (_rawSeries.length === 1) {
-        var _sv = _rawSeries[0].values;
-        legendEntryCount = Array.isArray(_sv) ? _sv.length : 0;
+        if (_sliceLegendChart) {
+          var _sv = _rawSeries[0].values;
+          if (Array.isArray(_sv)) {
+            _legendLabels = _sv.map(function (pt) {
+              return String(Array.isArray(pt) ? (pt[0] == null ? "" : pt[0]) : ((pt && pt.name) || ""));
+            });
+          }
+        } else {
+          _legendLabels = [String((_rawSeries[0] && _rawSeries[0].name) || "Series")];
+        }
       }
     }
-    var legendRowHeight = Math.max(16, Number(legend.font_size || 11) + 8);
+    var legendEntryCount = _legendLabels.length;
+    var _legendFontPx = Number(typography.legend_item_size || legend.font_size || 11);
+    if (!isFinite(_legendFontPx) || _legendFontPx <= 0) _legendFontPx = 11;
+    var legendRowHeight = Math.max(16, Math.round(_legendFontPx + 8));
+    var _estHorizLegendW = 0;
+    if (hasLegend && legendOrientation !== "vertical") {
+      var _itemGapPx = isCompact ? 6 : 10;
+      var _iconPx = (isCompact ? 8 : 10) + 6;
+      for (var _li = 0; _li < _legendLabels.length; _li++) {
+        var _lTxt = _legendLabels[_li] || "";
+        var _itemW = Math.max(36, Math.min(180, Math.round(_iconPx + _lTxt.length * (_legendFontPx * 0.58) + _itemGapPx)));
+        _estHorizLegendW += _itemW;
+      }
+    }
+    var _availHorizLegendW = Math.max(140, width - 24);
     var legendRows = legendOrientation === "vertical" ? 0 :
-      Math.max(1, Math.ceil((legendEntryCount * 92) / Math.max(160, width - 24)));
-    var legendWantedBand = Math.max(30, legendRows * legendRowHeight + 10);
-    var legendMaxBand = isTight ? 24 : (isCompact ? Math.min(30, Math.round(height * 0.16)) : Math.max(30, Math.round(height / 3)));
-    var legendBand = !hasLegend ? 6 : legendOrientation === "vertical" ?
-      Math.min(Math.max(76, height * 0.28), Math.max(76, height * 0.44)) :
-      Math.min(legendMaxBand, legendWantedBand);
+      Math.max(1, Math.ceil(_estHorizLegendW / _availHorizLegendW));
+    var legendScrollBand = Math.max(22, legendRowHeight + 6);
+    var legendWantedBand = Math.max(22, legendRows * legendRowHeight + (legendRows > 1 ? 6 : 4));
+    var legendMaxBand = isTight ? legendScrollBand :
+      (isCompact ? Math.min(legendScrollBand + 4, Math.round(height * 0.14)) :
+        Math.min(legendRowHeight * 2 + 10, Math.max(legendScrollBand, Math.round(height * 0.22))));
     // Compact arrow pager (type: "scroll") for BOTH horizontal (top/bottom) and
-    // vertical (left/right) legends whenever entries exceed one clean line/column,
-    // preventing vertical legends from wrapping into column 2 over the chart.
+    // vertical (left/right) legends whenever entries exceed the allowed band.
+    // A horizontal scroll pager always renders on one single line, so collapse
+    // legendBand to legendScrollBand instead of reserving empty multi-row space.
     var availVertLegendH = Math.max(40, height - titleBand - 20);
     var vertLegendOverflows = legendOrientation === "vertical" &&
       (legendEntryCount * (legendRowHeight + 2)) > availVertLegendH;
-    var legendMustScroll = hasLegend && (
-      (legendOrientation !== "vertical" && legendWantedBand > legendMaxBand) ||
-      vertLegendOverflows
-    );
+    var horizLegendOverflows = hasLegend && legendOrientation !== "vertical" && legendWantedBand > legendMaxBand;
+    var legendMustScroll = hasLegend && (horizLegendOverflows || vertLegendOverflows);
+    var legendBand = !hasLegend ? 6 : legendOrientation === "vertical" ?
+      Math.min(Math.max(76, height * 0.28), Math.max(76, height * 0.44)) :
+      (horizLegendOverflows ? legendScrollBand : Math.min(legendMaxBand, legendWantedBand));
     var legendTitleBand = hasLegend && legendTitle ? Math.max(20,
       Number(typography.legend_title_size || legend.title_font_size || 11) + 8) : 0;
     var sideLegend = atLeft || atRight;
@@ -415,6 +523,8 @@
     var isWaterfall = model.chart_type === "waterfall";
     var isFunnel = model.chart_type === "funnel";
     var isGauge = model.chart_type === "radial_gauge";
+    var isPace = model.chart_type === "pace_chart";
+    var isWaffle = model.chart_type === "waffle_chart";
     var isGlobeMap = false;
     var isCategorical = model.chart_type === "categorical" || model.chart_type === "bar";
     var isScatter = model.chart_type === "scatter_plot" || model.chart_type === "scatter";
@@ -423,28 +533,49 @@
       !!model.data.map.asset;
     var satellite = isMap && String(display.map_basemap || "").toLowerCase() === "satellite";
     var isDarkMap = isMap && (satellite || String(display.map_theme || "").toLowerCase() === "dark");
+    var hostSurface = cardHostSurface(root);
     var autoValueColor = contrastColor(root, display.text_color || "#111827", display.theme_mode);
+    var _surfaceRgb = hostSurface.rgb || (autoValueColor === "#111827" ? [255, 255, 255] : [26, 26, 29]);
     var _lightCardDarkDefaults = {"#f8fafc": "#111827", "#f1f5f9": "#111827", "#e2e8f0": "#334155",
       "#cbd5e1": "#475569", "#f8fbff": "#0f172a", "#ecfeff": "#0f172a", "#fff7ff": "#0f172a",
-      "#fff7ed": "#0f172a", "#eff6ff": "#0f172a", "#effaf3": "#0f172a", "#ffffff": "#111827", "#fff": "#111827"};
-    var _safeLightInk = function (c, fallback) {
+      "#fff7ed": "#0f172a", "#eff6ff": "#0f172a", "#effaf3": "#0f172a", "#ffffff": "#111827",
+      "#fff": "#111827", "white": "#111827", "#e4e4e7": "#111827", "#f5f7ff": "#0f172a"};
+    var _darkCardLightDefaults = {"#111827": "#f8fafc", "#0f172a": "#f8fafc", "#1e293b": "#f1f5f9",
+      "#263247": "#e2e8f0", "#334155": "#cbd5e1", "#1f2937": "#f8fafc", "#000000": "#f8fafc",
+      "#000": "#f8fafc", "black": "#f8fafc", "#3f2e10": "#f8fafc"};
+    var _safeLightInk = function (c, fallback, isMuted) {
       var resolved = configuredColor(c, fallback);
-      if (autoValueColor === "#111827" && !isDarkMap) {
-        var mapped = _lightCardDarkDefaults[String(resolved || "").toLowerCase()];
-        if (mapped) return mapped;
+      if (isDarkMap) return resolved;
+      var low = String(resolved || "").trim().toLowerCase();
+      if (autoValueColor === "#111827") {
+        var mappedLight = _lightCardDarkDefaults[low];
+        if (mappedLight) return mappedLight;
+      } else {
+        var mappedDark = _darkCardLightDefaults[low];
+        if (mappedDark) return mappedDark;
+      }
+      var inkRgb = parseColor(resolved);
+      if (inkRgb && contrastRatio(inkRgb, _surfaceRgb) < 3.0) {
+        var inkLum = relativeLuminance(inkRgb);
+        if (autoValueColor === "#111827" && inkLum > 0.42) {
+          return isMuted ? "#475569" : "#111827";
+        }
+        if (autoValueColor === "#f8fafc" && inkLum < 0.18) {
+          return isMuted ? "#cbd5e1" : "#f8fafc";
+        }
       }
       return resolved;
     };
     var axisInk = isDarkMap ? "#e2e8f0" : _safeLightInk(typography.axis_tick_color,
-      autoValueColor);
-    var axisTitleInk = _safeLightInk(typography.axis_title_color, axisInk);
+      autoValueColor, true);
+    var axisTitleInk = _safeLightInk(typography.axis_title_color, axisInk, false);
     var headerInk = _safeLightInk(typography.header_color,
-      isDarkMap ? "#f8fafc" : axisInk);
+      isDarkMap ? "#f8fafc" : autoValueColor, false);
     var oldDefaultLabelColor = ["#fff", "#ffffff", "#e2e8f0", "#f8fafc"].indexOf(
       String((labels || {}).color || "").toLowerCase()) >= 0;
     var valueLabelColor = _safeLightInk(typography.value_label_color,
-      oldDefaultLabelColor ? autoValueColor : _safeLightInk((labels || {}).color, autoValueColor));
-    var tooltipColor = _safeLightInk(typography.tooltip_color, autoValueColor);
+      oldDefaultLabelColor ? autoValueColor : _safeLightInk((labels || {}).color, autoValueColor, false), false);
+    var tooltipColor = _safeLightInk(typography.tooltip_color, autoValueColor, false);
     // One formatter instance for the chart's tooltip rows; the format itself is
     // resolved from layout/display so the settings panel can drop in values.
     var tooltipNumberFormat = lyNumberFormat(display, layout, "tooltip");
@@ -494,7 +625,10 @@
     var themedLegendColor = function (value, fallback) {
       var ink = String(value || "").trim();
       if (!ink || ink.toLowerCase() === "auto") return fallback;
-      return autoValueColor === "#111827" ? (legendLightRemap[ink.toLowerCase()] || ink) : ink;
+      if (autoValueColor === "#111827" && legendLightRemap[ink.toLowerCase()]) {
+        return legendLightRemap[ink.toLowerCase()];
+      }
+      return _safeLightInk(ink, fallback, false);
     };
     var legendItemColor = isDarkMap
       ? configuredColor(typography.legend_item_color, configuredColor(legend.item_color, "#f1f5f9"))
@@ -509,10 +643,47 @@
         Math.max(42, width * 0.42)) : 0;
     var AUTO_LIGHT_PALETTE = ["#4f46e5", "#0ea5e9", "#10b981", "#f59e0b", "#ef4444", "#8b5cf6", "#ec4899", "#14b8a6"];
     var AUTO_DARK_PALETTE = ["#818cf8", "#38bdf8", "#34d399", "#fbbf24", "#f87171", "#a78bfa", "#f472b6", "#2dd4bf"];
-    var isDarkTheme = String(display.theme_mode || "").toLowerCase() === "dark" || !!isDarkMap;
+    var isDarkTheme = !!isDarkMap || (hostSurface.theme ? hostSurface.theme === "dark" : String(display.theme_mode || "").toLowerCase() === "dark");
     var useAutoThemePalette = display.palette_mode === "auto" || (!display.palette && !display.colors);
     var color = useAutoThemePalette ? (isDarkTheme ? AUTO_DARK_PALETTE : AUTO_LIGHT_PALETTE) : (display.palette || display.colors);
-    var animEnabled = display.animation !== false;
+    function _parseHexRgb(h) {
+      var s = String(h || "").trim();
+      if (s.charAt(0) === "#") s = s.slice(1);
+      if (s.length === 3) s = s[0] + s[0] + s[1] + s[1] + s[2] + s[2];
+      if (s.length !== 6) return null;
+      var r = parseInt(s.slice(0, 2), 16), g = parseInt(s.slice(2, 4), 16), b = parseInt(s.slice(4, 6), 16);
+      return (isFinite(r) && isFinite(g) && isFinite(b)) ? [r, g, b] : null;
+    }
+    function expandPalette(pal, count, spreadMode) {
+      if (!Array.isArray(pal) || !pal.length) return pal;
+      var mode = String(spreadMode || "auto").trim().toLowerCase();
+      var n = Math.max(0, Number(count || 0));
+      if (mode === "cycle" || n <= pal.length || pal.length < 2) return pal;
+      var stops = [];
+      for (var si = 0; si < pal.length; si++) {
+        var rgb = _parseHexRgb(pal[si]);
+        if (!rgb) return pal;
+        stops.push(rgb);
+      }
+      var out = [];
+      for (var i = 0; i < n; i++) {
+        var t = n <= 1 ? 0 : (i / (n - 1)) * (stops.length - 1);
+        var lo = Math.floor(t), hi = Math.min(stops.length - 1, lo + 1), f = t - lo;
+        var r = Math.round(stops[lo][0] + (stops[hi][0] - stops[lo][0]) * f);
+        var g = Math.round(stops[lo][1] + (stops[hi][1] - stops[lo][1]) * f);
+        var b = Math.round(stops[lo][2] + (stops[hi][2] - stops[lo][2]) * f);
+        out.push("#" + ((1 << 24) + (r << 16) + (g << 8) + b).toString(16).slice(1));
+      }
+      return out;
+    }
+    var _rawSeries = (model.data && Array.isArray(model.data.series)) ? model.data.series : [];
+    var totalPoints = 0;
+    for (var _pi = 0; _pi < _rawSeries.length; _pi++) {
+      var _sv = _rawSeries[_pi] && _rawSeries[_pi].values;
+      if (Array.isArray(_sv)) totalPoints += _sv.length;
+    }
+    var denseChart = totalPoints >= 3000;
+    var animEnabled = display.animation !== false && !denseChart;
     var mapBgDefault = (isDarkMap && !satellite) ? "#0f172a" : "transparent";
     var cardBgChoice = (display.chart_background && display.chart_background !== "transparent")
       ? display.chart_background : mapBgDefault;
@@ -529,9 +700,12 @@
       color: Array.isArray(color) ? color : undefined,
       title: titleText ? {
         text: titleText,
-        left: String(display.title_align || typography.header_align || "left").toLowerCase(),
-        top: topTitle ? 4 : undefined,
-        bottom: topTitle ? undefined : (hasLegend && !atTop ? legendBand + 2 : 4),
+        subtext: subtitleText || undefined,
+        subtextStyle: subtitleText ? fontStyle(typography, "body", Math.max(10, Number(typography.axis_tick_size || 11)), axisInk) : undefined,
+        itemGap: subtitleText ? 4 : 6,
+        left: String(display.title_align || typography.header_align || "center").toLowerCase(),
+        top: topTitle ? 2 : undefined,
+        bottom: topTitle ? undefined : (hasLegend && !atTop ? legendBand + 2 : 2),
         width: Math.max(80, width - 18),
         overflow: "truncate",
         backgroundColor: satellite ? "rgba(15,23,42,0.58)" : undefined,
@@ -540,7 +714,7 @@
           effectiveHeaderPx,
           headerInk), {overflow: "truncate"},
           isDarkMap ? {textBorderColor: "rgba(15,23,42,0.88)", textBorderWidth: 2} : {}),
-        padding: isCompact ? [3, 6] : [4, 8]
+        padding: [2, 4]
       } : undefined,
       legend: hasLegend ? {
         type: legendMustScroll ? "scroll" : "plain",
@@ -564,12 +738,12 @@
           legendItemColor),
         selectedMode: (legend.click === false || layout.legend_itemclick === "false" || layout.legend_itemclick === "none")
           ? false
-          : ((legend.click === "single" || layout.legend_itemclick === "toggleothers") ? "single" : true),
+          : true,
         borderColor: layout.show_border ? configuredColor(display.text_color, axisInk) : "transparent",
         borderWidth: layout.show_border ? 1 : 0,
         padding: layout.show_border ? 6 : 2
       } : {show: false},
-      tooltip: {trigger: isPie || isScatter || isHeatmap || isMap ? "item" : "axis", confine: true,
+      tooltip: {trigger: isPie || isScatter || isHeatmap || isMap || isWaffle ? "item" : "axis", confine: true,
         backgroundColor: tooltipBackground, borderColor: autoValueColor === "#111827" ? "#cbd5e1" : "#475569",
         valueFormatter: tooltipValueFormatter,
         formatter: function (params) {
@@ -592,6 +766,32 @@
             hLines.push(escapeHtml(vLbl) + ": <strong>" + escapeHtml(tooltipValueFormatter(zVal)) + "</strong>");
             return hLines.join("<br/>");
           }
+          if (isPace) {
+            var pRow = null;
+            for (var pi = 0; pi < list.length; pi++) {
+              if (list[pi] && list[pi].data && list[pi].data.paceItem) { pRow = list[pi].data.paceItem; break; }
+            }
+            if (!pRow && model.data && Array.isArray(model.data.pace_items) && first.dataIndex != null) {
+              pRow = model.data.pace_items[first.dataIndex] || null;
+            }
+            if (!pRow) return "";
+            var pLines = ["<strong>" + escapeHtml(pRow.name) + "</strong>"];
+            pLines.push("% of Goal: <strong>" + escapeHtml(Number(pRow.actual_pct || 0).toFixed(1)) + "%</strong>");
+            pLines.push("Actual / Goal: <strong>" + escapeHtml(tooltipValueFormatter(pRow.actual)) + " / " + escapeHtml(tooltipValueFormatter(pRow.goal)) + "</strong>");
+            pLines.push("Expected Pace: <strong>" + escapeHtml(Number(pRow.expected_pct || 0).toFixed(1)) + "%</strong>");
+            var pVar = Number(pRow.actual_pct || 0) - Number(pRow.expected_pct || 0);
+            pLines.push("Variance: <strong>" + (pVar >= 0 ? "+" : "") + pVar.toFixed(1) + " pp</strong>");
+            pLines.push("Status: <strong>" + escapeHtml(pRow._liveStatus || pRow.status || "") + "</strong>");
+            return pLines.join("<br/>");
+          }
+          if (isWaffle) {
+            var wg = first && first.data && first.data.waffleGroup;
+            if (!wg) return escapeHtml(first.seriesName || "");
+            var wLines = [(first.marker || "") + "<strong>" + escapeHtml(wg.name) + "</strong>"];
+            wLines.push("Share: <strong>" + escapeHtml(Number(wg.pct || 0).toFixed(1)) + "%</strong> (" + escapeHtml(String(wg.dots)) + " dots)");
+            wLines.push(escapeHtml(resolveTooltipLabel("__value__", display.value_title || "Value", 0)) + ": <strong>" + escapeHtml(tooltipValueFormatter(wg.value)) + "</strong>");
+            return wLines.join("<br/>");
+          }
           if (isScatter) {
             var sv = Array.isArray(first.value) ? first.value : [];
             var sLines = [];
@@ -604,7 +804,8 @@
               sLines.push(escapeHtml(syLbl) + ": <strong>" + escapeHtml(tooltipValueFormatter(sv[1])) + "</strong>");
               if (sv.length >= 3 && sv[2] != null && sv[2] !== "") {
                 var szLbl = resolveTooltipLabel("__size__", display.size_title || "Size");
-                sLines.push(escapeHtml(szLbl) + ": <strong>" + escapeHtml(tooltipValueFormatter(sv[2])) + "</strong>");
+                var rawSzVal = (sv.length >= 4 && sv[3] != null && sv[3] !== "") ? sv[3] : sv[2];
+                sLines.push(escapeHtml(szLbl) + ": <strong>" + escapeHtml(tooltipValueFormatter(rawSzVal)) + "</strong>");
               }
             }
             return sLines.join("<br/>");
@@ -742,18 +943,25 @@
         }
         return parts.join("<br/>");
       };
+      var sbInner = Math.max(0, Math.min(Number(display.sunburst_inner_radius || 0), Math.max(0, sunburstRadius - 12)));
+      var sbRootCount = (tree.length === 1 && Array.isArray(tree[0].children)) ? tree[0].children.length : tree.length;
+      if (Array.isArray(color) && color.length) option.color = expandPalette(color, sbRootCount, display.color_spread);
+      var sbBorderCol = (option.backgroundColor && option.backgroundColor !== "transparent") ? option.backgroundColor : (autoValueColor === "#111827" ? "#ffffff" : "#1e293b");
+      var sbRot = String(display.sunburst_label_rotate || "radial").toLowerCase() === "horizontal" ? 0 : (display.sunburst_label_rotate || "radial");
+      var sbHasSyntheticRoot = tree.length === 1 && Array.isArray(tree[0].children) && tree[0].children.length > 0;
+      var sbLevel1 = (sbInner > 0 && sbHasSyntheticRoot)
+        ? {r0: sbInner + "%", r: sbInner + "%", itemStyle: {borderWidth: 0, opacity: 0}, label: {show: false}}
+        : {itemStyle: {borderWidth: 2, borderColor: sbBorderCol}, label: {rotate: String(display.sunburst_label_rotate || "tangential").toLowerCase() === "horizontal" ? 0 : (display.sunburst_label_rotate || "tangential")}};
       option.series = [{type: "sunburst", data: tree,
         center: ["50%", sunburstCenterY + "%"],
-        radius: [Number(display.sunburst_inner_radius || 0) + "%", sunburstRadius + "%"],
+        radius: [sbInner + "%", sunburstRadius + "%"],
         sort: sbSort,
-        nodeClick: display.sunburst_node_click || "rootToNode",
+        nodeClick: String(display.sunburst_node_click || "rootToNode").toLowerCase() === "false" ? false : (display.sunburst_node_click || "rootToNode"),
         emphasis: {focus: "ancestor"},
         label: Object.assign(fontStyle(typography, "body",
           Number(typography.value_label_size || typography.axis_tick_size || 11), valueLabelColor),
-          {rotate: display.sunburst_label_rotate || "radial", minAngle: 4}),
-        levels: [{}, {itemStyle: {borderWidth: 2, borderColor: (option.backgroundColor && option.backgroundColor !== "transparent") ? option.backgroundColor : (autoValueColor === "#111827" ? "#ffffff" : "#1e293b")},
-          label: {rotate: display.sunburst_label_rotate || "tangential"}}, {itemStyle: {borderWidth: 1,
-          borderColor: (option.backgroundColor && option.backgroundColor !== "transparent") ? option.backgroundColor : (autoValueColor === "#111827" ? "#ffffff" : "#1e293b")}}]}];
+          {rotate: sbRot, minAngle: 4}),
+        levels: [{}, sbLevel1, {itemStyle: {borderWidth: 1, borderColor: sbBorderCol}}]}];
     } else if (isSankey) {
       var flow = model.data && model.data.sankey || {};
       var totalFlow = Number(flow.total_flow || 0);
@@ -771,12 +979,16 @@
         }
         return "<b>" + escHtml(customHeaderPrefix() + params.name) + "</b><br/>" + escHtml(skValLbl) + ": " + valTxt + pctTxt;
       };
-      var skPal = Array.isArray(color) && color.length ? color : null;
+      var skPal = Array.isArray(color) && color.length ? expandPalette(color, (flow.nodes || []).length, display.color_spread) : null;
       var skNodes = (flow.nodes || []).map(function (node, idx) {
         if (!skPal) return node;
         return Object.assign({}, node, {itemStyle: Object.assign({}, node.itemStyle || {}, {color: (node.itemStyle && node.itemStyle.color) || skPal[idx % skPal.length]})});
       });
       option.series = [{type: "sankey", data: skNodes, links: flow.links || [],
+        left: 6,
+        right: skOrient === "vertical" ? 8 : Math.min(72, Math.max(36, Math.round(width * 0.12))),
+        top: (topTitle ? titleBand : 4) + 4,
+        bottom: 6,
         orient: skOrient,
         nodeAlign: display.sankey_align || "justify",
         nodeWidth: Math.max(8, Number(display.sankey_node_width || 18)),
@@ -809,12 +1021,14 @@
         return "<b>" + escHtml(customHeaderPrefix() + pair[0]) + "</b><br/>" + escHtml(resolveTooltipLabel("__value__", display.value_title || "Value", 0)) + ": " + escHtml(tooltipValueFormatter(pair[1]));
       };
       var calLabelSize = Number(typography.value_label_size || typography.axis_tick_size || 11);
-      var calLabelColor = configuredColor(typography.value_label_color, axisInk);
+      var calLabelColor = _safeLightInk(typography.value_label_color, axisInk, false);
       var calHdrLbl = (customTooltipMap.__header__ && String(customTooltipMap.__header__).trim())
         ? String(customTooltipMap.__header__).trim() : "";
       var calValLbl = resolveTooltipLabel("__value__", display.value_title || "", 0);
-      option.calendar = {top: (topTitle ? titleBand : 12) + 8,
-        left: 48, right: 24, bottom: showBar ? 38 : 20, range: calendar.range || [],
+      var calBarTop = String(display.colorbar_position || "bottom").toLowerCase().indexOf("top") >= 0;
+      var calMonthBand = Math.max(24, calLabelSize + 14);
+      option.calendar = {top: (topTitle ? titleBand : 4) + calMonthBand + (showBar && calBarTop ? 34 : 8),
+        left: 28, right: 8, bottom: (showBar && !calBarTop) ? 40 : 12, range: calendar.range || [],
         cellSize: display.calendar_cell_size || ["auto", 18],
         orient: display.calendar_orient || "horizontal",
         yearLabel: Object.assign(fontStyle(typography, "body", Math.max(calLabelSize + 3, 14), calLabelColor),
@@ -823,7 +1037,6 @@
         monthLabel: fontStyle(typography, "body", calLabelSize, calLabelColor),
         dayLabel: Object.assign(fontStyle(typography, "body", Math.max(8, calLabelSize - 1), calLabelColor),
           {firstDay: firstDay})};
-      var calBarTop = String(display.colorbar_position || "bottom").toLowerCase().indexOf("top") >= 0;
       option.visualMap = {min: dateMin, max: dateMax, calculable: false,
         orient: "horizontal", left: "center", top: calBarTop ? (topTitle ? titleBand : 6) : undefined, bottom: calBarTop ? undefined : 4,
         text: [formatLyValue(dateMax, axisNumberFormat) + (calValLbl ? " " + calValLbl : ""), formatLyValue(dateMin, axisNumberFormat)],
@@ -959,8 +1172,8 @@
         }
         return lines.join("<br/>");
       };
-      option.grid = {left: 58, right: 22, top: titleBand + 8,
-        bottom: Math.max(legendBand, 28) + (!topTitle ? titleBand : 8) + (display.x_title ? 16 : 0), containLabel: true};
+      option.grid = {left: 8, right: 8, top: titleBand + 4,
+        bottom: Math.max(legendBand, 8) + (!topTitle ? titleBand : 4) + (display.x_title ? 12 : 0), containLabel: true};
       if (sideLegendGutter) {
         if (atLeft) option.grid.left += sideLegendGutter; else option.grid.right += sideLegendGutter;
       }
@@ -1018,7 +1231,7 @@
             return {name: String(pair[0]), value: cleanNumber(pair[1])};
           }).filter(function (point) { return point.value !== null; });
       var fnFirstVal = fnStages.length ? cleanNumber(fnStages[0].value) : null;
-      var fnPal = Array.isArray(color) && color.length ? color : null;
+      var fnPal = Array.isArray(color) && color.length ? expandPalette(color, fnStages.length, display.color_spread) : null;
       var funnelData = fnStages.map(function (st, idx) {
         var v = cleanNumber(st.value);
         var prev = idx > 0 ? cleanNumber(fnStages[idx - 1].value) : null;
@@ -1049,7 +1262,10 @@
         }
         if (st.segments && typeof st.segments === "object") {
           var segKeys = Object.keys(st.segments).slice(0, 4);
-          if (segKeys.length) {
+          if (segKeys.length === 1) {
+            var sk0 = segKeys[0];
+            lines.push("<span style='opacity:0.75'>Segments:</span> " + escHtml(sk0) + ": " + escHtml(tooltipValueFormatter(st.segments[sk0])));
+          } else if (segKeys.length > 1) {
             lines.push("<span style='opacity:0.75'>Segments:</span>");
             segKeys.forEach(function (sk) {
               lines.push("&nbsp;&nbsp;" + escHtml(sk) + ": " + escHtml(tooltipValueFormatter(st.segments[sk])));
@@ -1060,7 +1276,8 @@
       };
       option.series = [{id: "funnel-0", type: "funnel", universalTransition: animEnabled, data: funnelData,
         sort: display.funnel_sort || "none", orient: display.funnel_orient || "vertical",
-        left: "8%", top: titleBand + 8, bottom: 12, width: "84%",
+        left: display.funnel_label_position === "outside" ? "14%" : "4%", top: titleBand + 4, bottom: 4,
+        width: display.funnel_label_position === "outside" ? "60%" : "84%",
         minSize: String(display.funnel_min_size || 0) + "%",
         maxSize: String(display.funnel_max_size || 100) + "%",
         gap: Math.max(0, Number(display.funnel_gap || 2)),
@@ -1069,7 +1286,6 @@
            formatter: function (params) {
              var st = params && params.data && params.data.funnelStage;
              if (!st) return String(params.name || "");
-             if (Number(st.value) === 0) return "";
              var vTxt = formatLyValue(st.value, labelNumberFormat);
              if (fnLblMode === "value") return st.name + ": " + vTxt;
              if (fnLblMode === "pct_first") return st.name + ": " + (st.overall_conversion != null ? Number(st.overall_conversion).toFixed(1) + "%" : vTxt);
@@ -1280,6 +1496,164 @@
         });
       }
       option.series = gaugeSeries;
+    } else if (isPace) {
+      var paceItems = Array.isArray(model.data && model.data.pace_items) ? model.data.pace_items : [];
+      var paceTol = Number(display.pace_tolerance != null ? display.pace_tolerance : 5);
+      if (!isFinite(paceTol) || paceTol < 0) paceTol = 5;
+      var onColor = display.pace_on_color || "#0267a1";
+      var slightColor = display.pace_slight_color || "#9ca3af";
+      var behindColor = display.pace_behind_color || "#fb7185";
+      var tickColor = display.pace_tick_color || "#ef4444";
+      var goalColor = display.pace_goal_color || "#16a34a";
+      var pCats = paceItems.map(function (it) { return String(it.name || ""); });
+      var maxPct = 105;
+      paceItems.forEach(function (it) {
+        var ap = Number(it.actual_pct || 0);
+        var ep = Number(it.expected_pct || 0);
+        if (isFinite(ap) && ap + 8 > maxPct) maxPct = Math.ceil((ap + 8) / 10) * 10;
+        if (isFinite(ep) && ep + 8 > maxPct) maxPct = Math.ceil((ep + 8) / 10) * 10;
+      });
+      var paceTop = (topTitle ? titleBand : 10) + (atTop && hasLegend ? legendBand + legendTitleBand : 4);
+      var paceBottom = (!atTop && hasLegend ? legendBand + legendTitleBand : 8) + (!topTitle ? titleBand : 8);
+      option.grid = {left: 8, right: 18, top: paceTop, bottom: paceBottom, containLabel: true};
+      if (sideLegendGutter) {
+        if (atLeft) option.grid.left += sideLegendGutter; else option.grid.right += sideLegendGutter;
+      }
+      option.xAxis = {
+        type: "value", min: 0, max: maxPct,
+        name: display.x_title && display.x_title !== (model.data.dimensions && model.data.dimensions[0]) ? display.x_title : "% of Goal",
+        nameLocation: "middle", nameGap: 24,
+        nameTextStyle: fontStyle(typography, "body", typography.axis_title_size, axisTitleInk),
+        axisLabel: Object.assign(fontStyle(typography, "body", typography.axis_tick_size, axisInk), {
+          formatter: function (v) { return Math.round(v) + "%"; }
+        }),
+        splitLine: {show: display.show_grid !== false, lineStyle: {color: axisInk, opacity: 0.16}}
+      };
+      option.yAxis = {
+        type: "category", data: pCats, inverse: true,
+        axisLabel: fontStyle(typography, "body", typography.axis_tick_size, axisInk),
+        axisLine: {lineStyle: {color: axisInk}}
+      };
+      var onData = [], slightData = [], behindData = [], tickData = [];
+      paceItems.forEach(function (it, idx) {
+        var ap = Number(it.actual_pct || 0);
+        var ep = Number(it.expected_pct || 0);
+        var liveStatus = ap >= ep ? "On Pace" : (ap >= (ep - paceTol) ? "Slightly Behind Pace" : "Behind Pace");
+        var enriched = Object.assign({}, it, {_liveStatus: liveStatus});
+        var cell = {value: ap, name: it.name, paceItem: enriched};
+        onData.push(liveStatus === "On Pace" ? cell : null);
+        slightData.push(liveStatus === "Slightly Behind Pace" ? cell : null);
+        behindData.push(liveStatus === "Behind Pace" ? cell : null);
+        tickData.push([ep, idx]);
+      });
+      var paceLbl = {
+        show: labels.show !== false && !isUltraCompact,
+        position: "right",
+        color: valueLabelColor,
+        fontSize: Number(typography.value_label_size || labels.font_size || 10),
+        fontFamily: String(typography.family || "Inter"),
+        formatter: function (p) {
+          var v = p && p.value != null ? Number(p.value) : null;
+          return (v !== null && isFinite(v)) ? v.toFixed(1).replace(/\.0$/, "") + "%" : "";
+        }
+      };
+      var goalMarkLine = {
+        silent: true, symbol: "none",
+        lineStyle: {color: goalColor, width: 2, type: "solid"},
+        label: {show: true, position: "start", formatter: "GOAL", color: goalColor, fontWeight: "bold", fontSize: 10, distance: 4},
+        data: [{xAxis: 100}]
+      };
+      option.series = [
+        {id: "pace-on", name: "On Pace", type: "bar", stack: "pace", barMaxWidth: 28,
+          itemStyle: {color: onColor, borderRadius: [0, 3, 3, 0]}, label: paceLbl,
+          markLine: goalMarkLine, data: onData},
+        {id: "pace-slight", name: "Slightly Behind Pace", type: "bar", stack: "pace", barMaxWidth: 28,
+          itemStyle: {color: slightColor, borderRadius: [0, 3, 3, 0]}, label: paceLbl, data: slightData},
+        {id: "pace-behind", name: "Behind Pace", type: "bar", stack: "pace", barMaxWidth: 28,
+          itemStyle: {color: behindColor, borderRadius: [0, 3, 3, 0]}, label: paceLbl, data: behindData},
+        {id: "pace-ticks", name: "Expected Pace", type: "custom", silent: true, z: 10, tooltip: {show: false},
+          renderItem: function (params, api) {
+            var pt = api.coord([api.value(0), api.value(1)]);
+            var bandH = api.size([0, 1])[1];
+            var halfH = Math.min(20, Math.max(8, bandH * 0.42));
+            return {
+              type: "line",
+              shape: {x1: pt[0], y1: pt[1] - halfH, x2: pt[0], y2: pt[1] + halfH},
+              style: {stroke: tickColor, lineWidth: 2.2}
+            };
+          },
+          data: tickData}
+      ];
+      if (option.legend) {
+        option.legend.data = [
+          {name: "On Pace", itemStyle: {color: onColor}},
+          {name: "Slightly Behind Pace", itemStyle: {color: slightColor}},
+          {name: "Behind Pace", itemStyle: {color: behindColor}}
+        ];
+      }
+    } else if (isWaffle) {
+      var wGroups = Array.isArray(model.data && model.data.waffle_groups) ? model.data.waffle_groups : [];
+      var wMeta = (model.data && model.data.waffle_meta) || {};
+      var wBounds = wMeta.bounds || {xmin: -1.12, xmax: 1.12, ymin: -0.14, ymax: 1.12};
+      var wIsGrid = wMeta.layout === "grid";
+      var wTop = (topTitle ? titleBand : 10) + (atTop && hasLegend ? legendBand + legendTitleBand : 4);
+      var wBottom = (!atTop && hasLegend ? legendBand + legendTitleBand : 8) + (!topTitle ? titleBand : 8);
+      var wLeft = (sideLegendGutter && atLeft) ? sideLegendGutter + 8 : 8;
+      var wRight = (sideLegendGutter && !atLeft) ? sideLegendGutter + 8 : 8;
+      var availW = Math.max(80, width - wLeft - wRight);
+      var availH = Math.max(60, height - wTop - wBottom);
+      var dataW = Math.max(0.1, Number(wBounds.xmax) - Number(wBounds.xmin));
+      var dataH = Math.max(0.1, Number(wBounds.ymax) - Number(wBounds.ymin));
+      var scale = Math.min(availW / dataW, availH / dataH);
+      var boxW = dataW * scale;
+      var boxH = dataH * scale;
+      var padX = Math.max(0, (availW - boxW) / 2);
+      var padY = Math.max(0, (availH - boxH) / 2);
+      option.grid = {left: wLeft + padX, right: wRight + padX, top: wTop + padY, bottom: wBottom + padY, containLabel: false};
+      option.xAxis = {type: "value", min: wBounds.xmin, max: wBounds.xmax, show: false};
+      option.yAxis = {type: "value", min: wBounds.ymin, max: wBounds.ymax, show: false};
+      var totalDots = Math.max(1, Number(wMeta.total_dots || 100));
+      var autoDotSz = wIsGrid
+        ? Math.max(5, Math.min(26, Math.floor((Math.min(boxW, boxH) / Math.max(5, Math.ceil(Math.sqrt(totalDots)))) * 0.72)))
+        : Math.max(5, Math.min(20, Math.floor((Math.min(boxW, boxH) / Math.max(8, Math.sqrt(totalDots) * 1.45)) * 0.85)));
+      var dotSz = (Number(display.waffle_dot_size || 0) > 0) ? Number(display.waffle_dot_size) : autoDotSz;
+      var wPal = expandPalette((Array.isArray(color) && color.length) ? color : AUTO_LIGHT_PALETTE, wGroups.length, display.color_spread);
+      option.series = wGroups.map(function (grp, idx) {
+        var c = wPal[idx % wPal.length];
+        return {
+          id: "waffle-" + idx,
+          name: String(grp.name || ("Group " + (idx + 1))),
+          type: "scatter",
+          symbol: "circle",
+          symbolSize: dotSz,
+          itemStyle: {
+            color: c,
+            borderColor: autoValueColor === "#111827" ? "rgba(255,255,255,0.65)" : "rgba(15,23,42,0.55)",
+            borderWidth: dotSz >= 10 ? 1 : 0
+          },
+          emphasis: {scale: 1.28},
+          data: (grp.points || []).map(function (pt) {
+            return {value: [pt[0], pt[1]], name: grp.name, waffleGroup: grp};
+          })
+        };
+      });
+      if (!wIsGrid && labels.show !== false && boxH >= 90) {
+        var cxArc = wLeft + padX + boxW / 2;
+        var cyArc = wTop + padY + boxH * 0.84;
+        var totStr = formatLyValue(Number(wMeta.total_value || totalDots), labelNumberFormat);
+        var wTotAutoSz = Math.max(10, Math.min(18, Math.round(boxH * 0.085)));
+        var wCfgValSz = Number(typography.value_label_size || 0);
+        var wTotSz = (wCfgValSz > 0 && (Boolean(typography.value_label_size_explicit) || wCfgValSz !== 11)) ? wCfgValSz : wTotAutoSz;
+        pushGraphic(option, {
+          id: "ly-waffle-center", type: "text", z: 10, silent: true,
+          style: {
+            text: totStr + "\n" + String(wMeta.metric_name || "Total"),
+            x: cxArc, y: cyArc, textAlign: "center", textVerticalAlign: "middle",
+            lineHeight: Math.round(wTotSz * 1.3), fill: valueLabelColor,
+            font: "700 " + wTotSz + "px \"" + String(typography.family || "Inter") + "\""
+          }
+        });
+      }
     } else if (isMap) {
       var mapMeta = model.data.map || {};
       var mapDisplay = display;
@@ -1841,9 +2215,11 @@
       var donutRatioFrac = Math.max(0.28, Math.min(0.68, Number(display.donut_ratio || 42) / 100));
       var innerRadius = (!isRose && display.donut && outerRadius > 14) ?
         Math.round(outerRadius * donutRatioFrac) : 0;
-      var pieLabelPosition = (compactPie && outerRadius < 56 && labels.position !== "inside") ? "inside" :
-        (labels.position || "outside");
-      var pieMinAngle = compactPie ? Math.max(Number(labels.min_angle || 3), 16) : Number(labels.min_angle || 3);
+      var _explicitPiePos = String(labels.position || "").toLowerCase();
+      var pieLabelPosition = (_explicitPiePos === "inside" || _explicitPiePos === "outside")
+        ? _explicitPiePos
+        : ((compactPie && outerRadius < 42) ? "inside" : "outside");
+      var pieMinAngle = compactPie ? Math.max(Number(labels.min_angle || 3), 6) : Number(labels.min_angle || 3);
       var pieLabelSize = Number(typography.slice_value_size || labels.font_size || typography.value_label_size || typography.axis_tick_size || 11);
       var pieLabelColor = configuredColor(typography.slice_value_color, valueLabelColor);
       if (compactPie) pieLabelSize = Math.max(9, pieLabelSize - 1);
@@ -1969,7 +2345,7 @@
             x: cx, y: cy,
             textAlign: "center", textVerticalAlign: "middle",
             lineHeight: Math.round(centerSz * 1.28),
-            fill: configuredColor(display.center_total_color || typography.pie_center_total_color, autoValueColor),
+            fill: _safeLightInk(display.center_total_color || typography.pie_center_total_color, autoValueColor, false),
             font: (function () {
               var st = String(display.center_total_style || typography.pie_center_total_style || "Bold").toLowerCase();
               var fam = String(display.center_total_family || typography.pie_center_total_family || typography.family || "Inter");
@@ -1990,7 +2366,7 @@
     } else if (isScatter) {
       var scatterTop = (topTitle ? titleBand : 12) + (atTop && hasLegend ? legendBand + legendTitleBand : 4);
       var scatterBottom = (!atTop && hasLegend ? legendBand + legendTitleBand : 8) + (!topTitle ? titleBand : 8);
-      option.grid = {left: isCompact ? 10 : 14, right: isCompact ? 10 : 16, top: scatterTop, bottom: scatterBottom,
+      option.grid = {left: 4, right: 6, top: scatterTop, bottom: scatterBottom,
         containLabel: true, show: !!display.show_border,
         borderWidth: display.show_border ? 1 : 0,
         borderColor: display.border_color || "#cbd5e1"};
@@ -1998,10 +2374,17 @@
         if (atLeft) option.grid.left += sideLegendGutter; else option.grid.right += sideLegendGutter;
       }
       var scatterAxisFmt = function (v) { return formatLyValue(v, axisNumberFormat); };
-      option.xAxis = {type: "value", name: display.x_title || "", scale: true,
-        axisLabel: Object.assign(fontStyle(typography, "body", typography.axis_tick_size, axisInk), {formatter: scatterAxisFmt}),
-        nameTextStyle: fontStyle(typography, "body", typography.axis_title_size, axisTitleInk),
-        splitLine: {show: display.show_grid !== false, lineStyle: {opacity: 0.18, color: axisInk}}};
+      var scatterXIsCat = !!(display.x_is_category || (Array.isArray(display.x_categories) && display.x_categories.length));
+      option.xAxis = scatterXIsCat
+        ? {type: "category", data: Array.isArray(display.x_categories) ? display.x_categories : [],
+           name: display.x_title || "",
+           axisLabel: Object.assign(fontStyle(typography, "body", typography.axis_tick_size, axisInk), {hideOverlap: true, rotate: (Array.isArray(display.x_categories) && display.x_categories.length > 8) ? 35 : 0}),
+           nameTextStyle: fontStyle(typography, "body", typography.axis_title_size, axisTitleInk),
+           splitLine: {show: display.show_grid !== false, lineStyle: {opacity: 0.18, color: axisInk}}}
+        : {type: "value", name: display.x_title || "", scale: true,
+           axisLabel: Object.assign(fontStyle(typography, "body", typography.axis_tick_size, axisInk), {formatter: scatterAxisFmt}),
+           nameTextStyle: fontStyle(typography, "body", typography.axis_title_size, axisTitleInk),
+           splitLine: {show: display.show_grid !== false, lineStyle: {opacity: 0.18, color: axisInk}}};
       option.yAxis = {type: "value", name: display.y_title || "", scale: true,
         axisLabel: Object.assign(fontStyle(typography, "body", typography.axis_tick_size, axisInk), {formatter: scatterAxisFmt}),
         nameTextStyle: fontStyle(typography, "body", typography.axis_title_size, axisTitleInk),
@@ -2036,23 +2419,32 @@
             areaStyle: display.line_fill && display.line_fill !== "none" ? {opacity: 0.16} : undefined,
             tooltip: {show: false}, z: 4};
         }
+        var autoLargeScatter = !!display.large || (Array.isArray(s.values) && s.values.length >= 2000);
         return {id: s.id || "series-" + i, name: s.name || s.id || "Series " + (i + 1),
           // A scatter draws bare points; the marker shape has no dedicated
           // control of its own, so keep the established circle instead of
           // the old dead "diamond"/"triangle" mapping off line_shape.
           type: "scatter", symbol: "circle",
-          universalTransition: animEnabled && !display.large,
+          universalTransition: animEnabled && !autoLargeScatter,
           symbolSize: display.size_by_value ? function (value) {
-            return Number(value && value[2] || display.symbol_size || 6);
+            var bScale = display.bubble_scale === "small" ? 0.78 : (display.bubble_scale === "large" ? 1.32 : 1.0);
+            return Math.max(4, Number(value && value[2] || display.symbol_size || 8) * bScale);
           } : Number(display.symbol_size || 8),
-          itemStyle: {opacity: Number(display.symbol_opacity || 0.8),
-            color: (s.style || {}).color},
-          large: !!display.large, progressive: display.large ? 4000 : 0,
+          itemStyle: {
+            opacity: Number(display.symbol_opacity || 0.82),
+            color: (s.style || {}).color,
+            borderColor: display.size_by_value ? (autoValueColor === "#111827" ? "#ffffff" : "#1e293b") : undefined,
+            borderWidth: display.size_by_value ? 1.5 : 0
+          },
+          large: autoLargeScatter, largeThreshold: 2000,
+          progressive: autoLargeScatter ? 4000 : 0, progressiveThreshold: 3000,
           data: (s.values || []).map(function (pair) {
-            var point = [cleanNumber(pair[0]), cleanNumber(pair[1])];
+            var xv = scatterXIsCat ? String(pair[0] == null ? "" : pair[0]) : cleanNumber(pair[0]);
+            var point = [xv, cleanNumber(pair[1])];
             if (pair.length > 2) point.push(cleanNumber(pair[2]));
+            if (pair.length > 3) point.push(cleanNumber(pair[3]));
             return point;
-          }).filter(function (pair) { return pair[0] !== null && pair[1] !== null; })};
+          }).filter(function (pair) { return pair[0] !== null && pair[0] !== "" && pair[1] !== null; })};
       });
     } else if (isHeatmap) {
       var rows = display.heatmap_rows || [];
@@ -2099,16 +2491,16 @@
       // tick labels. Precedence: an explicitly configured Value colour
       // wins; otherwise the explicitly configured Axis colour; otherwise
       // the auto contrast ink.
-      var heatTickInk = configuredColor(typography.value_label_color,
-        configuredColor(typography.axis_tick_color, autoValueColor));
+      var heatTickInk = _safeLightInk(typography.value_label_color,
+        _safeLightInk(typography.axis_tick_color, autoValueColor, true), true);
       // The Value ink doubles as the fallback for the matrix axis titles --
       // "Value colour" is the chart's value ink (ticks, axis headers, other
       // chart values); an explicitly set axis-title colour still wins.
-      var heatAxisTitleInk = configuredColor(typography.axis_title_color, heatTickInk);
+      var heatAxisTitleInk = _safeLightInk(typography.axis_title_color, heatTickInk, false);
       option.grid = {
-        left: (colorbarVertical && colorbarAtLeft) ? colorbarSpace : 76,
-        right: (colorbarVertical && !colorbarAtLeft) ? colorbarSpace : 20,
-        top: (topTitle ? titleBand : 12) + 4 +
+        left: (colorbarVertical && colorbarAtLeft) ? colorbarSpace : 8,
+        right: (colorbarVertical && !colorbarAtLeft) ? colorbarSpace : 8,
+        top: (topTitle ? titleBand : 4) + 2 +
           (display.show_colorbar !== false && colorbarAtTop && !colorbarVertical ? colorbarSpace : 0),
         bottom: (!topTitle ? titleBand : 8) +
           (display.show_colorbar === false ? 8 : (!colorbarAtTop && !colorbarVertical ? colorbarSpace : 16)),
@@ -2121,10 +2513,10 @@
         splitArea: {show: true}, axisLabel: Object.assign(fontStyle(typography, "body",
           typography.axis_tick_size, heatTickInk), {hideOverlap: true}),
         nameTextStyle: fontStyle(typography, "body", typography.axis_title_size, heatAxisTitleInk)};
-      var colorbarTickInk = configuredColor(display.colorbar_tick_color || display.text_color,
-        autoValueColor);
-      var colorbarTitleInk = configuredColor(display.colorbar_title_color || display.text_color,
-        colorbarTickInk);
+      var colorbarTickInk = _safeLightInk(display.colorbar_tick_color || display.text_color,
+        autoValueColor, true);
+      var colorbarTitleInk = _safeLightInk(display.colorbar_title_color || display.text_color,
+        colorbarTickInk, false);
       // The continuous visualMap draws NO tick labels unless calculable:true
       // (which would add draggable data-filtering handles -- not a display
       // colorbar) or an explicit text pair is given. Supply one.
@@ -2198,12 +2590,10 @@
         }).filter(function (point) { return point[0] >= 0 && point[1] >= 0 && point[2] !== null; }),
         label: Object.assign(fontStyle(typography, "body", labels.font_size || typography.value_label_size || 10,
           configuredColor(labels.color, autoValueColor)), {
-          show: labels.show === undefined ? (width > 420 && height > 300) : labels.show !== false,
+          show: labels.show === undefined ? !isUltraCompact : labels.show !== false,
           formatter: function (params) {
             var value = params.value && params.value[2];
             if (value == null) return "";
-            var isCorr = String(((model.recipe || {}).chart_type) || "").toLowerCase() === "correlation";
-            if (!isCorr && Number(value) === 0) return "";
             var precision = Number.isFinite(Number(labels.precision)) ?
               Math.max(0, Math.min(10, Number(labels.precision))) : 2;
             var cellFmt = {
@@ -2246,7 +2636,7 @@
         show: showBorder,
         borderWidth: showBorder ? 1 : 0,
         borderColor: configuredColor(display.border_color || layout.border_color, "#cbd5e1"),
-        left: isCompact ? 8 : 12, right: isCompact ? 10 : 14, top: gridTop,
+        left: 4, right: 6, top: gridTop,
         bottom: gridBottom, containLabel: true};
       var dualXAxis = display.dual_axis && display.dual_axis_orientation === "x";
       var dualYAxis = display.dual_axis && !dualXAxis;
@@ -2306,15 +2696,19 @@
       }
       var primaryXAxis = horizontal ? {type: "value", position: "bottom", name: effXTitle, axisLabel: valXLabelStyle} :
         {type: "category", position: "bottom", data: categories, name: effXTitle, axisLabel: catXLabelStyle};
+      var isPareto = !!display.pareto_mode;
+      var isLollipop = isCategorical && String(display.bar_style || "").toLowerCase() === "lollipop";
       var secondaryXAxis = {type: "value", name: effX2Title,
-        position: "top", scale: true, axisLabel: Object.assign({}, axisLabelStyle),
+        position: "top", scale: !isPareto, min: isPareto ? 0 : undefined, max: isPareto ? 100 : undefined,
+        axisLabel: Object.assign({}, axisLabelStyle),
         splitLine: {show: false}};
       option.xAxis = dualXAxis ? [primaryXAxis, secondaryXAxis] : primaryXAxis;
       var primaryYAxis = horizontal ? {type: "category", position: "left", data: categories, inverse: true,
         name: effYTitle, axisLabel: catYLabelStyle} :
         {type: "value", position: "left", name: effYTitle, scale: true, axisLabel: Object.assign({}, axisLabelStyle)};
       var secondaryYAxis = {type: "value", name: effY2Title,
-        position: "right", scale: true, alignTicks: true, axisLabel: Object.assign({}, axisLabelStyle),
+        position: "right", scale: !isPareto, min: isPareto ? 0 : undefined, max: isPareto ? 100 : undefined,
+        alignTicks: !isPareto, axisLabel: Object.assign({}, axisLabelStyle),
         splitLine: {show: false}};
       option.yAxis = dualYAxis ? [primaryYAxis, secondaryYAxis] : primaryYAxis;
       if (dualXAxis) option.grid.top = gridTop + 22;
@@ -2353,7 +2747,10 @@
           axis.splitNumber = isCompact ? (isTight ? 3 : 4) : 5;
         }
         // Axis ticks carry the chosen number format (and auto-abbreviate on compact cards).
-        if (axis.type === "value" && effectiveAxisFmt) {
+        if (isPareto && (axis === secondaryYAxis || axis === secondaryXAxis)) {
+          axis.axisLabel = Object.assign({}, axis.axisLabel, {
+            formatter: function (value) { return Math.round(value) + "%"; }});
+        } else if (axis.type === "value" && effectiveAxisFmt) {
           axis.axisLabel = Object.assign({}, axis.axisLabel, {
             formatter: function (value) { return formatLyValue(value, effectiveAxisFmt); }});
         }
@@ -2425,6 +2822,24 @@
         var axisLabelsVisible = isSecondaryAxis ?
           (display.secondary_show_value_labels !== undefined ? !!display.secondary_show_value_labels : labels.show !== false) :
           (display.primary_show_value_labels !== undefined ? !!display.primary_show_value_labels : labels.show !== false);
+        var _rawLblPos = String(labels.position || layout.label_position || "outside").toLowerCase();
+        var _barSlotPx = (horizontal ? estPlotH : estPlotW) / Math.max(1, categories.length);
+        var _explicitLblColor = (labels.color && String(labels.color).toLowerCase() !== "auto")
+          ? String(labels.color)
+          : ((typography.value_label_color && String(typography.value_label_color).toLowerCase() !== "auto")
+            ? String(typography.value_label_color) : "");
+        var _absVals = categories.map(function (c) { var v = Number(lookup[c]); return isFinite(v) ? Math.abs(v) : 0; });
+        var _maxAbsVal = Math.max.apply(null, _absVals.concat([1]));
+        var _insideContrastInk = function (hex) {
+          var s = String(hex || "").trim();
+          var m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(s);
+          if (!m) return valueLabelColor;
+          var h = m[1];
+          if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+          var r = parseInt(h.slice(0, 2), 16), g = parseInt(h.slice(2, 4), 16), b = parseInt(h.slice(4, 6), 16);
+          var lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+          return lum > 0.56 ? "#111827" : "#f8fafc";
+        };
         var data = categories.map(function (category, pointIndex) {
           var value = lookup[category];
           if (isLine && isStacked100 && !isSecondaryAxis && value !== null && isFinite(value)) {
@@ -2436,12 +2851,28 @@
           }
           if (!isCategorical) return value;
           var datum = {name: category, value: value};
-          // Bars carry the colour their legend row promises: the category
-          // swatch for a lone bar series, the series colour otherwise. Line
-          // series keep their lineStyle colour instead.
           var datumColor = isLine ? null : categoryLegend ? swatchColor(pointIndex) :
             (seriesStyle.color || swatchColor(i));
           if (datumColor) datum.itemStyle = {color: datumColor};
+          if (!isLine && value != null && isFinite(Number(value))) {
+            var nv = Number(value);
+            var isNeg = nv < 0;
+            if (_rawLblPos === "outside") {
+              if (isNeg) {
+                datum.label = {position: horizontal ? "left" : "bottom"};
+              }
+            } else if (_rawLblPos === "inside") {
+              datum.label = {
+                position: "inside",
+                color: _explicitLblColor || _insideContrastInk(datumColor)
+              };
+            } else if (_rawLblPos === "auto") {
+              var tallEnough = (Math.abs(nv) / _maxAbsVal) >= 0.42;
+              datum.label = tallEnough
+                ? {position: "inside", color: _explicitLblColor || _insideContrastInk(datumColor)}
+                : {position: horizontal ? (isNeg ? "left" : "right") : (isNeg ? "bottom" : "top")};
+            }
+          }
           return datum;
         });
         var lineAreaStyle = undefined;
@@ -2461,16 +2892,17 @@
           }
         }
         var lineDash = seriesStyle.dash || display.line_style || "solid";
-        return {id: s.id || "series-" + i, name: s.name || s.id || "Series " + (i + 1),
+        var denseSeries = data.length >= 2500;
+        var seriesSpec = {id: s.id || "series-" + i, name: s.name || s.id || "Series " + (i + 1),
           type: isLine ? "line" : "bar", smooth: isLine && !!display.smooth,
           connectNulls: isLine ? !!display.connect_nulls : undefined,
-          universalTransition: animEnabled,
+          universalTransition: animEnabled && !denseSeries,
           xAxisIndex: dualXAxis && isSecondaryAxis ? 1 : 0,
           yAxisIndex: dualYAxis && isSecondaryAxis ? 1 : 0,
           step: isLine && ["hv", "vh", "hvh", "vhv"].indexOf(display.line_shape) >= 0 ?
             (display.line_shape === "vh" || display.line_shape === "vhv" ? "end" :
               display.line_shape === "hvh" ? "middle" : "start") : undefined,
-          showSymbol: isLine && display.markers !== false,
+          showSymbol: isLine && display.markers !== false && !denseSeries,
           symbolSize: isLine ? Number(display.marker_size || 6) : undefined,
           lineStyle: isLine ? {width: Number(display.line_width || 2),
             color: lineColor || undefined, type: lineDash} : undefined,
@@ -2495,53 +2927,25 @@
           itemStyle: isLine ? (lineColor ? {color: lineColor} : undefined) :
             (display.histogram_opacity !== undefined ? {opacity: Number(display.histogram_opacity)} :
               (display.bar_mode === "overlay" && display.bar_opacity !== undefined ? {opacity: Math.max(0.2, Math.min(1, Number(display.bar_opacity)))} : undefined)),
-          barMaxWidth: (isCategorical || !isLine) ? 48 : undefined,
-          labelLayout: series.length >= 3 ? {hideOverlap: true} : {hideOverlap: true, moveOverlap: "shiftY"},
+          barMaxWidth: ((isCategorical || !isLine) && display.bar_gap == null) ? 48 : undefined,
+          labelLayout: (String(labels.position || layout.label_position || "outside").toLowerCase() === "inside" || series.length >= 3)
+            ? {hideOverlap: true} : {hideOverlap: true, moveOverlap: "shiftY"},
           label: (function () {
-            // Collision Detection & Min/Max/First/Last Priority: on crowded or
-            // narrow charts, prioritize Min, Max, First, and Last values so
-            // key insights stay crisp without overlapping labels.
             var baseLblSize = Number(labels.font_size || typography.value_label_size || 11);
-            var effLblSize = isCompact ? Math.max(9, baseLblSize - (isTight ? 2 : 1)) : baseLblSize;
+            var effLblSize = isCompact ? Math.max(8, baseLblSize - (isTight ? 2 : 1)) : baseLblSize;
             var slotPx = (horizontal ? estPlotH : estPlotW) / Math.max(1, categories.length);
-            // Horizontal bars place each label on its own row to the right of
-            // the bar, so scale font size down to fit tight rows before
-            // suppressing labels with Min/Max/First/Last priority.
             var tightHorizLabel = horizontal && slotPx < effLblSize + 2;
             if (tightHorizLabel) {
               effLblSize = Math.max(8, Math.min(effLblSize, Math.floor(slotPx) - 1));
             }
-            var minLabelSlot = horizontal ? 9 : 46;
-            var crowdedLabels = responsiveOn && categories.length > 4 && (
-              (!horizontal && isTight) ||
-              slotPx < minLabelSlot ||
-              (!horizontal && series.length >= 2 && width < 440)
-            );
-            var priorityIdx = null;
-            if (crowdedLabels) {
-              var firstIdx = -1, lastIdx = -1, minIdx = -1, maxIdx = -1;
-              var minVal = Infinity, maxVal = -Infinity;
-              for (var di = 0; di < data.length; di++) {
-                var rawD = data[di];
-                var dv = (rawD && typeof rawD === "object") ? (Array.isArray(rawD) ? rawD[0] : rawD.value) : rawD;
-                var dn = dv == null ? NaN : Number(dv);
-                if (!isFinite(dn)) continue;
-                if (firstIdx < 0) firstIdx = di;
-                lastIdx = di;
-                if (dn < minVal) { minVal = dn; minIdx = di; }
-                if (dn > maxVal) { maxVal = dn; maxIdx = di; }
-              }
-              priorityIdx = Object.create(null);
-              if (firstIdx >= 0) priorityIdx[firstIdx] = true;
-              if (lastIdx >= 0) priorityIdx[lastIdx] = true;
-              if (minIdx >= 0) priorityIdx[minIdx] = true;
-              if (maxIdx >= 0) priorityIdx[maxIdx] = true;
-            }
+            var rawPos = String(labels.position || layout.label_position || "outside").toLowerCase();
+            var resolvedPos = rawPos === "inside" ? "inside" :
+              ((rawPos === "outside" || rawPos === "auto" || !rawPos) ? (horizontal ? "right" : "top") : rawPos);
+            var rotateInside = !isLine && !horizontal && (rawPos === "inside" || rawPos === "auto") && slotPx < 38;
             return {
               show: axisLabelsVisible && !isUltraCompact,
-              position: (labels.position || layout.label_position) === "inside" ? "inside" :
-                ((labels.position || layout.label_position) === "outside" ?
-                  (horizontal ? "right" : "top") : ((labels.position || layout.label_position) || "top")),
+              position: resolvedPos,
+              rotate: rotateInside ? 90 : 0,
               color: valueLabelColor,
               fontSize: effLblSize,
               lineHeight: tightHorizLabel ? effLblSize : undefined,
@@ -2550,16 +2954,12 @@
               fontWeight: String(typography.font_style || "Normal").toLowerCase().indexOf("bold") >= 0 ? 700 : 400,
               fontStyle: String(typography.font_style || "Normal").toLowerCase().indexOf("italic") >= 0 ? "italic" : "normal",
               formatter: function (params) {
-                if (priorityIdx && typeof params.dataIndex === "number" && !priorityIdx[params.dataIndex]) {
-                  return "";
-                }
                 var value = Array.isArray(params.value)
                   ? (horizontal ? params.value[0] : params.value[1])
                   : (params.value && typeof params.value === "object" ? params.value.value : params.value);
                 if (value == null) return "";
                 var n = Number(value);
-                if (isFinite(n) && n === 0) return "";
-                if (isLine && isStacked100 && !isSecondaryAxis && isFinite(n)) {
+                if (((isLine && isStacked100 && !isSecondaryAxis) || (isLine && isSecondaryAxis && isPareto)) && isFinite(n)) {
                   return n.toFixed(1).replace(/\.0$/, "") + "%";
                 }
                 return isFinite(n) ? formatLyValue(n, labelNumberFormat) : String(value);
@@ -2567,7 +2967,74 @@
             };
           }()),
           data: data};
+        if (denseSeries) {
+          if (isLine) {
+            seriesSpec.sampling = "lttb";
+          } else {
+            seriesSpec.large = true;
+            seriesSpec.largeThreshold = 2000;
+          }
+          seriesSpec.progressive = 4000;
+          seriesSpec.progressiveThreshold = 3000;
+        }
+        if (isLine && isSecondaryAxis && isPareto && display.pareto_80_line) {
+          seriesSpec.markLine = {
+            silent: true, symbol: "none",
+            lineStyle: {color: "#ef4444", width: 1.5, type: "dashed"},
+            label: {show: true, position: "insideEndTop", formatter: "80%", color: "#ef4444", fontWeight: "bold", fontSize: 10},
+            data: [horizontal ? {xAxis: 80} : {yAxis: 80}]
+          };
+        }
+        if (isLollipop && !isLine) {
+          seriesSpec.barWidth = 3;
+          seriesSpec.barMaxWidth = 4;
+          if (seriesSpec.label) seriesSpec.label.show = false;
+        } else if (!isLine) {
+          seriesSpec.barWidth = null;
+        }
+        return seriesSpec;
       });
+      if (isLollipop) {
+        var lolliDots = [];
+        option.series.forEach(function (sp, si) {
+          if (sp.type !== "bar") return;
+          var dotSize = isCompact ? 10 : 13;
+          var dotData = (sp.data || []).map(function (d, di) {
+            var val = (d && typeof d === "object" && !Array.isArray(d)) ? d.value : d;
+            var col = (d && d.itemStyle && d.itemStyle.color) || swatchColor(di);
+            var catName = (d && d.name) || categories[di];
+            return {
+              name: catName,
+              value: horizontal ? [val, catName] : [catName, val],
+              itemStyle: {color: col, borderColor: autoValueColor === "#111827" ? "#ffffff" : "#1e293b", borderWidth: 1.5}
+            };
+          });
+          lolliDots.push({
+            id: (sp.id || ("bar-" + si)) + "-dots",
+            name: (sp.name || "Value") + " (dots)",
+            type: "scatter",
+            symbol: "circle",
+            symbolSize: dotSize,
+            z: 6,
+            tooltip: {show: false},
+            label: {
+              show: (display.primary_show_value_labels !== undefined ? !!display.primary_show_value_labels : labels.show !== false) && !isUltraCompact,
+              position: horizontal ? "right" : "top",
+              distance: 6,
+              color: valueLabelColor,
+              fontSize: Number(labels.font_size || typography.value_label_size || 11),
+              fontFamily: String(typography.family || "Inter"),
+              formatter: function (params) {
+                var raw = params && params.value;
+                var v = Array.isArray(raw) ? Number(horizontal ? raw[0] : raw[1]) : Number(raw);
+                return (raw != null && isFinite(v)) ? formatLyValue(v, labelNumberFormat) : "";
+              }
+            },
+            data: dotData
+          });
+        });
+        option.series = option.series.concat(lolliDots);
+      }
       if (option.legend) {
         if (categoryLegend) {
           // One row per category, in the axis's legend_order, each swatch the
@@ -2632,10 +3099,10 @@
     [].concat(option.xAxis || []).forEach(function (axis) {
       if (axis && axis.name && !axis.nameLocation) {
         var xRot = Number((axis.axisLabel && axis.axisLabel.rotate) || 0);
-        var rotExtra = xRot >= 45 ? 24 : (xRot >= 30 ? 16 : 0);
+        var rotExtra = xRot >= 45 ? 14 : (xRot >= 30 ? 8 : 0);
         axis.nameLocation = "middle";
-        axis.nameGap = Number(axis.nameGap || (Math.max(28, xAxisTitleSize + 16) + rotExtra));
-        var xPad = Math.min(48, xAxisTitleSize + 18 + rotExtra);
+        axis.nameGap = Number(axis.nameGap || (Math.max(18, xAxisTitleSize + 8) + rotExtra));
+        var xPad = Math.min(22, xAxisTitleSize + 8);
         if (option.grid && typeof option.grid === "object") {
           if (axis.position === "top") {
             if (typeof option.grid.top === "number") option.grid.top += xPad;
@@ -2653,9 +3120,9 @@
         if (axis.nameRotate === undefined || axis.nameRotate === null) {
           axis.nameRotate = isRightY ? -90 : 90;
         }
-        axis.nameGap = Number(axis.nameGap || Math.max(46, yAxisTitleSize + 34));
+        axis.nameGap = Number(axis.nameGap || Math.max(28, yAxisTitleSize + 18));
         if (option.grid && typeof option.grid === "object") {
-          var pad = Math.min(36, yAxisTitleSize + 18);
+          var pad = Math.min(18, yAxisTitleSize + 6);
           if (isRightY) {
             if (typeof option.grid.right === "number") option.grid.right += pad;
           } else if (typeof option.grid.left === "number") {

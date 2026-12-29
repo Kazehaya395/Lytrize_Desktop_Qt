@@ -840,7 +840,10 @@ class CombineDatasetsDialog(QDialog):
                         sheet_name=s.get("sheet_name"),
                         separator=str(s.get("separator") or ""),
                     )
-                    df = load_source_lazy(src).collect()
+                    try:
+                        df = load_source_lazy(src).collect(engine="streaming")
+                    except TypeError:
+                        df = load_source_lazy(src).collect()
                 if df is not None:
                     new_tables[name] = ModelTable(
                         name=name,

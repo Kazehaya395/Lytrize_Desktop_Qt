@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QFormLayout, QLabel, QComboBox, QCheckBox,
@@ -207,6 +207,10 @@ class NoteStylePanel(QWidget):
         super().__init__(parent)
         self._style = dict(style or {})
         self._updating = False
+        self._emit_timer = QTimer(self)
+        self._emit_timer.setSingleShot(True)
+        self._emit_timer.setInterval(100)
+        self._emit_timer.timeout.connect(self._flush_emit)
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -311,7 +315,379 @@ class NoteStylePanel(QWidget):
         return data
 
     def _emit(self, *_args) -> None:
-        """Emit the widget."""
+        """Schedule a debounced note style update so rapid edits do not flood JS patches."""
+        if getattr(self, "_updating", False):
+            return
+        self._emit_timer.start()
+
+    def _flush_emit(self) -> None:
+        """Emit the current note style payload."""
         if getattr(self, "_updating", False):
             return
         self.note_style_changed.emit(self.payload())
+
+
+class BoardChartStylePanel(QWidget):
+    """Per-chart live styling panel on Board Canvas (Background, Border, Text).
+
+    Acts as a live visual override layer directly on the selected chart card,
+    using native color picker swatches matching the rest of the app and syncing
+    overlapping typography and border options bidirectionally with Visual Lab.
+    """
+
+    chart_style_changed = Signal(dict)
+
+    _BG_MODES = (
+        ("Inherit board background", "inherit"),
+        ("Transparent (show canvas)", "transparent"),
+        ("Custom colour", "custom"),
+    )
+    _BD_MODES = (
+        ("Inherit board border", "inherit"),
+        ("No border", "none"),
+        ("Custom border", "custom"),
+    )
+    _FONT_STYLES = ("Auto", "Normal", "Bold", "Italic", "Bold Italic")
+
+    def __init__(self, style: Optional[dict] = None, parent=None) -> None:
+        super().__init__(parent)
+        self._style = dict(style or {})
+        self._updating = False
+        self._emit_timer = QTimer(self)
+        self._emit_timer.setSingleShot(True)
+        self._emit_timer.setInterval(100)
+        self._emit_timer.timeout.connect(self._flush_emit)
+        self._colors: dict[str, str] = {
+            "bg_color": str(self._style.get("bg_color") or ""),
+            "border_color": str(self._style.get("border_color") or ""),
+            "text_color": str(self._style.get("text_color") or ""),
+        }
+        self._swatches: dict[str, tuple[QPushButton, QLabel]] = {}
+        self._build_ui()
+        self._sync_enabled()
+
+    @staticmethod
+    def _swatch_sheet(colour: str) -> str:
+        if not str(colour or "").strip():
+            return ("background: palette(window); border: 1px solid palette(mid); "
+                    "border-radius: 4px;")
+        return (f"background: {colour}; border: 1px solid palette(mid); "
+                "border-radius: 4px;")
+
+    def _make_swatch_row(self, key: str, default_hex: str) -> QWidget:
+        from PySide6.QtWidgets import QHBoxLayout
+        row = QWidget()
+        hl = QHBoxLayout(row)
+        hl.setContentsMargins(0, 0, 0, 0)
+        hl.setSpacing(6)
+
+        cur = self._colors.get(key, "")
+        swatch = QPushButton()
+        swatch.setFixedSize(36, 22)
+        swatch.setCursor(Qt.PointingHandCursor)
+        swatch.setStyleSheet(self._swatch_sheet(cur))
+        swatch.setToolTip("Click to pick a colour")
+
+        lbl = QLabel(cur if cur else "Auto")
+        lbl.setProperty("class", "faint")
+        lbl.setStyleSheet("font-size: 11px; min-width: 60px;")
+
+        btn_auto = QPushButton("Auto")
+        btn_auto.setProperty("kind", "ghost")
+        btn_auto.setMinimumHeight(24)
+        btn_auto.setStyleSheet("padding: 2px 8px; font-size: 11px;")
+        btn_auto.setToolTip("Clear custom colour and inherit default")
+
+        def _pick() -> None:
+            seed = self._colors.get(key) or default_hex
+            picked = QColorDialog.getColor(QColor(seed), self, "Select Colour")
+            if picked.isValid():
+                hx = picked.name()
+                self._colors[key] = hx
+                swatch.setStyleSheet(self._swatch_sheet(hx))
+                lbl.setText(hx)
+                self._emit()
+
+        def _clear() -> None:
+            self._colors[key] = ""
+            swatch.setStyleSheet(self._swatch_sheet(""))
+            lbl.setText("Auto")
+            self._emit()
+
+        swatch.clicked.connect(_pick)
+        btn_auto.clicked.connect(_clear)
+        hl.addWidget(swatch)
+        hl.addWidget(lbl)
+        hl.addWidget(btn_auto)
+        hl.addStretch(1)
+        self._swatches[key] = (swatch, lbl)
+        return row
+
+    def _build_ui(self) -> None:
+        from PySide6.QtWidgets import QHBoxLayout, QSlider
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(4, 4, 4, 4)
+        root.setSpacing(10)
+
+        # -- Background --
+        bg_group = QGroupBox("Background")
+        bg_form = QFormLayout(bg_group)
+        bg_form.setContentsMargins(12, 14, 12, 12)
+
+        self.cb_bg_mode = QComboBox()
+        for label, key in self._BG_MODES:
+            self.cb_bg_mode.addItem(label, key)
+        cur_bg_mode = str(self._style.get("bg_mode") or "inherit").lower()
+        bg_idx = next((i for i, (_, k) in enumerate(self._BG_MODES) if k == cur_bg_mode), 0)
+        self.cb_bg_mode.setCurrentIndex(bg_idx)
+        self.cb_bg_mode.currentIndexChanged.connect(self._on_mode_change)
+        bg_form.addRow("Mode", self.cb_bg_mode)
+
+        self.bg_color_row = self._make_swatch_row("bg_color", "#ffffff")
+        bg_form.addRow("Colour", self.bg_color_row)
+
+        op_wrap = QWidget()
+        op_l = QHBoxLayout(op_wrap)
+        op_l.setContentsMargins(0, 0, 0, 0)
+        op_l.setSpacing(6)
+        self.sl_bg_opacity = QSlider(Qt.Horizontal)
+        self.sl_bg_opacity.setRange(0, 100)
+        self.sp_bg_opacity = QSpinBox()
+        self.sp_bg_opacity.setRange(0, 100)
+        self.sp_bg_opacity.setSuffix(" %")
+        init_op = self._style.get("bg_opacity", 100)
+        try:
+            init_op_int = max(0, min(100, int(100 if init_op is None else init_op)))
+        except (TypeError, ValueError):
+            init_op_int = 100
+        self.sl_bg_opacity.setValue(init_op_int)
+        self.sp_bg_opacity.setValue(init_op_int)
+        self.sl_bg_opacity.valueChanged.connect(self._on_bg_opacity_slider)
+        self.sp_bg_opacity.valueChanged.connect(self._on_bg_opacity_spin)
+        op_l.addWidget(self.sl_bg_opacity, stretch=1)
+        op_l.addWidget(self.sp_bg_opacity)
+        bg_form.addRow("Opacity", op_wrap)
+        root.addWidget(bg_group)
+
+        # -- Border --
+        bd_group = QGroupBox("Border")
+        bd_form = QFormLayout(bd_group)
+        bd_form.setContentsMargins(12, 14, 12, 12)
+
+        self.cb_bd_mode = QComboBox()
+        for label, key in self._BD_MODES:
+            self.cb_bd_mode.addItem(label, key)
+        cur_bd_mode = str(self._style.get("border_mode") or "inherit").lower()
+        bd_idx = next((i for i, (_, k) in enumerate(self._BD_MODES) if k == cur_bd_mode), 0)
+        self.cb_bd_mode.setCurrentIndex(bd_idx)
+        self.cb_bd_mode.currentIndexChanged.connect(self._on_mode_change)
+        bd_form.addRow("Mode", self.cb_bd_mode)
+
+        self.bd_color_row = self._make_swatch_row("border_color", "#cbd5e1")
+        bd_form.addRow("Colour", self.bd_color_row)
+
+        self.sp_bd_width = QSpinBox()
+        self.sp_bd_width.setRange(0, 8)
+        self.sp_bd_width.setSuffix(" px")
+        try:
+            init_bw = max(0, min(8, int(self._style.get("border_width", 1))))
+        except (TypeError, ValueError):
+            init_bw = 1
+        self.sp_bd_width.setValue(init_bw)
+        self.sp_bd_width.valueChanged.connect(self._emit)
+        bd_form.addRow("Width", self.sp_bd_width)
+
+        self.sp_radius = QSpinBox()
+        self.sp_radius.setRange(-1, 48)
+        self.sp_radius.setSpecialValueText("Auto")
+        self.sp_radius.setSuffix(" px")
+        raw_rad = self._style.get("radius", None)
+        if raw_rad not in (None, ""):
+            try:
+                self.sp_radius.setValue(max(0, min(48, int(float(raw_rad)))))
+            except (TypeError, ValueError):
+                self.sp_radius.setValue(-1)
+        else:
+            self.sp_radius.setValue(-1)
+        self.sp_radius.valueChanged.connect(self._emit)
+        bd_form.addRow("Corner radius", self.sp_radius)
+
+        self.chk_plot_border = QCheckBox("Show plot frame border (Visual Lab)")
+        self.chk_plot_border.setChecked(bool(self._style.get("show_border", False)))
+        self.chk_plot_border.toggled.connect(self._emit)
+        bd_form.addRow(self.chk_plot_border)
+        root.addWidget(bd_group)
+
+        # -- Text & Typography --
+        txt_group = QGroupBox("Text && Typography")
+        txt_form = QFormLayout(txt_group)
+        txt_form.setContentsMargins(12, 14, 12, 12)
+
+        self.txt_color_row = self._make_swatch_row("text_color", "#0f172a")
+        txt_form.addRow("Text colour", self.txt_color_row)
+
+        self.cb_font = QComboBox()
+        self.cb_font.addItem("Auto (Inherit)", "")
+        for fam in FONT_FAMILIES:
+            self.cb_font.addItem(fam, fam)
+        cur_font = str(self._style.get("font_family") or "").strip()
+        if cur_font:
+            idx_f = self.cb_font.findData(cur_font)
+            if idx_f < 0:
+                self.cb_font.addItem(cur_font, cur_font)
+                idx_f = self.cb_font.count() - 1
+            self.cb_font.setCurrentIndex(idx_f)
+        self.cb_font.currentIndexChanged.connect(self._emit)
+        txt_form.addRow("Font", self.cb_font)
+
+        self.cb_font_style = QComboBox()
+        self.cb_font_style.addItems(list(self._FONT_STYLES))
+        cur_fstyle = str(self._style.get("font_style") or "Auto")
+        fs_idx = self.cb_font_style.findText(cur_fstyle, Qt.MatchFixedString)
+        self.cb_font_style.setCurrentIndex(fs_idx if fs_idx >= 0 else 0)
+        self.cb_font_style.currentIndexChanged.connect(self._emit)
+        txt_form.addRow("Style", self.cb_font_style)
+
+        self.sp_font_size = QSpinBox()
+        self.sp_font_size.setRange(0, 36)
+        self.sp_font_size.setSpecialValueText("Auto")
+        self.sp_font_size.setSuffix(" px")
+        try:
+            self.sp_font_size.setValue(int(self._style.get("font_size") or 0))
+        except (TypeError, ValueError):
+            self.sp_font_size.setValue(0)
+        self.sp_font_size.valueChanged.connect(self._emit)
+        txt_form.addRow("Axis / body size", self.sp_font_size)
+
+        self.sp_title_size = QSpinBox()
+        self.sp_title_size.setRange(0, 48)
+        self.sp_title_size.setSpecialValueText("Auto")
+        self.sp_title_size.setSuffix(" px")
+        try:
+            self.sp_title_size.setValue(int(self._style.get("title_size") or 0))
+        except (TypeError, ValueError):
+            self.sp_title_size.setValue(0)
+        self.sp_title_size.valueChanged.connect(self._emit)
+        txt_form.addRow("Title size", self.sp_title_size)
+        root.addWidget(txt_group)
+
+        btn_reset = QPushButton("Reset to board && Visual Lab defaults")
+        btn_reset.setProperty("kind", "ghost")
+        btn_reset.clicked.connect(self._on_reset)
+        root.addWidget(btn_reset)
+
+    def _on_bg_opacity_slider(self, value: int) -> None:
+        if self._updating:
+            return
+        self._updating = True
+        try:
+            self.sp_bg_opacity.setValue(int(value))
+        finally:
+            self._updating = False
+        self._emit()
+
+    def _on_bg_opacity_spin(self, value: int) -> None:
+        if self._updating:
+            return
+        self._updating = True
+        try:
+            self.sl_bg_opacity.setValue(int(value))
+        finally:
+            self._updating = False
+        self._emit()
+
+    def _bg_mode(self) -> str:
+        return str(self.cb_bg_mode.currentData() or "inherit")
+
+    def _bd_mode(self) -> str:
+        return str(self.cb_bd_mode.currentData() or "inherit")
+
+    def _sync_enabled(self) -> None:
+        bg_custom = self._bg_mode() == "custom"
+        self.bg_color_row.setEnabled(bg_custom)
+        self.sl_bg_opacity.setEnabled(bg_custom)
+        self.sp_bg_opacity.setEnabled(bg_custom)
+
+        bd_custom = self._bd_mode() == "custom"
+        self.bd_color_row.setEnabled(bd_custom)
+        self.sp_bd_width.setEnabled(bd_custom)
+
+    def _on_mode_change(self, *_args) -> None:
+        if self._bg_mode() == "custom" and not self._colors.get("bg_color"):
+            self._colors["bg_color"] = "#ffffff"
+            sw, lbl = self._swatches["bg_color"]
+            sw.setStyleSheet(self._swatch_sheet("#ffffff"))
+            lbl.setText("#ffffff")
+        if self._bd_mode() == "custom" and not self._colors.get("border_color"):
+            self._colors["border_color"] = "#cbd5e1"
+            sw, lbl = self._swatches["border_color"]
+            sw.setStyleSheet(self._swatch_sheet("#cbd5e1"))
+            lbl.setText("#cbd5e1")
+        self._sync_enabled()
+        self._emit()
+
+    def _on_reset(self) -> None:
+        self._updating = True
+        try:
+            self.cb_bg_mode.setCurrentIndex(0)
+            self.cb_bd_mode.setCurrentIndex(0)
+            self.sl_bg_opacity.setValue(100)
+            self.sp_bg_opacity.setValue(100)
+            self.sp_bd_width.setValue(1)
+            self.sp_radius.setValue(-1)
+            self.chk_plot_border.setChecked(False)
+            self.cb_font.setCurrentIndex(0)
+            self.cb_font_style.setCurrentIndex(0)
+            self.sp_font_size.setValue(0)
+            self.sp_title_size.setValue(0)
+            for k, (sw, lbl) in self._swatches.items():
+                self._colors[k] = ""
+                sw.setStyleSheet(self._swatch_sheet(""))
+                lbl.setText("Auto")
+        finally:
+            self._updating = False
+        self._sync_enabled()
+        self._emit()
+
+    def payload(self) -> dict:
+        data: dict = {
+            "bg_mode": self._bg_mode(),
+            "border_mode": self._bd_mode(),
+            "show_border": bool(self.chk_plot_border.isChecked()),
+        }
+        if data["bg_mode"] == "custom":
+            if self._colors.get("bg_color"):
+                data["bg_color"] = self._colors["bg_color"]
+            data["bg_opacity"] = int(self.sp_bg_opacity.value())
+        if data["border_mode"] == "custom":
+            if self._colors.get("border_color"):
+                data["border_color"] = self._colors["border_color"]
+            data["border_width"] = int(self.sp_bd_width.value())
+        if self.sp_radius.value() >= 0:
+            data["radius"] = int(self.sp_radius.value())
+        if self._colors.get("text_color"):
+            data["text_color"] = self._colors["text_color"]
+        fam = str(self.cb_font.currentData() or "").strip()
+        if fam:
+            data["font_family"] = fam
+        fstyle = str(self.cb_font_style.currentText() or "Auto")
+        if fstyle and fstyle != "Auto":
+            data["font_style"] = fstyle
+        if self.sp_font_size.value() > 0:
+            data["font_size"] = int(self.sp_font_size.value())
+        if self.sp_title_size.value() > 0:
+            data["title_size"] = int(self.sp_title_size.value())
+        return data
+
+    def _emit(self, *_args) -> None:
+        """Schedule a debounced chart style update so rapid slider drags coalesce."""
+        if getattr(self, "_updating", False):
+            return
+        self._emit_timer.start()
+
+    def _flush_emit(self) -> None:
+        """Emit the current chart style payload."""
+        if getattr(self, "_updating", False):
+            return
+        self.chart_style_changed.emit(self.payload())

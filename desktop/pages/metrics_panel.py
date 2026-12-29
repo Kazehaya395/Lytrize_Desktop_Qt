@@ -4,7 +4,7 @@ Mounted inside Data Studio alongside Column Manager so users can define,
 validate, preview, and manage relationship-aware, filter-context-aware
 Metrics (e.g. ``DIVIDE(SUM(Exited), COUNT_ROWS())``,
 ``CALCULATE(SUM(Sales.Revenue), Region == "North")``, or
-``YTD([Overall Sale], Calendar.Date)``) without writing DAX or modifying
+``YTD([Overall Sale], Calendar.Date)``) using LyCalc Measure syntax without modifying
 raw table rows.
 """
 from __future__ import annotations
@@ -16,7 +16,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -118,12 +118,19 @@ _INSERT_FUNCTIONS: List[str] = [
     "MIN()",
     "MAX()",
     "MEDIAN()",
+    "IF(, , )",
     "DIVIDE(, )",
+    "COALESCE(, 0)",
+    "IFERROR(, 0)",
+    "ABS()",
+    "ROUND(, 2)",
     "SUM_IF(, )",
     "AVG_IF(, )",
     "COUNT_IF()",
     "SUMX(, )",
     "AVERAGEX(, )",
+    "MINX(, )",
+    "MAXX(, )",
     "CALCULATE(, )",
     "FILTER(, )",
     "ALL()",
@@ -134,24 +141,23 @@ _INSERT_FUNCTIONS: List[str] = [
     "QTD(, )",
     "MTD(, )",
     "PREVIOUS_YEAR(, )",
+    "PREVIOUS_QUARTER(, )",
     "PREVIOUS_MONTH(, )",
+    "MOVING_AVG(, , 7)",
+    "MOVING_SUM(, , 7)",
     "ROLLING_AVG(, , 30)",
     "ROLLING_SUM(, , 30)",
     "RELATED()",
     "DISTINCTCOUNT()",
     "COUNTROWS()",
-    "IF(, , )",
-    "COALESCE(, 0)",
-    "ROUND(, 2)",
-    "ABS()",
 ]
 
 
 class _MetricPreviewWorker(QThread):
     """Evaluate a compiled metric scalar and optional top-10 breakdown off the Qt UI thread."""
 
-    finished_ok = Signal(int, object, object)   # seq, scalar_val, breakdown_rows [(dim_val, metric_val), ...]
-    finished_err = Signal(int, str)             # seq, error_msg
+    finished_ok = Signal(int, object, object, str)  # seq, scalar_val, breakdown_rows, breakdown_err
+    finished_err = Signal(int, str)                 # seq, error_msg
 
     def __init__(
         self,
@@ -173,6 +179,7 @@ class _MetricPreviewWorker(QThread):
         try:
             val = evaluate_metric_scalar(self._source, self._formula, catalog=self._catalog)
             rows: List[tuple[Any, Any]] = []
+            breakdown_err = ""
             if self._breakdown_dim:
                 try:
                     q = AnalyticalQuery(
@@ -188,9 +195,10 @@ class _MetricPreviewWorker(QThread):
                         c0, c1 = df_res.columns[0], df_res.columns[1]
                         for r in df_res.select([c0, c1]).iter_rows():
                             rows.append((r[0], r[1]))
-                except Exception:
+                except Exception as bd_exc:
                     rows = []
-            self.finished_ok.emit(self._seq, val, rows)
+                    breakdown_err = str(bd_exc)
+            self.finished_ok.emit(self._seq, val, rows, breakdown_err)
         except Exception as exc:
             self.finished_err.emit(self._seq, str(exc))
 
@@ -628,24 +636,47 @@ class MetricsPanel(QWidget):
 
         self._txt_formula = QPlainTextEdit()
         self._txt_formula.setPlaceholderText(
-            "Type or press Ctrl+Space for column, function, and [Metric] suggestions\n"
-            "e.g. DIVIDE(SUM(Exited), COUNT_ROWS())   (choose Format: Percent (%) — no * 100 needed)\n"
-            "or   CALCULATE(SUM(Sales.Revenue), Region == \"North\")"
+            "LyCalc · Measure  |  Type or press Ctrl+Space for columns, functions, and [Metrics]\n"
+            'e.g. CALCULATE(SUM(Sales.Revenue), Region = "North")\n'
+            "or   DIVIDE(SUM(Exited), COUNT_ROWS())  (use Format: Percent (%) without * 100)"
         )
         self._txt_formula.setMinimumHeight(64)
-        self._txt_formula.setMaximumHeight(96)
+        self._txt_formula.setMaximumHeight(110)
         self._formula_completer = (
             SchemaCodeCompleter(
                 self._txt_formula,
                 self._provide_formula_completions,
                 mode="formula",
+                signature_docs=METRIC_FUNCTION_DOCS,
+                engine_label="LyCalc · Measure",
                 parent=self._txt_formula,
             )
             if SchemaCodeCompleter is not None
             else None
         )
         f_lay.addWidget(self._txt_formula)
-        self._mode_tabs.addTab(formula_tab, "ƒx Formula Editor")
+
+        live_row = QHBoxLayout()
+        live_row.setSpacing(6)
+        lbl_m_badge = QLabel("LyCalc · Measure")
+        lbl_m_badge.setStyleSheet(
+            "font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 9px; "
+            "background: rgba(99, 102, 241, 0.14); color: #4f46e5;"
+        )
+        self._lbl_live_syntax = QLabel("Type a measure formula or press Ctrl+Space")
+        self._lbl_live_syntax.setWordWrap(True)
+        self._lbl_live_syntax.setStyleSheet("font-size: 11px; color: palette(dark);")
+        live_row.addWidget(lbl_m_badge)
+        live_row.addWidget(self._lbl_live_syntax, 1)
+        f_lay.addLayout(live_row)
+
+        self._live_syntax_timer = QTimer(self)
+        self._live_syntax_timer.setSingleShot(True)
+        self._live_syntax_timer.setInterval(240)
+        self._live_syntax_timer.timeout.connect(self._validate_live_metric_syntax)
+        self._txt_formula.textChanged.connect(self._live_syntax_timer.start)
+
+        self._mode_tabs.addTab(formula_tab, "ƒx LyCalc Editor")
 
         right_lay.addWidget(self._mode_tabs)
 
@@ -697,6 +728,14 @@ class MetricsPanel(QWidget):
         self._le_suffix.setPlaceholderText("Suffix (e.g. %)")
         self._le_suffix.setMaximumWidth(80)
 
+        self._cb_polarity = QComboBox()
+        for code, lbl in (
+            ("higher_better", "Higher is better"),
+            ("lower_better", "Lower is better"),
+            ("neutral", "Neutral"),
+        ):
+            self._cb_polarity.addItem(lbl, code)
+
         fmt_row.addWidget(QLabel("Format:"))
         fmt_row.addWidget(self._cb_fmt)
         fmt_row.addWidget(QLabel("Unit:"))
@@ -705,6 +744,8 @@ class MetricsPanel(QWidget):
         fmt_row.addWidget(self._sp_decimals)
         fmt_row.addWidget(self._le_prefix)
         fmt_row.addWidget(self._le_suffix)
+        fmt_row.addWidget(QLabel("Polarity:"))
+        fmt_row.addWidget(self._cb_polarity)
         right_lay.addWidget(fmt_box)
         right_lay.addStretch(1)
         self._right_scroll = QScrollArea()
@@ -712,12 +753,14 @@ class MetricsPanel(QWidget):
         self._right_scroll.setFrameShape(QFrame.NoFrame)
         self._right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self._right_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        self._right_scroll.setMinimumHeight(140)
+        self._right_scroll.setMinimumHeight(90)
         self._right_scroll.setWidget(right)
         right_splitter.addWidget(self._right_scroll)
+        self._right_splitter = right_splitter
 
-        # Bottom pane of vertical splitter: actions + status + spacious live preview table
+        # Bottom pane of vertical splitter: actions + status + freely resizable live preview table
         preview_pane = QWidget()
+        preview_pane.setMinimumHeight(42)
         preview_lay = QVBoxLayout(preview_pane)
         preview_lay.setContentsMargins(6, 4, 0, 0)
         preview_lay.setSpacing(6)
@@ -730,8 +773,13 @@ class MetricsPanel(QWidget):
         self._btn_save = QPushButton("Save Metric")
         self._btn_save.setProperty("kind", "primary")
         self._btn_save.clicked.connect(self._on_save)
+        self._btn_clear_preview = QPushButton("Clear Preview")
+        self._btn_clear_preview.setToolTip("Hide the preview table and expand the editor area above.")
+        self._btn_clear_preview.setVisible(False)
+        self._btn_clear_preview.clicked.connect(self._on_clear_preview)
         action_row.addWidget(self._btn_preview)
         action_row.addWidget(self._btn_save)
+        action_row.addWidget(self._btn_clear_preview)
         action_row.addStretch(1)
         lbl_bd = QLabel("Preview by:")
         lbl_bd.setProperty("class", "muted")
@@ -759,15 +807,17 @@ class MetricsPanel(QWidget):
         self._tbl_preview.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self._tbl_preview.setSelectionBehavior(QAbstractItemView.SelectRows)
         self._tbl_preview.setAlternatingRowColors(True)
-        self._tbl_preview.setMinimumHeight(140)
-        self._tbl_preview.setMaximumHeight(360)
+        self._tbl_preview.setMinimumHeight(0)
+        self._tbl_preview.setMaximumHeight(16777215)
         self._tbl_preview.setVisible(False)
         preview_lay.addWidget(self._tbl_preview, 1)
 
         right_splitter.addWidget(preview_pane)
-        right_splitter.setStretchFactor(0, 0)
+        right_splitter.setChildrenCollapsible(True)
+        right_splitter.setHandleWidth(7)
+        right_splitter.setStretchFactor(0, 3)
         right_splitter.setStretchFactor(1, 1)
-        right_splitter.setSizes([340, 220])
+        right_splitter.setSizes([380, 120])
         splitter.addWidget(right_splitter)
         splitter.setStretchFactor(0, 1)
         splitter.setStretchFactor(1, 2)
@@ -782,6 +832,7 @@ class MetricsPanel(QWidget):
             self._sp_decimals.valueChanged,
             self._le_prefix.textChanged,
             self._le_suffix.textChanged,
+            self._cb_polarity.currentIndexChanged,
         ):
             _sig.connect(self._mark_dirty)
         self._sync_guided_fields()
@@ -930,6 +981,27 @@ class MetricsPanel(QWidget):
                 normal.append(item)
         return normal + index_like
 
+    def _validate_live_metric_syntax(self) -> None:
+        """Show live LyCalc · Measure syntax status as the user types."""
+        lbl = getattr(self, "_lbl_live_syntax", None)
+        if lbl is None:
+            return
+        raw = self._txt_formula.toPlainText().strip()
+        if not raw:
+            lbl.setText("Type a measure formula or press Ctrl+Space")
+            lbl.setStyleSheet("font-size: 11px; color: palette(dark);")
+            return
+        try:
+            from services.metric_engine import _Parser, _tokenize
+
+            _Parser(_tokenize(raw)).parse()
+            lbl.setText("Valid LyCalc · Measure syntax")
+            lbl.setStyleSheet("font-size: 11px; font-weight: 600; color: #059669;")
+        except Exception as exc:
+            msg = str(exc).splitlines()[0]
+            lbl.setText(msg)
+            lbl.setStyleSheet("font-size: 11px; color: #dc2626;")
+
     def _provide_formula_completions(self, text_before_cursor: str):
         """Return live schema-aware suggestions for the fx Formula Editor."""
         catalog = getattr(self.bridge, "semantic_catalog", None)
@@ -938,12 +1010,86 @@ class MetricsPanel(QWidget):
             (fn, METRIC_FUNCTION_DOCS.get(fn.split("(", 1)[0].strip().upper(), ""))
             for fn in _INSERT_FUNCTIONS
         ]
+        col_values, bool_cols = self._formula_value_catalog()
         return suggest_formula_completions(
             text_before_cursor,
             columns=getattr(self, "_typed_columns", ()),
             metrics=metric_names,
             functions=fn_docs,
+            column_values=col_values,
+            bool_columns=bool_cols,
         )
+
+    def _formula_value_catalog(self) -> tuple[Dict[str, List[str]], List[str]]:
+        """Lazily cache top distinct string values and boolean column names for formula auto-fill."""
+        source = getattr(self.bridge, "data_model", None) or getattr(self.bridge, "df", None)
+        if source is None:
+            return {}, []
+        frames: List[tuple[str, Any]] = []
+        if hasattr(source, "tables") and isinstance(getattr(source, "tables", None), dict):
+            for tname, meta in source.tables.items():
+                tdf = getattr(meta, "df", None)
+                if tdf is not None and hasattr(tdf, "columns"):
+                    frames.append((str(tname), tdf))
+        elif hasattr(source, "columns"):
+            frames.append(("", source))
+        if not frames:
+            return {}, []
+        cache_key = tuple((tn, id(f), getattr(f, "height", 0), tuple(f.columns)) for tn, f in frames)
+        cached = getattr(self, "_formula_val_cache", None)
+        if cached is not None and cached[0] == cache_key:
+            return cached[1], cached[2]
+        try:
+            import polars as pl
+        except Exception:
+            pl = None  # type: ignore[assignment]
+        col_values: Dict[str, List[str]] = {}
+        bool_cols: List[str] = []
+        for tname, f in frames:
+            sample = f.head(50_000) if getattr(f, "height", 0) > 50_000 else f
+            schema = getattr(f, "schema", {}) or {}
+            for c in f.columns:
+                dt = schema.get(c)
+                dt_low = str(dt).lower() if dt is not None else ""
+                is_bool = (pl is not None and dt == pl.Boolean) or dt_low == "boolean"
+                is_str = (
+                    (pl is not None and dt in (pl.String, pl.Categorical, pl.Enum))
+                    or any(k in dt_low for k in ("str", "utf8", "cat", "enum"))
+                )
+                if is_bool:
+                    bool_cols.append(c)
+                    if tname:
+                        bool_cols.append(f"{tname}.{c}")
+                elif is_str:
+                    try:
+                        col_s = sample.get_column(c).drop_nulls()
+                        if pl is not None:
+                            col_s = col_s.cast(pl.String)
+                        vals = col_s.unique(maintain_order=False).head(100).to_list()
+                        clean = sorted(str(v) for v in vals if str(v))
+                        if clean:
+                            col_values.setdefault(c, clean)
+                            if tname:
+                                col_values[f"{tname}.{c}"] = clean
+                    except Exception:
+                        pass
+        self._formula_val_cache = (cache_key, col_values, bool_cols)
+        return col_values, bool_cols
+
+    def _on_clear_preview(self) -> None:
+        """Hide the preview table and reclaim vertical space for the editor above."""
+        if hasattr(self, "_tbl_preview"):
+            self._tbl_preview.setRowCount(0)
+            self._tbl_preview.setVisible(False)
+        if hasattr(self, "_btn_clear_preview"):
+            self._btn_clear_preview.setVisible(False)
+        self._lbl_preview.setText(
+            "Preview cleared. Click Validate & Preview when ready."
+        )
+        sp = getattr(self, "_right_splitter", None)
+        if sp is not None:
+            total = sum(sp.sizes()) or 500
+            sp.setSizes([max(260, total - 84), 84])
 
     def _collect_columns(self) -> List[tuple[str, str]]:
         """Collect ``(display_label, formula_token)`` pairs from active model or df."""
@@ -1331,6 +1477,8 @@ class MetricsPanel(QWidget):
             self._sp_decimals.setValue(-1)
             self._le_prefix.clear()
             self._le_suffix.clear()
+            if hasattr(self, "_cb_polarity"):
+                self._cb_polarity.setCurrentIndex(0)
             self._lbl_preview.setText("Ready to create a new metric.")
             if hasattr(self, "_tbl_preview"):
                 self._tbl_preview.setVisible(False)
@@ -1367,6 +1515,10 @@ class MetricsPanel(QWidget):
             self._sp_decimals.setValue(-1 if raw_dec == "auto" else int(raw_dec))
             self._le_prefix.setText(m.prefix)
             self._le_suffix.setText(m.suffix)
+            if hasattr(self, "_cb_polarity"):
+                pol = m.normalized_polarity() if hasattr(m, "normalized_polarity") else getattr(m, "polarity", "higher_better")
+                p_idx = self._cb_polarity.findData(pol)
+                self._cb_polarity.setCurrentIndex(p_idx if p_idx >= 0 else 0)
             self._cb_ins_col.setCurrentIndex(0)
             self._cb_ins_metric.setCurrentIndex(0)
             self._cb_ins_fn.setCurrentIndex(0)
@@ -1385,8 +1537,17 @@ class MetricsPanel(QWidget):
         m = catalog.get_metric(mid) if catalog is not None else None
         if m is None:
             return
+        existing_names = {
+            (x.name or "").strip().lower() for x in catalog.list_metrics()
+        }
+        base_copy = f"{m.name} (Copy)"
+        cand_name = base_copy
+        copy_n = 2
+        while cand_name.lower() in existing_names:
+            cand_name = f"{m.name} (Copy {copy_n})"
+            copy_n += 1
         clone = MetricSpec(
-            name=f"{m.name} (Copy)",
+            name=cand_name,
             formula=m.formula,
             description=m.description,
             number_format=m.number_format,
@@ -1396,6 +1557,7 @@ class MetricsPanel(QWidget):
             suffix=m.suffix,
             grain_table=m.grain_table,
             folder=m.folder,
+            polarity=m.normalized_polarity() if hasattr(m, "normalized_polarity") else getattr(m, "polarity", "higher_better"),
         )
         catalog.add_metric(clone)
         self._editing_id = clone.id
@@ -1518,6 +1680,7 @@ class MetricsPanel(QWidget):
             "unit": str(self._cb_unit.currentData() or "auto"),
             "prefix": self._le_prefix.text(),
             "suffix": self._le_suffix.text(),
+            "polarity": str(self._cb_polarity.currentData() or "higher_better") if hasattr(self, "_cb_polarity") else "higher_better",
         }
         if self._editing_id:
             kwargs["id"] = self._editing_id
@@ -1624,7 +1787,13 @@ class MetricsPanel(QWidget):
         worker.start()
         return draft
 
-    def _on_preview_worker_ok(self, seq: int, val: Any, breakdown_rows: Any = None) -> None:
+    def _on_preview_worker_ok(
+        self,
+        seq: int,
+        val: Any,
+        breakdown_rows: Any = None,
+        breakdown_err: str = "",
+    ) -> None:
         meta = self._preview_meta.pop(seq, None)
         if seq != self._preview_seq or meta is None:
             return
@@ -1642,8 +1811,9 @@ class MetricsPanel(QWidget):
 
         self._last_preview_ok = (draft.formula, val)
         formatted = _fmt(val)
+        bd_note = f" · ⚠️ Breakdown unavailable: {breakdown_err}" if breakdown_err else ""
         self._lbl_preview.setText(
-            f"✅ Valid · Overall Preview: <b>{formatted}</b> · Grain: {grain_str}{deps_str}"
+            f"✅ Valid · Overall Preview: <b>{formatted}</b> · Grain: {grain_str}{deps_str}{bd_note}"
         )
         if hasattr(self, "_tbl_preview"):
             dim_label = (
@@ -1682,6 +1852,8 @@ class MetricsPanel(QWidget):
                 self._tbl_preview.setItem(0, 0, it_k)
                 self._tbl_preview.setItem(0, 1, it_v)
             self._tbl_preview.setVisible(True)
+            if hasattr(self, "_btn_clear_preview"):
+                self._btn_clear_preview.setVisible(True)
 
     def _on_preview_worker_err(self, seq: int, err: str) -> None:
         self._preview_meta.pop(seq, None)
@@ -1691,6 +1863,8 @@ class MetricsPanel(QWidget):
         self._lbl_preview.setText(f"⚠️ Valid syntax, evaluation error: {err}")
         if hasattr(self, "_tbl_preview"):
             self._tbl_preview.setVisible(False)
+        if hasattr(self, "_btn_clear_preview"):
+            self._btn_clear_preview.setVisible(False)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._detach_preview_worker()
@@ -1753,8 +1927,8 @@ class MetricsPanel(QWidget):
                     self._lbl_preview.setText(f"⚠️ Valid syntax, evaluation error: {exc}")
                     return
             else:
-                # Large dataset without cached preview: avoid blocking the UI thread on Save.
-                self._schedule_preview()
+                # Large dataset without cached preview: run async preview without blocking the UI thread on Save.
+                self._on_preview()
         saved = catalog.add_metric(draft)
         self._editing_id = saved.id
         self._is_dirty = False

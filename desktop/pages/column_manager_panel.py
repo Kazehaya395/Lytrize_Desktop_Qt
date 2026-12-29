@@ -17,7 +17,7 @@ import re
 from typing import Any, Optional
 
 import polars as pl
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
@@ -713,9 +713,34 @@ class ColumnManagerPanel(QWidget):
             form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
 
             self.txt_formula = QLineEdit()
-            self.txt_formula.setPlaceholderText("e.g. IF(`Sales` > 100, UPPER(LEFT(`City`, 3)), \"Other\")")
+            self.txt_formula.setPlaceholderText(
+                'LyCalc · Row  |  e.g. IF(`city` = "Amsterdam", "NL", "Other")  ·  Ctrl+Space'
+            )
             _flex_field(self.txt_formula, 180, 480)
-            form.addRow("Formula", self.txt_formula)
+            self._attach_formula_completer(self.txt_formula, all_cols)
+            form.addRow("LyCalc", self.txt_formula)
+
+            status_row = QHBoxLayout()
+            status_row.setSpacing(6)
+            lbl_badge = QLabel("LyCalc · Row")
+            lbl_badge.setStyleSheet(
+                "font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 9px; "
+                "background: rgba(99, 102, 241, 0.14); color: #4f46e5;"
+            )
+            self.lbl_formula_status = QLabel("Type a column, function, or press Ctrl+Space")
+            self.lbl_formula_status.setWordWrap(True)
+            self.lbl_formula_status.setStyleSheet("font-size: 11px; color: palette(dark);")
+            status_row.addWidget(lbl_badge)
+            status_row.addWidget(self.lbl_formula_status, 1)
+            form.addRow("", status_row)
+
+            self._formula_val_timer = QTimer(self.txt_formula)
+            self._formula_val_timer.setSingleShot(True)
+            self._formula_val_timer.setInterval(240)
+            self._formula_val_timer.timeout.connect(
+                lambda cols=list(all_cols): self._validate_live_formula(cols)
+            )
+            self.txt_formula.textChanged.connect(lambda _t: self._formula_val_timer.start())
 
             self.cmb_formula_col = QComboBox()
             self.cmb_formula_col.addItems(all_cols)
@@ -1046,6 +1071,7 @@ class ColumnManagerPanel(QWidget):
         self.txt_else_formula = QLineEdit()
         self.txt_else_formula.setPlaceholderText("Formula, e.g. `Balance` * 0.20")
         self.txt_else_formula.setVisible(False)
+        self._attach_formula_completer(self.txt_else_formula, all_cols)
         self.cmb_else_kind.currentTextChanged.connect(self._sync_else_widgets)
         else_row = QHBoxLayout()
         else_row.addWidget(self.cmb_else_kind)
@@ -1173,6 +1199,7 @@ class ColumnManagerPanel(QWidget):
         then_formula = QLineEdit()
         then_formula.setPlaceholderText("Formula, e.g. `Balance` * 0.10")
         then_formula.setVisible(False)
+        self._attach_formula_completer(then_formula, all_cols)
 
         then_formula_bar = QWidget()
         tf_bar_l = QHBoxLayout(then_formula_bar)
@@ -2354,6 +2381,108 @@ class ColumnManagerPanel(QWidget):
         self._worker.progress.connect(self.progress.setValue)
         self._worker.start()
 
+    def _formula_value_catalog(self) -> tuple[dict[str, list[str]], list[str]]:
+        """Lazily cache top distinct string values and boolean column names for autocomplete."""
+        df = getattr(self, "_df", None)
+        if df is None:
+            return {}, []
+        cache_key = (id(df), df.height, tuple(df.columns))
+        cached = getattr(self, "_formula_val_cache", None)
+        if cached is not None and cached[0] == cache_key:
+            return cached[1], cached[2]
+        col_values: dict[str, list[str]] = {}
+        bool_cols: list[str] = []
+        sample_df = df.head(50_000) if df.height > 50_000 else df
+        for c in df.columns:
+            dt = df.schema.get(c)
+            if dt == pl.Boolean:
+                bool_cols.append(c)
+            elif dt in (pl.String, pl.Categorical, pl.Enum) or "str" in str(dt).lower() or "utf8" in str(dt).lower():
+                try:
+                    vals = (
+                        sample_df.get_column(c)
+                        .drop_nulls()
+                        .cast(pl.String)
+                        .unique(maintain_order=False)
+                        .head(100)
+                        .to_list()
+                    )
+                    col_values[c] = sorted(str(v) for v in vals if str(v))
+                except Exception:
+                    pass
+        self._formula_val_cache = (cache_key, col_values, bool_cols)
+        return col_values, bool_cols
+
+    def _attach_formula_completer(self, line_edit: QLineEdit, all_cols: list[str]) -> None:
+        """Attach IDE-style SchemaCodeCompleter (columns, functions, string & bool values) to a formula field."""
+        try:
+            from desktop.widgets.code_completer import SchemaCodeCompleter, suggest_formula_completions
+
+            if SchemaCodeCompleter is None:
+                return
+            df = getattr(self, "_df", None)
+            col_entries = []
+            for c in all_cols:
+                kind = "other"
+                if df is not None and c in df.columns:
+                    dt = df.schema.get(c)
+                    if dt == pl.Boolean:
+                        kind = "bool"
+                    elif dt is not None and dt.is_numeric():
+                        kind = "num"
+                    elif dt is not None and dt.is_temporal():
+                        kind = "date"
+                    else:
+                        kind = "text"
+                tok = f"`{c}`"
+                col_entries.append((c, tok, kind))
+            fn_entries = [
+                (f"{fn}()", desc) for fn, desc in ALLOWED_FORMULA_FUNCTIONS.items()
+            ]
+
+            def _provider(text_before: str):
+                col_values, bool_cols = self._formula_value_catalog()
+                return suggest_formula_completions(
+                    text_before,
+                    columns=col_entries,
+                    metrics=(),
+                    functions=fn_entries,
+                    column_values=col_values,
+                    bool_columns=bool_cols,
+                )
+
+            completer = SchemaCodeCompleter(
+                line_edit,
+                _provider,
+                mode="formula",
+                signature_docs=ALLOWED_FORMULA_FUNCTIONS,
+                engine_label="LyCalc · Row",
+                parent=line_edit,
+            )
+            line_edit._schema_completer = completer
+        except Exception as exc:
+            log.warning("Failed to attach LyCalc formula completer: %s", exc)
+
+    def _validate_live_formula(self, all_cols: list[str]) -> None:
+        """Show live LyCalc · Row syntax validation feedback as the user types."""
+        lbl = getattr(self, "lbl_formula_status", None)
+        txt = getattr(self, "txt_formula", None)
+        if lbl is None or txt is None:
+            return
+        raw = txt.text().strip()
+        if not raw:
+            lbl.setText("Type a column, function, or press Ctrl+Space")
+            lbl.setStyleSheet("font-size: 11px; color: palette(dark);")
+            return
+        try:
+            formula_to_node(raw, all_cols)
+            lbl.setText("Valid LyCalc · Row expression")
+            lbl.setStyleSheet("font-size: 11px; font-weight: 600; color: #059669;")
+        except Exception as exc:
+            msg = str(exc).splitlines()[0]
+            lbl.setText(msg)
+            lbl.setStyleSheet("font-size: 11px; color: #dc2626;")
+
     def _on_rename_finished(self, new_df: pl.DataFrame) -> None:
         """Handle successful rename column operation."""
         old_name, new_name = getattr(self, "_last_rename_pair", ("", ""))
@@ -2362,6 +2491,11 @@ class ColumnManagerPanel(QWidget):
             updated_rels = _rn_model.rename_column_in_relationships(_rn_tbl, old_name, new_name)
             if updated_rels > 0 and hasattr(self.bridge, "data_model_changed"):
                 self.bridge.data_model_changed.emit(_rn_model)
+        catalog = getattr(self.bridge, "semantic_catalog", None)
+        if catalog is not None and hasattr(catalog, "rename_column"):
+            updated_metrics = catalog.rename_column(_rn_tbl or "", old_name, new_name)
+            if updated_metrics > 0 and hasattr(self.bridge, "notify_semantic_catalog_changed"):
+                self.bridge.notify_semantic_catalog_changed()
         self._commit_df(new_df, "rename_column", f"Rename: {old_name} → {new_name}", {"old_name": old_name, "new_name": new_name})
         self.operation_applied.emit("Renamed column")
         self.txt_rename.clear()

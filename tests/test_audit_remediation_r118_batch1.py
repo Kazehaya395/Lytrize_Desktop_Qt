@@ -135,7 +135,7 @@ class TestAuditRemediationR118Batch1(unittest.TestCase):
     def test_f406_report_canvas_records_gpu_crash_and_ignores_normal_termination(self) -> None:
         src = (ROOT / "desktop/widgets/report_canvas.py").read_text(encoding="utf-8")
         tree = _parse("desktop/widgets/report_canvas.py")
-        handler_fn = _find_method(tree, "ReportCanvas", "_on_render_process_terminated")
+        handler_fn = _find_method(tree, "ReportCanvas", "_on_slot_render_process_terminated")
         handler_src = ast.get_source_segment(src, handler_fn) or ""
 
         # Execute the real handler body with stubbed logger, QTimer, and gpu_bootstrap
@@ -147,32 +147,37 @@ class TestAuditRemediationR118Batch1(unittest.TestCase):
         ns = {
             "log": mock.MagicMock(),
             "QTimer": types.SimpleNamespace(
-                singleShot=lambda ms, cb: scheduled.append(ms)
+                singleShot=lambda ms, *args: scheduled.append(ms)
             ),
         }
-        fn_code = "def _on_render_process_terminated(self, status, exit_code):\n" + "\n".join(
+        fn_code = "def _on_slot_render_process_terminated(self, page_id, status, exit_code):\n" + "\n".join(
             line[4:] for line in handler_src.splitlines()[1:]
         )
         exec(fn_code, ns)
 
+        slot = types.SimpleNamespace(
+            render_crash_reloads=0,
+            last_html_digest="abc",
+            view=types.SimpleNamespace(reload=lambda: None),
+        )
         stub_canvas = types.SimpleNamespace(
-            _render_crash_reloads=0,
+            _active_page_id="p1",
             _last_html_digest="abc",
-            _view=types.SimpleNamespace(reload=lambda: None),
+            _page_slots={"p1": slot},
         )
 
         with mock.patch.dict(sys.modules, {"desktop.gpu_bootstrap": fake_gpu_mod}):
             # Normal termination must NOT record a GPU crash or schedule reload
-            ns["_on_render_process_terminated"](stub_canvas, "NormalTerminationStatus", 0)
+            ns["_on_slot_render_process_terminated"](stub_canvas, "p1", "NormalTerminationStatus", 0)
             self.assertEqual(recorded, [])
             self.assertEqual(scheduled, [])
 
             # Abnormal termination MUST record GPU crash and schedule reload
-            ns["_on_render_process_terminated"](stub_canvas, "CrashedTerminationStatus", 139)
+            ns["_on_slot_render_process_terminated"](stub_canvas, "p1", "CrashedTerminationStatus", 139)
             self.assertEqual(len(recorded), 1)
             self.assertIn("CrashedTerminationStatus", recorded[0])
             self.assertEqual(scheduled, [250])
-            self.assertEqual(stub_canvas._render_crash_reloads, 1)
+            self.assertEqual(slot.render_crash_reloads, 1)
 
 
 if __name__ == "__main__":

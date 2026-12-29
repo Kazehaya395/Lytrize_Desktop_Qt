@@ -341,9 +341,11 @@ class PolarsDataset:
         else:
             result = result.sort(dimension, nulls_last=True)
 
+        has_other = False
         if top_n is not None and top_n > 0 and result.height > top_n:
             head = result.head(top_n)
             if include_other:
+                has_other = True
                 # The bucket must SAY how much it swallowed. A bare "Other" on a
                 # 233-category merchant chart hides the one number the reader
                 # needs -- how many merchants were folded away. "Other (228)"
@@ -392,6 +394,7 @@ class PolarsDataset:
                             "type": "pie" if operation == "count" else "bar",
                             "values": [[_json_scalar(x), _json_scalar(y)]
                                        for x, y in result.iter_rows()]}],
+                "has_other": has_other,
             },
             display={},
             source={"engine": "polars", "revision": self.revision,
@@ -852,6 +855,31 @@ def _parse_dates(dataset: PolarsDataset, column: str):
         )
     if dtype == pl.Date:
         return pl.col(column).cast(pl.Datetime)
+    try:
+        if dtype.is_numeric():
+            # Excel serial dates (1900 system epoch 1899-12-30; plausible range 1..80000 -> ~1900..2119)
+            sample_vals = (
+                dataset.frame.select(pl.col(column).cast(pl.Float64, strict=False))
+                .drop_nulls()
+                .head(64)
+                .collect()
+                .get_column(column)
+                .to_list()
+            )
+            if sample_vals and all(1.0 <= float(v) <= 80000.0 for v in sample_vals):
+                import datetime as _dt
+
+                epoch = _dt.datetime(1899, 12, 30)
+                return (
+                    pl.lit(epoch)
+                    + pl.duration(
+                        microseconds=(
+                            pl.col(column).cast(pl.Float64, strict=False) * 86_400_000_000.0
+                        ).round(0).cast(pl.Int64, strict=False)
+                    )
+                )
+    except Exception:
+        pass
     return pl.col(column).cast(pl.Datetime, strict=False)
 
 

@@ -517,9 +517,6 @@ class SqlSource:
             clauses.append(build_safe_where(filters))
         if where:
             raw_where = str(where)
-            if "--" in raw_where or "/*" in raw_where or "*/" in raw_where:
-                # Check outside quoted strings/identifiers below too, but reject comments cleanly
-                pass
             stripped = _SQL_STRING_OR_COMMENT_RE.sub(
                 lambda m: "''" if m.group(0).startswith(("'", '"')) else " ",
                 raw_where,
@@ -677,10 +674,70 @@ class SqlSource:
                              revision=self.fingerprint(), row_id=self._row_id)
 
 
+class ExcelSource(DataSource):
+    """Workbook-backed Excel source reading a named sheet via ``read_excel_fast``."""
+
+    kind = "excel"
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        sheet_name: str | int = 0,
+        header_row: int = 0,
+        skip_rows: int = 0,
+        row_id: Optional[str] = None,
+    ) -> None:
+        self.path = Path(path)
+        self.sheet_name = sheet_name
+        self.header_row = max(0, int(header_row or 0))
+        self.skip_rows = max(0, int(skip_rows or 0))
+        self._row_id = row_id
+
+    def fingerprint(self) -> str:
+        try:
+            st = self.path.stat()
+            sig = f"{self.path.resolve()}|{st.st_size}|{st.st_mtime_ns}|{self.sheet_name}|{self.header_row}|{self.skip_rows}"
+        except OSError:
+            sig = f"{self.path}|{self.sheet_name}|{self.header_row}|{self.skip_rows}"
+        return hashlib.sha1(sig.encode("utf-8", errors="ignore")).hexdigest()[:16]
+
+    def describe(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "path": str(self.path),
+            "sheet_name": self.sheet_name,
+            "header_row": self.header_row,
+            "skip_rows": self.skip_rows,
+            "fingerprint": self.fingerprint(),
+        }
+
+    def lazy_frame(self):
+        from services.data_engine import read_excel_fast
+
+        df = read_excel_fast(
+            str(self.path),
+            self.sheet_name,
+            header_row=self.header_row,
+            skip_rows=self.skip_rows,
+        )
+        return df.lazy()
+
+    def to_dataset(self):
+        lazy = self.lazy_frame()
+        return _dataset_from(
+            lazy,
+            source=f"{self.path.name}::{self.sheet_name}",
+            revision=self.fingerprint(),
+            row_id=self._row_id,
+        )
+
+
 # -- registry -----------------------------------------------------------------
 _SOURCE_FACTORIES: dict[str, Any] = {
     "parquet": ParquetSource,
     "csv": CsvSource,
+    "excel": ExcelSource,
     "sql": SqlSource,
     # "postgres" arrives via the bundled plugins/postgres.py add-on
     # (services.connector_plugins); plugins may override any built-in kind.

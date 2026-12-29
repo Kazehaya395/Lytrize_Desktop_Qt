@@ -350,16 +350,11 @@ class SlicerDialog(QDialog):
         title_font_lay.setSpacing(6)
         self.cb_label_font = _make_font_combo()
         self.cb_label_style = _make_style_combo()
-        self.cb_label_align = QComboBox()
-        for lbl, val in _ALIGN_CHOICES:
-            self.cb_label_align.addItem(lbl, val)
         title_font_lay.addWidget(self.cb_label_font, 2)
         title_font_lay.addWidget(self.cb_label_style, 1)
-        title_font_lay.addWidget(QLabel("Align:"))
-        title_font_lay.addWidget(self.cb_label_align, 1)
         style_lay.addWidget(_field_row(
             "Title font", title_font_w,
-            "Font family, style, and horizontal alignment for the slicer title."))
+            "Font family and style for the slicer title."))
 
         val_font_w = QWidget()
         val_font_lay = QHBoxLayout(val_font_w)
@@ -372,6 +367,20 @@ class SlicerDialog(QDialog):
         style_lay.addWidget(_field_row(
             "Values font", val_font_w,
             "Font family and style for the slicer values and controls."))
+
+        align_w = QWidget()
+        align_lay = QHBoxLayout(align_w)
+        align_lay.setContentsMargins(0, 0, 0, 0)
+        align_lay.setSpacing(6)
+        self.cb_label_align = QComboBox()
+        for lbl, val in _ALIGN_CHOICES:
+            self.cb_label_align.addItem(lbl, val)
+        align_lay.addWidget(QLabel("Title:"))
+        align_lay.addWidget(self.cb_label_align, 1)
+        align_lay.addStretch(1)
+        style_lay.addWidget(_field_row(
+            "Alignment", align_w,
+            "Horizontal alignment for the slicer title (Auto, Left, Center or Right)."))
 
         self.cb_list_orientation = QComboBox()
         self.cb_list_orientation.addItem("Vertical", "vertical")

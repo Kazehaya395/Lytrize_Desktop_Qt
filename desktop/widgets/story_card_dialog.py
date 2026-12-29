@@ -61,6 +61,11 @@ def _encode_image_file(path: str | Path) -> str:
     mime = _sniff_image_mime(raw)
     if not mime:
         raise ValueError("Unsupported or invalid image file (magic bytes do not match PNG/JPEG/GIF/WebP/BMP).")
+    try:
+        from services.media_asset_store import optimize_uploaded_media
+        raw, mime = optimize_uploaded_media(raw, mime)
+    except Exception:
+        pass
     b64 = base64.b64encode(raw).decode("ascii")
     return f"data:{mime};base64,{b64}"
 

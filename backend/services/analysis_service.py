@@ -35,7 +35,7 @@ ANALYSIS_OPTIONS = [
     {"id": "pie_chart",    "icon": "🍩", "name": "Pie & Donut",       "desc": "Share of total"},
     {"id": "time_series",  "icon": "⏱️", "name": "Time Series",       "desc": "Trends over time"},
     {"id": "line_area",    "icon": "📈", "name": "Line & Area Chart", "desc": "Multi-series lines & filled areas"},
-    {"id": "scatter_plot", "icon": "📉",  "name": "Scatter Plot",      "desc": "Variable relationships"},
+    {"id": "scatter_plot", "icon": "📉",  "name": "Scatter / Bubble",  "desc": "Relationships & bubble size"},
     {"id": "matrix_heatmap", "icon": "🔲", "name": "Matrix Heatmap",   "desc": "Cross-tab heatmap"},
     {"id": "matrix_table",   "icon": "📋", "name": "Pivot Table",      "desc": "Cross-tab table"},
     {"id": "data_table",     "icon": "📊", "name": "Data Table",       "desc": "Multi-column table"},
@@ -47,6 +47,8 @@ ANALYSIS_OPTIONS = [
     {"id": "waterfall", "icon": "🌊", "name": "Waterfall", "desc": "Cumulative changes"},
     {"id": "funnel", "icon": "🔻", "name": "Funnel", "desc": "Stage conversion"},
     {"id": "radial_gauge", "icon": "⏲️", "name": "Radial Gauge", "desc": "KPI progress & target dial"},
+    {"id": "pace_chart", "icon": "⏱️", "name": "Pace Chart", "desc": "KPI progress vs goal & expected pace"},
+    {"id": "waffle_chart", "icon": "🏛️", "name": "Parliament / Waffle", "desc": "Proportional hemicycle & dot waffle"},
 ]
 
 _NATIVE_BUILDERS = {
@@ -70,6 +72,8 @@ _NATIVE_BUILDERS = {
     "waterfall": "build_advanced_chart",
     "funnel": "build_advanced_chart",
     "radial_gauge": "build_advanced_chart",
+    "pace_chart": "build_advanced_chart",
+    "waffle_chart": "build_advanced_chart",
 }
 
 _NEEDS_AXES = {"statistical", "distribution", "correlation", "categorical",
@@ -134,6 +138,8 @@ WIDGET_SPEC = {
         ("sort", "sort_by", "scalar_map"),
         ("top_n", "top_n", "number"),
         ("direction", "direction", "scalar"),
+        ("bar_style", "bar_style", "scalar"),
+        ("pareto_mode", "pareto_mode", "scalar"),
         ("dual_y", "dual_y_col", "scalar"),
         ("dual_y_agg", "dual_y_agg", "scalar"),
         ("palette", "palette", "palette"),
@@ -168,10 +174,12 @@ WIDGET_SPEC = {
         ("palette", "palette", "palette"),
     ],
     "scatter_plot": [
+        ("chart_mode", "chart_mode", "scalar"),
         ("x_col", "x_col", "scalar"),
         ("y_col", "y_col", "scalar"),
         ("color_col", "color_col", "scalar"),
         ("size_col", "size_col", "scalar"),
+        ("agg", "agg", "scalar"),
         ("trendline", "trendline", "scalar"),
         ("palette", "palette", "palette"),
         ("render_mode", "render_mode", "scalar"),
@@ -293,6 +301,22 @@ WIDGET_SPEC = {
         ("target_mode", "target_mode", "scalar"), ("target_value", "target_value", "scalar"),
         ("target_col", "target_col", "scalar"), ("target_agg", "target_agg", "scalar"),
         ("agg", "agg", "scalar"), ("palette", "palette", "palette"),
+    ],
+    "pace_chart": [
+        ("x", "x_cols", "scalar"), ("value_col", "value_col", "scalar"),
+        ("agg", "agg", "scalar"),
+        ("goal_mode", "goal_mode", "scalar"), ("goal_col", "goal_col", "scalar"),
+        ("goal_value", "goal_value", "scalar"),
+        ("pace_mode", "pace_mode", "scalar"), ("pace_pct", "pace_pct", "scalar"),
+        ("pace_col", "pace_col", "scalar"),
+        ("top_n", "top_n", "scalar"), ("palette", "palette", "palette"),
+    ],
+    "waffle_chart": [
+        ("x", "x_cols", "scalar"), ("value_col", "value_col", "scalar"),
+        ("agg", "agg", "scalar"),
+        ("waffle_layout", "waffle_layout", "scalar"),
+        ("total_dots", "total_dots", "scalar"),
+        ("top_n", "top_n", "scalar"), ("palette", "palette", "palette"),
     ],
 }
 
@@ -438,13 +462,19 @@ def build_analysis_config(aid: str, df: pd.DataFrame,
                       y_cols=y_list_sel or None,
                       agg=agg, sort_by=sort_by, top_n=top_n)
         direction = g("direction", "Vertical (Column chart)")
-        raw_dual = g("dual_y", NONE)
+        bar_style = str(g("bar_style", "Bars") or "Bars").strip()
+        pareto_mode = str(g("pareto_mode", "Off") or "Off").strip()
+        pareto_on = pareto_mode.lower() not in ("", "off", "none", "false")
+        raw_dual = NONE if pareto_on else g("dual_y", NONE)
         dual_y = None if (not raw_dual or raw_dual == NONE) else raw_dual
         y_list = kwargs.get("y_cols") or []
         if dual_y and y_list and dual_y in y_list:
             dual_y = None
         dual_y_agg = AGG_FUNCS.get(g("dual_y_agg", "Avg"), "mean") if dual_y else None
-        kwargs.update(direction=direction, dual_y_col=dual_y, dual_y_agg=dual_y_agg)
+        if pareto_on:
+            kwargs["sort_by"] = "Value (Desc)"
+        kwargs.update(direction=direction, bar_style=bar_style, pareto_mode=pareto_mode,
+                      dual_y_col=dual_y, dual_y_agg=dual_y_agg)
 
     elif aid == "pie_chart":
         x = _single_choice_value(g("x", cat[:2] if cat else "None"), cat[:2] if cat else "None")
@@ -487,6 +517,32 @@ def build_analysis_config(aid: str, df: pd.DataFrame,
             target_col=_single_choice_value(g("target_col", NONE), NONE),
             target_agg=AGG_FUNCS.get(raw_tagg, str(raw_tagg).lower()),
             agg=AGG_FUNCS.get(raw_agg, str(raw_agg).lower()),
+        )
+    elif aid == "pace_chart":
+        x = _single_choice_value(g("x", cat[0] if cat else NONE), cat[0] if cat else NONE)
+        y = _single_choice_value(g("value_col", g("y", num[0] if num else NONE)), NONE)
+        raw_agg = g("agg", "Sum")
+        kwargs.update(
+            x=x, y=y, value_col=y,
+            agg=AGG_FUNCS.get(raw_agg, str(raw_agg).lower()),
+            goal_mode=str(g("goal_mode", "Column" if len(num) >= 2 else "Fixed number") or "Fixed number").strip(),
+            goal_col=_single_choice_value(g("goal_col", num[1] if len(num) >= 2 else NONE), NONE),
+            goal_value=str(g("goal_value", "") or "").strip(),
+            pace_mode=str(g("pace_mode", "Fixed % elapsed") or "Fixed % elapsed").strip(),
+            pace_pct=str(g("pace_pct", "75") or "75").strip(),
+            pace_col=_single_choice_value(g("pace_col", NONE), NONE),
+            top_n=g("top_n", 20),
+        )
+    elif aid == "waffle_chart":
+        x = _single_choice_value(g("x", cat[0] if cat else NONE), cat[0] if cat else NONE)
+        y = _single_choice_value(g("value_col", g("y", "Row count")), "Row count")
+        raw_agg = g("agg", "Sum")
+        kwargs.update(
+            x=x, y=y, value_col=y,
+            agg=AGG_FUNCS.get(raw_agg, str(raw_agg).lower()),
+            waffle_layout=str(g("waffle_layout", "Parliament Arc") or "Parliament Arc").strip(),
+            total_dots=str(g("total_dots", "Auto") or "Auto").strip(),
+            top_n=g("top_n", 10),
         )
     elif aid == "sankey":
         raw_agg = g("agg", "Sum")
@@ -543,11 +599,14 @@ def build_analysis_config(aid: str, df: pd.DataFrame,
         def _sp_resolve(key):
             v = g(key, NONE)
             return None if v in (NONE, None, "") else v
+        raw_sp_agg = g("agg", "Avg")
         kwargs.update(
+            chart_mode=str(g("chart_mode", "Scatter (raw points)") or "Scatter (raw points)").strip(),
             x_col=_sp_resolve("x_col"),
             y_col=_sp_resolve("y_col"),
             color_col=_sp_resolve("color_col"),
             size_col=_sp_resolve("size_col"),
+            agg=AGG_FUNCS.get(raw_sp_agg, str(raw_sp_agg).lower()),
             trendline=g("trendline", "None"),
             # Render mode is a builder-time choice, so it is read here from
             # widget values rather than applied later as a display option. It is
@@ -888,7 +947,8 @@ def run_analysis(aid: str, df: pd.DataFrame, roles: Optional[dict] = None,
                     config["sort"] = config["sort_by"]
                 config["chart_type"] = aid
             elif aid in {"sankey", "sunburst", "calendar_heatmap",
-                         "waterfall", "funnel", "radial_gauge"}:
+                         "waterfall", "funnel", "radial_gauge",
+                         "pace_chart", "waffle_chart"}:
                 config["chart_type"] = aid
             builder = getattr(builders, builder_name)
             built = builder(dataset, config, roles=roles, layout=layout,

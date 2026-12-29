@@ -131,6 +131,9 @@ def normalize_pages(raw) -> list[dict]:
                 page_entry["show_title"] = False
             if entry.get("exclude_globals") is True:
                 page_entry["exclude_globals"] = True
+            _lm = str(entry.get("layout_mode") or "").strip().lower()
+            if _lm in ("tiling", "freeform"):
+                page_entry["layout_mode"] = _lm
             pages.append(page_entry)
     if not pages:
         pages = [{"id": DEFAULT_PAGE_ID, "name": DEFAULT_PAGE_NAME}]
@@ -190,14 +193,8 @@ def normalize_page_state(raw) -> dict:
                 if not isinstance(items, list):
                     continue
                 if pid not in ids and pid != GLOBAL_SLICER_KEY:
-                    # A page id that no longer exists (a renamed/rebuilt page,
-                    # or a blob written before the page ids stabilised) used to
-                    # DROP its objects silently -- a saved board reopened with
-                    # its slicers and KPIs simply gone. Re-home them onto the
-                    # first page instead, the same rule the chart map already
-                    # follows, so a torn write never loses a control.
-                    out[first] = out.get(first, []) + [
-                        dict(i) for i in items if isinstance(i, dict)]
+                    # Drop entries belonging to deleted or unknown pages so
+                    # stale objects never resurrect onto the first page.
                     continue
                 out.setdefault(pid, []).extend(
                     dict(i) for i in items if isinstance(i, dict))
@@ -290,15 +287,9 @@ def assemble_from_bridge(get) -> dict:
         live_globals = [s for s in live if slicer_page_id(s) is None]
         if live_globals:
             page_slicers[GLOBAL_SLICER_KEY] = live_globals
-    active_locals = [s for s in live if slicer_page_id(s) == active]
-    adopted = []
-    for s in live:
-        pid = slicer_page_id(s)
-        if pid and pid != active and pid not in ids:
-            # Adopted by the active page rather than dropped on the floor.
-            s["page"] = active
-            adopted.append(s)
-    page_slicers[active] = active_locals + adopted
+    # Keep only slicers that belong to the active page so stale slicers tagged
+    # with a deleted page id never get adopted onto another page.
+    page_slicers[active] = [s for s in live if slicer_page_id(s) == active]
 
     page_cards = {}
     raw_cards = get("page_cards")
@@ -353,6 +344,8 @@ def _informationless(st: dict) -> bool:
     if pages[0].get("show_title") is False:
         return False
     if pages[0].get("exclude_globals") is True:
+        return False
+    if pages[0].get("layout_mode") in ("tiling", "freeform"):
         return False
     pid = pages[0]["id"]
     if st["chart_pages"]:

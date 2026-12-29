@@ -551,12 +551,37 @@ class AnalysisPage(QWidget):
         # painted by the figure/plot page, not by the app's QSS, so each open
         # view re-themes and repaints in place (Plotly.react -- no reload, no
         # flash, no regeneration needed).
+        norm_mode = str(_mode or "").strip().lower()
+        if norm_mode not in ("light", "dark"):
+            try:
+                from desktop.theme import current_mode
+                norm_mode = str(current_mode() or "dark").lower()
+            except Exception:
+                norm_mode = "dark"
         for card in self._chart_cards.values():
             try:
+                cm = getattr(card, "_chart_model", None)
+                if isinstance(cm, dict):
+                    cm_disp = dict(cm.get("display") or {})
+                    cm_disp["theme_mode"] = norm_mode
+                    cm["display"] = cm_disp
                 if getattr(card, "plot_view", None) is not None:
                     card.plot_view.apply_theme()
             except Exception:
                 log.debug("chart theme repaint failed", exc_info=True)
+        # Keep stored SessionBridge chart models aligned with the active app
+        # theme so Board Canvas and exports do not inherit a stale dark/light
+        # theme_mode after the user toggles the app theme in Visual Lab.
+        try:
+            stored_charts = self.bridge.get("charts", []) or []
+            for entry in stored_charts:
+                if isinstance(entry, (list, tuple)) and len(entry) >= 3 and isinstance(entry[2], dict):
+                    disp = dict(entry[2].get("display") or {})
+                    if disp.get("theme_mode") != norm_mode:
+                        disp["theme_mode"] = norm_mode
+                        entry[2]["display"] = disp
+        except Exception:
+            log.debug("bridge chart theme_mode sync skipped", exc_info=True)
         # Descriptive Statistics lives in descriptive_container_layout rather
         # than _chart_cards, so re-theme its table view explicitly too.
         desc_lay = getattr(self, "descriptive_container_layout", None)
@@ -826,10 +851,17 @@ class AnalysisPage(QWidget):
         elif prefill:
             self._settings_target_uid = None
             self.config_panel.prefill(self._translate_config_metrics(prefill, to_ref=False))
+            self.config_panel.prefill_layout({})
+            self.config_panel.prefill_typography({})
         elif bind:
             self._bind_selected_chart_settings(switch_type=False)
+            if self._settings_target_uid is None:
+                self.config_panel.prefill_layout({})
+                self.config_panel.prefill_typography({})
         else:
             self._settings_target_uid = None
+            self.config_panel.prefill_layout({})
+            self.config_panel.prefill_typography({})
 
         self._df_context_sig = self._current_df_context_sig(df)
         self.config_panel.reset_dirty()
@@ -1064,7 +1096,7 @@ class AnalysisPage(QWidget):
         token = getattr(self, "_descriptive_token", 0) + 1
         self._descriptive_token = token
         worker = ChartGenerationWorker(
-            "descriptive", df, {}, self,
+            "descriptive", df, {}, None,
             roles=roles, polars_dataset=polars_ds,
         )
         worker.finished_ok.connect(
@@ -1312,10 +1344,20 @@ class AnalysisPage(QWidget):
         # first worker's charts were described and filed with the SECOND run's
         # type. Refuse the overlap instead of corrupting both.
         running = getattr(self, "_gen_worker", None)
-        if running is not None and running.isRunning():
-            log.info("generate ignored: a %s generation is still running",
-                     self._gen_analysis)
-            return
+        if running is not None:
+            try:
+                import shiboken6 as _shb
+                is_valid = _shb.isValid(running)
+            except Exception:
+                is_valid = True
+            if is_valid:
+                try:
+                    if running.isRunning():
+                        log.info("generate ignored: a %s generation is still running",
+                                 self._gen_analysis)
+                        return
+                except RuntimeError:
+                    self._gen_worker = None
         df = self._active_analysis_df()
         if df is None:
             QMessageBox.warning(self, "No Data", "Please upload a dataset first.")
@@ -1352,7 +1394,7 @@ class AnalysisPage(QWidget):
             self._collect_at_generate, to_ref=True
         )
         self._gen_worker = ChartGenerationWorker(
-            self._active_analysis, df, self._collect_at_generate, self,
+            self._active_analysis, df, self._collect_at_generate, None,
             layout_opts=self._collect_layout,
             typography_opts=self._collect_typo,
             roles=getattr(self, "_roles", None),
@@ -1486,7 +1528,7 @@ class AnalysisPage(QWidget):
         # enabled (looking like unsaved changes) right after a Re-Generate.
         self.config_panel.reset_dirty()
         self._update_regen_state()
-        QTimer.singleShot(0, self.bridge.save_draft)
+        QTimer.singleShot(0, self, self.bridge.save_draft)
 
     def _on_generate_failed(self, error: str) -> None:
         """Handle chart generation failure from the worker."""
@@ -1927,6 +1969,9 @@ class AnalysisPage(QWidget):
             "heatmap": "matrix_heatmap",
             "rose": "nightingale_rose",
             "gauge": "radial_gauge",
+            "pace": "pace_chart",
+            "waffle": "waffle_chart",
+            "parliament": "waffle_chart",
             "map": "map_plot",
             "pivot": "matrix_table",
             "table": "data_table",

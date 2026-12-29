@@ -16,8 +16,18 @@ import logging
 import random
 from typing import Any, Optional
 
-from PySide6.QtCore import QObject, QThread, QTimer, Signal
-from PySide6.QtWidgets import QApplication
+try:
+    from PySide6.QtCore import QObject, QThread, QTimer, Signal
+    from PySide6.QtWidgets import QApplication
+    _HAS_QT = True
+except ImportError:  # headless backend environment without PySide6
+    _HAS_QT = False
+    QObject = object  # type: ignore[assignment,misc]
+    QThread = object  # type: ignore[assignment,misc]
+    QTimer = None  # type: ignore[assignment]
+    QApplication = None  # type: ignore[assignment]
+    def Signal(*_args, **_kwargs):  # type: ignore[misc]
+        return None
 
 log = logging.getLogger(__name__)
 

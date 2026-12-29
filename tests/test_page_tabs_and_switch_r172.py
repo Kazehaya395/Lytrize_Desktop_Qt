@@ -173,7 +173,7 @@ class TestFastPageSwitchingR172(unittest.TestCase):
         self.assertIn("drop_page", methods)
         self.assertIn("clear_page_cache", methods)
         self.assertIn("_evict_lru_slots", methods)
-        self.assertIn("_MAX_PAGE_SLOTS = 6", src)
+        self.assertIn("_MAX_PAGE_SLOTS = 3", src)
         self.assertIn("QWebEnginePage.LifecycleState.Frozen", src)
 
     def test_dashboard_page_compact_hash_summarizes_large_media_blobs(self) -> None:

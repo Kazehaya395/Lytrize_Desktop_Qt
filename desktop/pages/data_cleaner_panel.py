@@ -826,6 +826,7 @@ class DataCleanerPanel(QWidget):
             "collapse_spaces": self.chk_rmspaces.isChecked(),
             "empty_to_na": self.chk_emptyna.isChecked(),
         }
+        self._last_text_ops = dict(ops)
         self._retire_active_worker()
         self._set_processing(True, "text")
         df_snap = self._df
@@ -844,7 +845,7 @@ class DataCleanerPanel(QWidget):
     def _on_text_clean_finished(self, new_df: pl.DataFrame) -> None:
         """Handle successful text clean."""
         col = getattr(self, "_last_text_col", "") or self.cmb_text_col.currentText()
-        ops = {
+        ops = dict(getattr(self, "_last_text_ops", None) or {
             "strip": self.chk_strip.isChecked(),
             "lower": self.chk_lower.isChecked(),
             "upper": self.chk_upper.isChecked(),
@@ -857,7 +858,7 @@ class DataCleanerPanel(QWidget):
             "rm_digits": self.chk_rmdigits.isChecked(),
             "collapse_spaces": self.chk_rmspaces.isChecked(),
             "empty_to_na": self.chk_emptyna.isChecked(),
-        }
+        })
         self._commit_df(new_df, "text_clean", f"Text Clean: {col}", {"col": col, "ops": ops})
         self.operation_applied.emit(f"✅ Cleaned column '{col}'")
         self.btn_text_apply.setEnabled(False)
@@ -913,6 +914,13 @@ class DataCleanerPanel(QWidget):
         replace = self.txt_replace.text()
         use_regex = self.chk_find_regex.isChecked()
         ci = self.chk_find_ci.isChecked()
+        self._last_find_spec = {
+            "col": col,
+            "find": find,
+            "replace": replace,
+            "use_regex": use_regex,
+            "ci": ci,
+        }
         df_snap = self._df
         self._retire_active_worker()
         self._set_processing(True, "find")
@@ -932,18 +940,19 @@ class DataCleanerPanel(QWidget):
 
     def _on_find_replace_finished(self, new_df: pl.DataFrame) -> None:
         """Handle successful find/replace."""
-        col = getattr(self, "_last_find_col", "") or self.cmb_find_col.currentText()
+        spec = dict(getattr(self, "_last_find_spec", None) or {
+            "col": getattr(self, "_last_find_col", "") or self.cmb_find_col.currentText(),
+            "find": self.txt_find.text(),
+            "replace": self.txt_replace.text(),
+            "use_regex": self.chk_find_regex.isChecked(),
+            "ci": self.chk_find_ci.isChecked(),
+        })
+        col = spec["col"]
         self._commit_df(
             new_df,
             "find_replace",
             f"Find & Replace: {col}",
-            {
-                "col": col,
-                "find": self.txt_find.text(),
-                "replace": self.txt_replace.text(),
-                "use_regex": self.chk_find_regex.isChecked(),
-                "ci": self.chk_find_ci.isChecked(),
-            },
+            spec,
         )
         self.operation_applied.emit(f"✅ Find & replace applied to '{col}'")
         self.btn_find_apply.setEnabled(False)
@@ -1056,24 +1065,23 @@ class DataCleanerPanel(QWidget):
                 return validate_replace_failures_with_nan(df_snap, col, result["fail_index"])
             if action == "flag":
                 flag_target = f"_valid_{col}"
-                fail_set = set(result.get("fail_index") or [])
-                mask = [
-                    (False if i in fail_set else (df_snap[col][i] is not None))
-                    for i in range(df_snap.height)
-                ]
-                flag_series = pl.Series(flag_target, mask).cast(pl.Boolean)
-                return df_snap.with_columns(flag_series)
+                fail_list = list(set(result.get("fail_index") or []))
+                if fail_list:
+                    flag_expr = (~pl.int_range(0, pl.len()).is_in(fail_list)) & pl.col(col).is_not_null()
+                else:
+                    flag_expr = pl.col(col).is_not_null()
+                return df_snap.with_columns(flag_expr.cast(pl.Boolean).alias(flag_target))
             return df_snap
 
-        result = validate_column(self._df, col, pattern)
+        result = validate_column(df_snap, col, pattern)
         if action == "nan":
-            return validate_replace_failures_with_nan(self._df, col, result["fail_index"])
+            return validate_replace_failures_with_nan(df_snap, col, result["fail_index"])
         elif action == "flag":
             flag_target = f"_valid_{col}"
             return validate_flag_column(
-                self._df, col, pattern, allow_replace=(flag_target in self._df.columns)
+                df_snap, col, pattern, allow_replace=(flag_target in df_snap.columns)
             )
-        return self._df
+        return df_snap
 
     def _on_validate_finished(self, new_df: pl.DataFrame) -> None:
         """Handle successful validation action."""
@@ -1336,7 +1344,8 @@ class DataCleanerPanel(QWidget):
                 sep = self.str_op_sep.text()
                 new_series = prev_df.select(
                     pl.concat_str([pl.col(col).cast(pl.String), pl.col(col2).cast(pl.String)],
-                                  separator=sep)
+                                  separator=sep,
+                                  ignore_nulls=True)
                 ).to_series()
                 new_col_name = self.str_op_concatcol.text().strip()
 
@@ -1347,12 +1356,12 @@ class DataCleanerPanel(QWidget):
                     self._reset_string_preview()
                     return
                 try:
-                    re.compile(pattern)
+                    compiled_re = re.compile(pattern)
                 except re.error as exc:
                     QMessageBox.warning(self, "Invalid Regex", f"Invalid regex pattern: {exc}")
                     self._reset_string_preview()
                     return
-                group_idx = 1 if "(" in pattern and ")" in pattern else 0
+                group_idx = 1 if compiled_re.groups > 0 else 0
                 new_series = series.str.extract(pattern, group_idx)
                 new_col_name = self.str_op_recol.text().strip()
 
@@ -1523,9 +1532,12 @@ class DataCleanerPanel(QWidget):
         new_col_name = None
 
         if op == OP_TRIM:
-            length = spec["length"]
+            length = int(spec["length"])
             side = spec["side"]
-            new_series = series.str.slice(0, length) if "Left" in side else series.str.slice(-length)
+            if length <= 0:
+                new_series = series.str.slice(0, 0)
+            else:
+                new_series = series.str.slice(0, length) if "Left" in side else series.str.slice(-length)
         elif op == OP_PAD:
             length = spec["length"]
             char = spec["char"]
@@ -1558,7 +1570,7 @@ class DataCleanerPanel(QWidget):
             col2 = spec["col2"]
             sep = spec["sep"]
             new_series = df.select(
-                pl.concat_str([pl.col(col).cast(pl.String), pl.col(col2).cast(pl.String)], separator=sep)
+                pl.concat_str([pl.col(col).cast(pl.String), pl.col(col2).cast(pl.String)], separator=sep, ignore_nulls=True)
             ).to_series()
             new_col_name = spec["new_col_name"]
         elif op == OP_REGEX_EXTRACT:
@@ -2136,6 +2148,7 @@ class DataCleanerPanel(QWidget):
     def _retire_active_worker(self) -> None:
         """Detach and stop any previous worker cleanly before launching a new one."""
         prev = getattr(self, "_worker", None)
+        self._worker = None
         if prev is None:
             return
         try:
@@ -2143,30 +2156,8 @@ class DataCleanerPanel(QWidget):
             prev.failed.disconnect()
         except Exception:
             pass
-        if prev.isRunning():
-            try:
-                prev.requestInterruption()
-                prev.quit()
-            except Exception:
-                pass
-            if prev.isRunning():
-                retiring = getattr(self, "_retiring_workers", None)
-                if retiring is None:
-                    retiring = []
-                    self._retiring_workers = retiring
-                retiring.append(prev)
-                def _drop_retired(w=prev) -> None:
-                    try:
-                        retiring.remove(w)
-                    except ValueError:
-                        pass
-                try:
-                    prev.finished.connect(_drop_retired)
-                    if not prev.isRunning():
-                        _drop_retired()
-                except Exception:
-                    pass
-        self._worker = None
+        from desktop.workers import retire_worker
+        retire_worker(prev)
 
     def cancel_workers(self) -> None:
         """Cancel any active data cleaner background worker (called on shutdown)."""

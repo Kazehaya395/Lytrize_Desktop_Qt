@@ -77,7 +77,7 @@ DB_PATH = _db.DB_PATH
 # Call sites may still call invalidate_sessions_cache() / cache_clear().
 
 def get_user_sessions(user_id: int) -> list:
-    """Return the 20 most recent sessions for a user, newest first.
+    """Return the 200 most recent sessions for a user, newest first.
 
     Reads directly from DB (no stale in-process cache).
     """

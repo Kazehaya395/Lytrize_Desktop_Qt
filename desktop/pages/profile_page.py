@@ -1128,10 +1128,11 @@ class ProfilePage(QWidget):
             db_spec=self._pending_db_spec,
             replay_pipeline=self.chk_replay_pipeline.isChecked(),
             target_table=self._selected_model_table(),
-            parent=self,
+            parent=None,
         )
         worker.validated.connect(self._on_refresh_validated)
         worker.failed.connect(self._on_refresh_load_failed)
+        worker.finished.connect(worker.deleteLater)
         self._refresh_load_worker = worker
         worker.start()
 
@@ -1246,10 +1247,11 @@ class ProfilePage(QWidget):
             source_spec=spec,
             replay_pipeline=self.chk_replay_pipeline.isChecked(),
             target_table=self._selected_model_table(),
-            parent=self,
+            parent=None,
         )
         worker.completed.connect(self._on_refresh_completed)
         worker.failed.connect(self._on_refresh_apply_failed)
+        worker.finished.connect(worker.deleteLater)
         self._refresh_apply_worker = worker
         worker.start()
 
@@ -1481,7 +1483,7 @@ class ProfilePage(QWidget):
         self._pending_compose_cloud_spec = updated_spec
         self._pending_composed_model = None
         self.lbl_refresh_status.setText("⏳ Re-composing cloud sources & validating schema…")
-        worker = DatasetComposeWorker(rebuilt, self)
+        worker = DatasetComposeWorker(rebuilt, None)
         if hasattr(worker, "model_ready"):
             worker.model_ready.connect(lambda m: setattr(self, "_pending_composed_model", m))
         worker.finished_ok.connect(self._on_profile_multi_cloud_composed)
@@ -1527,7 +1529,7 @@ class ProfilePage(QWidget):
             source_spec=source_spec,
             replay_pipeline=self.chk_replay_pipeline.isChecked(),
             target_table=_target_tbl,
-            parent=self,
+            parent=None,
         )
         val_worker.validated.connect(self._on_refresh_validated)
         val_worker.failed.connect(self._on_refresh_load_failed)

@@ -153,7 +153,7 @@ class StatisticalSettings(AnalysisSettingsBase):
                     pass
             for attr, key, dflt in (("_cb_lpos", "label_position", "outside"),
                                     ("_cb_bmode", "bar_mode", "group"),
-                                    ("_cb_legpos", "legend_position", "Top Right"),
+                                    ("_cb_legpos", "legend_position", "Top Center"),
                                     ("_cb_legorient", "legend_orientation", "Auto"),
                                     ("_cb_legorder", "legend_order", "Normal"),
                                     ("_cb_legclick", "legend_itemclick", "toggle"),
@@ -256,9 +256,9 @@ class StatisticalSettings(AnalysisSettingsBase):
         finally:
             self._suppress = False
     def _halign_key(self, label):
-        """'Center' -> 'center'; anything unrecognised falls back to 'left'."""
+        """'Center' -> 'center'; anything unrecognised falls back to 'center'."""
         text = str(label or '').strip().lower()
-        return text if text in HALIGNS else 'left'
+        return text if text in HALIGNS else 'center'
 
     def prefill_typography(self, values):
         """Perform prefill typography."""
@@ -292,7 +292,7 @@ class StatisticalSettings(AnalysisSettingsBase):
             try:
                 w = getattr(self, "_cb_halign", None)
                 if w is not None:
-                    _a = self._halign_key(self._typo_opts.get("header_align", "left"))
+                    _a = self._halign_key(self._typo_opts.get("header_align", "center"))
                     w.blockSignals(True)
                     w.setCurrentText(HALIGN_LABELS[_a])
                     w.blockSignals(False)
@@ -696,21 +696,22 @@ class StatisticalSettings(AnalysisSettingsBase):
         ll_.addWidget(grid_row('Y-axis', self._le_y, row_key='y_label'))
         self._le_leg = QLineEdit(str(self._layout_opts.get('legend_title', '') or ''))
         self._le_leg.textChanged.connect(lambda t: self._set_layout(legend_title=t))
-        ll_.addWidget(grid_row('Legend title', self._le_leg, row_key='legend_title'))
+        self._row_leg_title = grid_row('Legend title', self._le_leg, row_key='legend_title')
+        ll_.addWidget(self._row_leg_title)
         # The mockup's Layout tab lists no legend-position row; it stays with
         # the other legend control (still exercised) rather than being dropped.
         # All eight placements are offered, plus the direction the items run in
         # and the order they appear -- a Top/Bottom band is only legible when
         # the row is horizontal, and a reversed order is what makes a stacked
         # band read top-down instead of bottom-up.
-        _leg_row, self._cb_legpos = legend_position_row(self._layout_opts,
-                                                        self._set_layout)
-        (_lo_row, self._cb_legorient, self._cb_legorder, self._cb_legclick,
-         _click_row) = legend_orientation_row(self._layout_opts,
-                                              self._set_layout)
-        ll_.addWidget(_leg_row)
-        ll_.addWidget(_lo_row)
-        ll_.addWidget(_click_row)
+        self._row_leg_pos, self._cb_legpos = legend_position_row(self._layout_opts,
+                                                                 self._set_layout)
+        (self._row_leg_layout, self._cb_legorient, self._cb_legorder, self._cb_legclick,
+         self._row_leg_click) = legend_orientation_row(self._layout_opts,
+                                                       self._set_layout)
+        ll_.addWidget(self._row_leg_pos)
+        ll_.addWidget(self._row_leg_layout)
+        ll_.addWidget(self._row_leg_click)
         ll_.addWidget(self._build_palette_row())
         ll_.addStretch()
         # -- Right column: the design's display rows, in design order --------
@@ -722,7 +723,7 @@ class StatisticalSettings(AnalysisSettingsBase):
         cap_widget(self._cb_lpos, 200)
         self._cb_lpos.addItems(LPOS)
         self._cb_lpos.setCurrentText(str(self._layout_opts.get('label_position', 'outside')))
-        self._cb_lpos.currentTextChanged.connect(lambda t: self._set_layout(label_position=t))
+        self._cb_lpos.currentTextChanged.connect(lambda t: self._set_layout(discrete=True, label_position=t))
         rr.addWidget(grid_row('Label position', self._cb_lpos, row_key='label_position'))
         self._sync_value_label_controls()
         self._cb_bmode = QComboBox()
@@ -856,7 +857,7 @@ class StatisticalSettings(AnalysisSettingsBase):
         self._cb_halign = QComboBox()
         cap_widget(self._cb_halign, 220)
         self._cb_halign.addItems([HALIGN_LABELS[a] for a in HALIGNS])
-        _cur_halign = str(self._typo_opts.get('header_align', 'left') or 'left').strip().lower()
+        _cur_halign = str(self._typo_opts.get('header_align', 'center') or 'center').strip().lower()
         if _cur_halign not in HALIGNS:
             _cur_halign = 'left'
         self._cb_halign.setCurrentText(HALIGN_LABELS[_cur_halign])

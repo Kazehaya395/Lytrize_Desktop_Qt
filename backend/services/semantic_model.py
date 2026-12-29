@@ -75,6 +75,7 @@ class MetricSpec:
     description: str = ""
     table_hint: str = ""               # optional default table for bare column resolution
     folder: str = ""
+    polarity: str = "higher_better"    # "higher_better" | "lower_better" | "neutral"
     created_at: str = field(default_factory=lambda: _dt.datetime.now().isoformat(timespec="seconds"))
     number_format: Optional[str] = field(default=None, repr=False)
     unit: Optional[str] = field(default=None, repr=False)
@@ -101,6 +102,11 @@ class MetricSpec:
         u = str(self.units or "auto").strip().lower()
         u = _UNIT_ALIASES.get(u, u)
         return u if u in VALID_UNITS else "auto"
+
+    def normalized_polarity(self) -> str:
+        """Return a validated polarity string (higher_better | lower_better | neutral)."""
+        pol = str(self.polarity or "higher_better").strip().lower()
+        return pol if pol in {"higher_better", "lower_better", "neutral"} else "higher_better"
 
     def normalized_decimals(self) -> Any:
         """Return 'auto' or an integer in 0..6."""
@@ -191,6 +197,7 @@ class MetricSpec:
             "description": str(self.description or ""),
             "folder": str(self.folder or ""),
             "table_hint": str(self.table_hint or ""),
+            "polarity": self.normalized_polarity(),
             "created_at": str(self.created_at or ""),
         }
 
@@ -209,6 +216,7 @@ class MetricSpec:
             description=str(raw.get("description") or ""),
             folder=str(raw.get("folder") or ""),
             table_hint=str(raw.get("table_hint") or ""),
+            polarity=str(raw.get("polarity") or "higher_better"),
             created_at=str(raw.get("created_at") or ""),
         )
 
@@ -293,29 +301,40 @@ class SemanticCatalog:
         return bool(self._metrics)
 
     def rename_column(self, table_name: str, old_name: str, new_name: str) -> int:
-        """Propagate a column rename on *table_name* into metric formulas."""
+        """Propagate a column rename on *table_name* (or single-table mode) into metric formulas."""
         t = str(table_name or "").strip()
         old_c = str(old_name or "").strip()
         new_c = str(new_name or "").strip()
-        if not t or not old_c or not new_c or old_c == new_c:
+        if not old_c or not new_c or old_c == new_c:
             return 0
         updated = 0
-        esc_t = re.escape(t)
         esc_old = re.escape(old_c)
-        # Qualified forms: table[col] or table.col
-        pat_q_bracket = re.compile(rf"(?<![A-Za-z0-9_]){esc_t}\[{esc_old}\]")
-        pat_q_dot = re.compile(rf"(?<![A-Za-z0-9_]){esc_t}\.{esc_old}(?![A-Za-z0-9_])")
-        # Bare bracket form [col] when metric belongs to table_name or has no table_hint
+        bt_new = f"`{new_c}`"
+        bare_new = bt_new if not new_c.isidentifier() else new_c
+        pat_q_bracket = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(t)}\[{esc_old}\]") if t else None
+        pat_q_dot = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(t)}\.{esc_old}(?![A-Za-z0-9_])") if t else None
         pat_bare_bracket = re.compile(rf"(?<![A-Za-z0-9_])\[{esc_old}\]")
+        pat_bt = re.compile(rf"`{esc_old}`")
+        pat_bare = (
+            re.compile(rf"(?<![A-Za-z0-9_`\[\.]){esc_old}(?![A-Za-z0-9_`\]])")
+            if old_c.isidentifier()
+            else None
+        )
         for spec in self._metrics.values():
             f0 = str(spec.formula or "")
             if not f0:
                 continue
-            f1 = pat_q_bracket.sub(f"{t}[{new_c}]", f0)
-            f1 = pat_q_dot.sub(f"{t}.{new_c}", f1)
+            f1 = f0
+            if pat_q_bracket is not None:
+                f1 = pat_q_bracket.sub(lambda _m: f"{t}[{new_c}]", f1)
+            if pat_q_dot is not None:
+                f1 = pat_q_dot.sub(lambda _m: f"{t}.{new_c}", f1)
             hint = str(spec.table_hint or "").strip()
-            if not hint or hint == t:
-                f1 = pat_bare_bracket.sub(f"[{new_c}]", f1)
+            if not hint or not t or hint == t:
+                f1 = pat_bare_bracket.sub(lambda _m: f"[{new_c}]", f1)
+                f1 = pat_bt.sub(lambda _m: bt_new, f1)
+                if pat_bare is not None:
+                    f1 = pat_bare.sub(lambda _m: bare_new, f1)
             if f1 != f0:
                 spec.formula = f1
                 updated += 1

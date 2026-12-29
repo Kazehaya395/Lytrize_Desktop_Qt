@@ -93,6 +93,26 @@ class AdvancedChartSettings(CategoricalSettings):
                     ("target_value", "__line_edit__", ""),
                     ("target_col", ["None", "Row count"] + all_cols, "None"),
                     ("target_agg", ADV_AGGS, "Avg")]
+        if self.family == "pace_chart":
+            dflt_gmode = "Column" if len(nums) >= 2 else "Fixed number"
+            dflt_gcol = nums[1] if len(nums) >= 2 else "None"
+            return [("x", dims, dims[0] if dims else ""),
+                    ("value_col", ["Row count"] + nums, nums[0] if nums else "Row count"),
+                    ("agg", ADV_AGGS, "Sum"),
+                    ("goal_mode", ["Column", "Fixed number"], dflt_gmode),
+                    ("goal_col", ["None"] + nums, dflt_gcol),
+                    ("goal_value", "__line_edit__", ""),
+                    ("pace_mode", ["Fixed % elapsed", "Column (% of goal)", "Column (value)"], "Fixed % elapsed"),
+                    ("pace_pct", "__line_edit__", "75"),
+                    ("pace_col", ["None"] + nums, "None"),
+                    ("top_n", ["10", "20", "40", "All"], "20")]
+        if self.family == "waffle_chart":
+            return [("x", dims, dims[0] if dims else ""),
+                    ("value_col", ["Row count"] + nums, nums[0] if nums else "Row count"),
+                    ("agg", ADV_AGGS, "Sum"),
+                    ("waffle_layout", ["Parliament Arc", "Grid Waffle"], "Parliament Arc"),
+                    ("total_dots", ["Auto", "100", "200", "300", "500"], "Auto"),
+                    ("top_n", ["6", "10", "15", "All"], "10")]
         return []
 
     def _build_advanced_generate(self):
@@ -118,6 +138,14 @@ class AdvancedChartSettings(CategoricalSettings):
             'agg': ('Aggregation', 'Sum, Avg, Median, Count, or Distinct'),
             'entity_col': ('Entity ID (Distinct)', 'ID column for Distinct Count'),
             'path_cols': ('Hierarchy columns', 'Outer-most to inner-most rings'),
+            'goal_mode': ('Goal source', 'Use a target column or one fixed goal'),
+            'goal_col': ('Goal column', 'Numeric target column per KPI'),
+            'goal_value': ('Fixed goal', 'Numeric target (blank = auto 115% of max)'),
+            'pace_mode': ('Expected pace source', 'Fixed % elapsed or per-row pace column'),
+            'pace_pct': ('Expected pace (%)', 'Target % of goal expected by today (e.g. 75)'),
+            'pace_col': ('Expected pace column', 'Column holding expected % or value'),
+            'waffle_layout': ('Layout style', 'Parliament hemicycle arc or 10x10 dot waffle'),
+            'total_dots': ('Total dots / seats', 'Auto = exact integer sum (<=400) or 100/200'),
             'null_policy': ('Null path handling', 'Exclude or group as Unknown'),
             'top_n': ('Max items / cap', 'Limit items kept per level'),
             'date_col': ('Date column', 'Calendar date column'),
@@ -147,7 +175,7 @@ class AdvancedChartSettings(CategoricalSettings):
                 selected_val = widget.current_selected()
             elif choices == "__line_edit__":
                 widget = QLineEdit()
-                widget.setPlaceholderText("e.g. 85 or 100000")
+                widget.setPlaceholderText("e.g. 75" if key == "pace_pct" else "e.g. 85 or 100000")
                 widget.setText("" if want in (None, "") else str(want))
                 widget.textChanged.connect(lambda text, k=key: self._on_extra(k, text))
                 selected_val = widget.text()
@@ -197,6 +225,29 @@ class AdvancedChartSettings(CategoricalSettings):
                 w_ord.setEnabled(om == "order_col")
             except RuntimeError:
                 pass
+        if self.family == "pace_chart":
+            gm = str(self._pending.get("goal_mode") or "Column").strip().lower()
+            use_gcol = "column" in gm
+            w_gcol = self._extra_fields.get("goal_col")
+            w_gval = self._extra_fields.get("goal_value")
+            try:
+                if w_gcol is not None:
+                    w_gcol.setEnabled(use_gcol)
+                if w_gval is not None:
+                    w_gval.setEnabled(not use_gcol)
+            except RuntimeError:
+                pass
+            pm = str(self._pending.get("pace_mode") or "Fixed % elapsed").strip().lower()
+            use_pcol = "column" in pm
+            w_ppct = self._extra_fields.get("pace_pct")
+            w_pcol = self._extra_fields.get("pace_col")
+            try:
+                if w_ppct is not None:
+                    w_ppct.setEnabled(not use_pcol)
+                if w_pcol is not None:
+                    w_pcol.setEnabled(use_pcol)
+            except RuntimeError:
+                pass
 
     def _sync_radial_target_controls(self):
         """Enable only the active Radial Gauge target controls matching Target source."""
@@ -231,7 +282,21 @@ class AdvancedChartSettings(CategoricalSettings):
     def _on_extra(self, key, value):
         """Handle the extra event."""
         self._pending[key] = list(value) if key == "path_cols" else value
-        if key in {"agg", "order_mode", "target_mode"}:
+        if self.family == "pace_chart" and key == "pace_mode" and "column" in str(value or "").lower():
+            cur_pcol = str(self._pending.get("pace_col") or "None").strip()
+            w_pcol = self._extra_fields.get("pace_col")
+            if cur_pcol in ("", "None") and w_pcol is not None:
+                try:
+                    items = [w_pcol.itemText(i) for i in range(w_pcol.count())]
+                    first_num = next((t for t in items if t and t != "None"), None)
+                    if first_num:
+                        w_pcol.blockSignals(True)
+                        w_pcol.setCurrentText(first_num)
+                        w_pcol.blockSignals(False)
+                        self._pending["pace_col"] = first_num
+                except RuntimeError:
+                    pass
+        if key in {"agg", "order_mode", "target_mode", "goal_mode", "pace_mode"}:
             self._sync_radial_target_controls()
         if key in {"palette", "heatmap_colorscale"}:
             self._layout_opts[key] = self._pending[key]
@@ -277,7 +342,10 @@ class AdvancedChartSettings(CategoricalSettings):
                     "missing_policy", "color_scale_mode", "order_mode",
                     "order_col", "step_type_col", "breakdown_col",
                     "segment_col", "top_n", "path_cols", "date_col",
-                    "location_col", "x", "palette", "heatmap_colorscale"):
+                    "location_col", "x", "palette", "heatmap_colorscale",
+                    "goal_mode", "goal_col", "goal_value",
+                    "pace_mode", "pace_pct", "pace_col",
+                    "waffle_layout", "total_dots"):
             if key in self._pending:
                 value = self._pending[key]
                 values[key] = (None if value in ("", "Row count") and key == "x"
@@ -441,6 +509,7 @@ class AdvancedChartSettings(CategoricalSettings):
         pals = self._palette_choices()
         extras = {
             "sankey": [("palette", "Color palette", pals, "Node & gradient colour palette"),
+                       ("color_spread", "Color spread", ["Auto", "Smooth gradient", "Cycle"], "Interpolate smooth shades when categories exceed palette length"),
                        ("sankey_orient", "Orientation", ["horizontal", "vertical"], "Flow direction"),
                        ("sankey_align", "Node alignment", ["justify", "left", "right"], "Horizontal node alignment"),
                        ("sankey_link_color", "Link color", ["gradient", "source", "target"], "How flow ribbons are coloured"),
@@ -450,6 +519,7 @@ class AdvancedChartSettings(CategoricalSettings):
                        ("sankey_link_opacity", "Link opacity (%)", [], "Ribbon opacity percentage (10-100)"),
                        ("sankey_draggable", "Draggable nodes", "bool", "Allow dragging nodes interactively")],
             "sunburst": [("palette", "Color palette", pals, "Hierarchical slice palette"),
+                         ("color_spread", "Color spread", ["Auto", "Smooth gradient", "Cycle"], "Interpolate smooth shades when categories exceed palette length"),
                          ("sunburst_node_click", "Drill behavior", ["rootToNode", "link", "false"], "Click zooms in or disables drill"),
                          ("sunburst_inner_radius", "Inner radius (%)", [], "Center hole size in percent"),
                          ("sunburst_sort", "Slice order", ["desc", "asc", "source"], "Sort slices by value or source"),
@@ -469,8 +539,9 @@ class AdvancedChartSettings(CategoricalSettings):
                           ("waterfall_connectors", "Connector lines", "bool", "Draw dashed bridge connectors"),
                           ("waterfall_labels", "Show step labels", "bool", "Show formatted values on bars"),
                           ("show_legend", "Show legend", "bool", "Show Increase / Decrease / Total legend"),
-                          ("legend_position", "Legend position", ["Top Right", "Top Left", "Top Center", "Bottom Center", "Bottom Left", "Bottom Right", "Left", "Right"], "Where the waterfall legend sits")],
+                          ("legend_position", "Legend position", ["Top Center", "Top Right", "Top Left", "Bottom Center", "Bottom Left", "Bottom Right", "Left", "Right"], "Where the waterfall legend sits")],
             "funnel": [("palette", "Color palette", pals, "Stage slice colour palette"),
+                       ("color_spread", "Color spread", ["Auto", "Smooth gradient", "Cycle"], "Interpolate smooth shades when categories exceed palette length"),
                        ("funnel_border_color", "Stage border", "color", "Border colour around stages"),
                        ("funnel_sort", "Stage order", ["none", "descending", "ascending"], "Keep sequence or sort by size"),
                        ("funnel_orient", "Orientation", ["vertical", "horizontal"], "Vertical pyramid or horizontal"),
@@ -492,6 +563,22 @@ class AdvancedChartSettings(CategoricalSettings):
                              ("gauge_show_pointer", "Show needle pointer", "bool", "Display dial needle pointing to current value"),
                              ("gauge_show_progress", "Show progress arc", "bool", "Fill arc from minimum up to current value"),
                              ("gauge_show_ticks", "Show ticks && labels", "bool", "Display radial scale ticks and axis numbers")],
+            "pace_chart": [("pace_tolerance", "Slightly behind tolerance (%)", "float", "Percentage-point band below expected pace"),
+                           ("pace_on_color", "On Pace color", "color", "Bar color when Actual >= Expected Pace"),
+                           ("pace_slight_color", "Slightly Behind color", "color", "Bar color within tolerance band"),
+                           ("pace_behind_color", "Behind Pace color", "color", "Bar color below tolerance band"),
+                           ("pace_tick_color", "Expected pace tick", "color", "Vertical pace marker color"),
+                           ("pace_goal_color", "Goal (100%) line", "color", "Vertical 100% goal line color"),
+                           ("show_value_labels", "Show % of Goal labels", "bool", "Display % labels next to bars"),
+                           ("show_legend", "Show legend", "bool", "Show On Pace / Slightly Behind / Behind Pace legend"),
+                           ("legend_position", "Legend position", ["Top Center", "Top Right", "Top Left", "Bottom Center", "Bottom Left", "Bottom Right", "Left", "Right"], "Where the pace legend sits")],
+            "waffle_chart": [("palette", "Color palette", pals, "Category dot color palette"),
+                             ("color_spread", "Color spread", ["Auto", "Smooth gradient", "Cycle"], "Interpolate smooth shades when categories exceed palette length"),
+                             ("waffle_dot_size", "Dot size (0 = Auto)", [], "Manual dot diameter in pixels (0 = automatic)"),
+                             ("waffle_rows", "Arc rows", ["Auto", "4", "5", "6", "7", "8", "10"], "Number of concentric half-rings"),
+                             ("show_value_labels", "Show center total", "bool", "Display total inside the Parliament arch"),
+                             ("show_legend", "Show legend", "bool", "Show category legend"),
+                             ("legend_position", "Legend position", ["Top Center", "Top Right", "Top Left", "Bottom Center", "Bottom Left", "Bottom Right", "Left", "Right"], "Where the Parliament / Waffle legend sits")],
         }.get(self.family, [])
 
         self._extra_layout_fields = {}
@@ -501,12 +588,16 @@ class AdvancedChartSettings(CategoricalSettings):
                          "gauge_show_pointer": True, "gauge_show_progress": True, "gauge_show_ticks": True}
         color_defaults = {"increase_color": "#10b981", "decrease_color": "#ef4444",
                           "total_color": "#6366f1", "funnel_border_color": "#ffffff",
-                          "gauge_value_color": "", "gauge_target_color": ""}
+                          "gauge_value_color": "", "gauge_target_color": "",
+                          "pace_on_color": "#0267a1", "pace_slight_color": "#9ca3af",
+                          "pace_behind_color": "#fb7185", "pace_tick_color": "#ef4444",
+                          "pace_goal_color": "#16a34a"}
         numeric_defaults = {"sankey_node_gap": 10, "sankey_node_width": 18,
                             "sankey_iterations": 32,
                             "sunburst_inner_radius": 0, "waterfall_start": 0,
                             "calendar_cell_height": 18, "funnel_gap": 2,
-                            "funnel_min_size": 0, "funnel_max_size": 100, "sankey_link_opacity": 48, "funnel_border_width": 1}
+                            "funnel_min_size": 0, "funnel_max_size": 100, "sankey_link_opacity": 48, "funnel_border_width": 1,
+                            "waffle_dot_size": 0}
 
         built_rows = []
         for key, label, spec, hint_txt in extras:
@@ -828,16 +919,40 @@ class AdvancedChartSettings(CategoricalSettings):
         return dict(self._layout_opts)
 
 
-class SankeySettings(AdvancedChartSettings): family = "sankey"
-class SunburstSettings(AdvancedChartSettings): family = "sunburst"
-class CalendarHeatmapSettings(AdvancedChartSettings): family = "calendar_heatmap"
+class SankeySettings(AdvancedChartSettings):
+    family = "sankey"
+    _value_section_title = "Node labels"
+
+class SunburstSettings(AdvancedChartSettings):
+    family = "sunburst"
+    _value_section_title = "Slice labels"
+
+class CalendarHeatmapSettings(AdvancedChartSettings):
+    family = "calendar_heatmap"
+    _value_section_title = "Calendar labels"
+
 class WaterfallSettings(AdvancedChartSettings):
     family = "waterfall"
+    _value_section_title = "Data values"
     _masked_typo_rows = set()
 
-class FunnelSettings(AdvancedChartSettings): family = "funnel"
+class FunnelSettings(AdvancedChartSettings):
+    family = "funnel"
+    _value_section_title = "Stage labels"
+
+class PaceChartSettings(AdvancedChartSettings):
+    family = "pace_chart"
+    _value_section_title = "Data values"
+    _masked_typo_rows = set()
+
+class WaffleChartSettings(AdvancedChartSettings):
+    family = "waffle_chart"
+    _value_section_title = "Center total"
+    _masked_typo_rows = {"axis_title_size", "axis_title_color", "axis_tick_size", "axis_tick_color"}
+
 class RadialGaugeSettings(AdvancedChartSettings):
     family = "radial_gauge"
+    _value_section_title = "Gauge value"
     _value_size_default = 24
     _value_size_range = (8, 48)
     _masked_typo_rows = {"axis_title_size", "axis_title_color", "legend_item_size", "legend_item_color"}

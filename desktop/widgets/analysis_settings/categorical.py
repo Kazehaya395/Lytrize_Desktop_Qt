@@ -93,8 +93,9 @@ class CategoricalSettings(StatisticalSettings):
         # receives one-element lists, per WIDGET_SPEC), and the scalar
         # controls have no template equivalent at all.
         self._pending = {'x': [], 'y': [], 'agg': AGGS[0], 'sort_by': SORTS[0],
-                         'top_n': 0, 'direction': DIRECTIONS[0], 'dual_y': '',
-                         'dual_y_agg': AGGS[0], 'palette': None}
+                         'top_n': 0, 'direction': DIRECTIONS[0],
+                         'bar_style': 'Bars', 'pareto_mode': 'Off',
+                         'dual_y': '', 'dual_y_agg': AGGS[0], 'palette': None}
         # New categorical charts default value labels OFF (the shared
         # template defaults them on for every type; this type opts out).
         # A saved recipe's stored choice is restored by prefill_layout,
@@ -157,6 +158,15 @@ class CategoricalSettings(StatisticalSettings):
             '\U0001f4ca Direction', 'Vertical = column chart. Horizontal = bar chart.',
             DIRECTIONS, DIRECTIONS[0], self._on_direction)
         flow.add_section(box)
+        box, self._combo_bar_style = self._combo_section(
+            'Chart style', 'Bars = solid bars. Lollipop = thin stem + dot head.',
+            ['Bars', 'Lollipop'], self._pending.get('bar_style') or 'Bars', self._on_bar_style)
+        flow.add_section(box)
+        box, self._combo_pareto = self._combo_section(
+            'Pareto (80/20)', 'Auto-sort descending + right-axis Cumulative % line',
+            ['Off', 'Cumulative %', 'Cumulative % + 80% line'],
+            self._pending.get('pareto_mode') or 'Off', self._on_pareto_mode)
+        flow.add_section(box)
         box, self._combo_sort = self._combo_section(
             'Sort by', 'Order categories by value or name',
             SORTS, self._pending.get('sort_by') or SORTS[0], self._on_sort)
@@ -200,6 +210,10 @@ class CategoricalSettings(StatisticalSettings):
             self._on_metric(self._combo_metric.currentText())
             self._on_agg(self._combo_agg.currentText())
             self._on_direction(self._combo_dir.currentText())
+            if hasattr(self, '_combo_bar_style'):
+                self._on_bar_style(self._combo_bar_style.currentText())
+            if hasattr(self, '_combo_pareto'):
+                self._on_pareto_mode(self._combo_pareto.currentText())
             if hasattr(self, '_combo_sort'):
                 self._on_sort(self._combo_sort.currentText())
             self._on_topn(int(self._spin_topn.value()))
@@ -240,14 +254,67 @@ class CategoricalSettings(StatisticalSettings):
         self._pending['direction'] = text if text in DIRECTIONS else DIRECTIONS[0]
         self._mark_dirty(emit=True)
 
+    def _sync_bar_style_controls(self):
+        """Disable Bar gap in Lollipop mode because stems sit on fixed category centers."""
+        is_lolli = str(self._pending.get('bar_style') or 'Bars').strip().lower() == 'lollipop'
+        tip = ('Bar gap applies to Bars mode only.' if is_lolli
+               else 'Gap between bars (0 = touching, 0.9 = narrow).')
+        for attr in ('_gap_slider', '_gap_spin'):
+            w = getattr(self, attr, None)
+            if w is not None:
+                try:
+                    w.setEnabled(not is_lolli)
+                    w.setToolTip(tip)
+                except RuntimeError:
+                    pass
+
+    def _on_bar_style(self, text):
+        """Handle the bar style event."""
+        val = str(text or 'Bars').strip()
+        self._pending['bar_style'] = val if val in ('Bars', 'Lollipop') else 'Bars'
+        self._sync_bar_style_controls()
+        self._mark_dirty(emit=True)
+
+    def _on_pareto_mode(self, text):
+        """Handle the Pareto overlay toggle."""
+        val = str(text or 'Off').strip()
+        self._pending['pareto_mode'] = val
+        pareto_on = val.lower() not in ('', 'off', 'none', 'false')
+        if pareto_on:
+            self._pending['sort_by'] = SORTS[0]
+            if hasattr(self, '_combo_sort') and self._combo_sort is not None:
+                try:
+                    self._combo_sort.blockSignals(True)
+                    self._combo_sort.setCurrentText(SORTS[0])
+                    self._combo_sort.blockSignals(False)
+                except RuntimeError:
+                    pass
+        if hasattr(self, '_combo_dual') and self._combo_dual is not None:
+            try:
+                self._combo_dual.setEnabled(not pareto_on)
+            except RuntimeError:
+                pass
+        self._sync_dual_y_controls()
+        self._mark_dirty(emit=True)
+
     def _sync_dual_y_controls(self):
-        """Enable secondary-axis controls only when Secondary Y-Axis is set."""
-        has_dual = bool(self._pending.get('dual_y'))
-        for attr in ('_combo_dual_agg', '_le_y2', '_lw_spin', '_lw_slider'):
+        """Enable secondary-axis controls and show legend/line-width rows only when Secondary Y-Axis or Pareto is set."""
+        pareto_on = str(self._pending.get('pareto_mode') or 'Off').strip().lower() not in ('', 'off', 'none', 'false')
+        has_dual = bool(self._pending.get('dual_y')) or pareto_on
+        for attr in ('_combo_dual_agg', '_le_y2', '_lw_spin', '_lw_slider',
+                     '_le_leg', '_cb_legpos', '_cb_legorient', '_cb_legorder', '_cb_legclick'):
             w = getattr(self, attr, None)
             if w is not None:
                 try:
                     w.setEnabled(has_dual)
+                except RuntimeError:
+                    pass
+        for row_attr in ('_row_leg_title', '_row_leg_pos', '_row_leg_layout',
+                         '_row_leg_click', '_row_lw'):
+            rw = getattr(self, row_attr, None)
+            if rw is not None:
+                try:
+                    rw.setVisible(has_dual)
                 except RuntimeError:
                     pass
 
@@ -271,6 +338,8 @@ class CategoricalSettings(StatisticalSettings):
                 'sort_by': str(p.get('sort_by') or SORTS[0]),
                 'top_n': int(p.get('top_n') or 0),
                 'direction': str(p.get('direction') or DIRECTIONS[0]),
+                'bar_style': str(p.get('bar_style') or 'Bars'),
+                'pareto_mode': str(p.get('pareto_mode') or 'Off'),
                 'dual_y': str(p.get('dual_y') or ''),
                 'dual_y_agg': str(p.get('dual_y_agg') or AGGS[0]),
                 'palette': p.get('palette')}
@@ -314,6 +383,8 @@ class CategoricalSettings(StatisticalSettings):
                 self._pending.update({'x': x_want, 'y': y_want, 'agg': agg,
                                       'sort_by': sort_by,
                                       'top_n': top_n, 'direction': direction,
+                                      'bar_style': str(v.get('bar_style') or 'Bars'),
+                                      'pareto_mode': str(v.get('pareto_mode') or 'Off'),
                                       'dual_y': dual, 'dual_y_agg': d_agg,
                                       'palette': pal})
             except Exception:
@@ -331,6 +402,8 @@ class CategoricalSettings(StatisticalSettings):
                             ('_combo_metric', y0),
                             ('_combo_agg', self._pending.get('agg')),
                             ('_combo_dir', self._pending.get('direction')),
+                            ('_combo_bar_style', self._pending.get('bar_style')),
+                            ('_combo_pareto', self._pending.get('pareto_mode')),
                             ('_combo_sort', self._pending.get('sort_by')),
                             ('_combo_dual', self._pending.get('dual_y')),
                             ('_combo_dual_agg', self._pending.get('dual_y_agg')),
@@ -353,6 +426,8 @@ class CategoricalSettings(StatisticalSettings):
                 w.blockSignals(False)
         except Exception:
             pass
+        self._sync_dual_y_controls()
+        self._sync_bar_style_controls()
 
     # -- Layout ------------------------------------------------------------
     def build_layout(self):
@@ -392,6 +467,7 @@ class CategoricalSettings(StatisticalSettings):
         except Exception:
             pass
         lw_row = grid_row('Line width', lw, row_key='line_width')
+        self._row_lw = lw_row
         inserted_lw = False
         gap_wrap = self._gap_spin.parentWidget() if getattr(self, '_gap_spin', None) is not None else None
         gap_row = gap_wrap.parentWidget() if gap_wrap is not None else None
@@ -440,6 +516,7 @@ class CategoricalSettings(StatisticalSettings):
         self._row_secondary_labels.setVisible(False)
         self._add_option_row(root, self._row_secondary_labels, column_index=1)
         self._sync_dual_y_controls()
+        self._sync_bar_style_controls()
         cb_lpos = getattr(self, '_cb_lpos', None)
         if cb_lpos is not None:
             cb_lpos.setEnabled(bool(self._ck_primary_values.isChecked()))

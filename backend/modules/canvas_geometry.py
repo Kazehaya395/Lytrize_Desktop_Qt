@@ -86,6 +86,18 @@ DEFAULT_H = 400.0
 
 SLICER_DEFAULT_W = 0.24
 
+# Orientation reference canvas widths (px) used when translating content-fit
+# pixel minimums into width fractions for Portrait vs Landscape tiling.
+PORTRAIT_REF_W = 790.0
+LANDSCAPE_REF_W = 1120.0
+TILE_GAP_PX = 8.0
+TILE_GAP_FRAC = 0.008
+
+
+def ref_canvas_width(orientation: str = "portrait") -> float:
+    """Return reference canvas width in pixels for Portrait or Landscape mode."""
+    return LANDSCAPE_REF_W if str(orientation or "").strip().lower() == "landscape" else PORTRAIT_REF_W
+
 # The report heading is a CARD on the free canvas, exactly like a chart or a
 # KPI, so it carries its own key in the arrangement rather than living outside
 # it. Reserved-looking because no chart can ever be handed this id.
@@ -479,6 +491,294 @@ def tidy_dashboard(
         packed_body, _ = _pack_ordered_rows(
             body_items, y_cursor, gap_px=gap_px, gap_frac=gap_frac)
         out.update(packed_body)
+
+    return out
+
+
+def _stretch_row(
+    items: list[tuple[str, float, float, float, float]],
+    y_cursor: float,
+    *,
+    gap_frac: float = GAP_FRAC,
+) -> tuple[dict, float]:
+    """Stretch a single row of ``(uid, weight, h_px, min_w, min_h)`` across 0..1.
+
+    Every tile in the row shares the row's maximum height so adjacent edges
+    align flush, and the last tile absorbs any rounding remainder so the right
+    edge finishes cleanly at ``1.0``.
+    """
+    if not items:
+        return {}, y_cursor
+    n = len(items)
+    avail = max(0.05, 1.0 - gap_frac * max(0, n - 1))
+    row_h = max(max(it[2], it[4]) for it in items)
+    weights = [max(0.01, float(it[1])) for it in items]
+    total_w = sum(weights) or float(n)
+
+    # First pass: proportional widths respecting each item's min_w floor.
+    widths = [max(float(it[3]), avail * (w / total_w)) for it, w in zip(items, weights)]
+    w_sum = sum(widths)
+    if w_sum > 0:
+        scale = avail / w_sum
+        widths = [w * scale for w in widths]
+
+    out: dict = {}
+    x = 0.0
+    for idx, (it, w_val) in enumerate(zip(items, widths)):
+        uid, _wt, _hp, min_w, min_h = it
+        if idx == n - 1:
+            w_final = max(min_w, round(1.0 - x, 4))
+        else:
+            w_final = max(min_w, round(w_val, 4))
+        out[uid] = clamp(
+            {"x": round(x, 4), "y": round(y_cursor, 2), "w": w_final, "h": round(row_h, 2)},
+            min_h=min_h,
+            min_w=min_w,
+        )
+        x = round(x + w_final + gap_frac, 4)
+    return out, round(y_cursor + row_h, 2)
+
+
+def _pack_tiling_strip(
+    items: list[tuple[str, float, float, float, float]],
+    start_y: float,
+    *,
+    gap_px: float = GAP_PX,
+    gap_frac: float = GAP_FRAC,
+) -> tuple[dict, float]:
+    """Wrap KPI/slicer strip items cleanly by orientation-aware content width.
+
+    Rows whose natural widths fill >= 70% of the board stretch flush to ``1.0``.
+    Sparse rows (e.g. a single KPI or slicer) stay at their crisp content-fit
+    widths rather than bloating a single KPI card across the entire canvas.
+    """
+    if not items:
+        return {}, start_y
+    rows: list[list[tuple[str, float, float, float, float]]] = []
+    cur: list[tuple[str, float, float, float, float]] = []
+    cur_min_w = 0.0
+    for item in items:
+        item_min_w = float(item[1])
+        projected = cur_min_w + (gap_frac if cur else 0.0) + item_min_w
+        if cur and projected > 1.0 + 1e-6:
+            rows.append(cur)
+            cur = [item]
+            cur_min_w = item_min_w
+        else:
+            cur.append(item)
+            cur_min_w = projected
+    if cur:
+        rows.append(cur)
+
+    out: dict = {}
+    y = float(start_y)
+    for row in rows:
+        natural_span = sum(float(it[1]) for it in row) + gap_frac * max(0, len(row) - 1)
+        if natural_span >= 0.70 or len(row) >= 4:
+            row_out, y_end = _stretch_row(row, y, gap_frac=gap_frac)
+        else:
+            row_h = max(max(it[2], it[4]) for it in row)
+            row_out = {}
+            x = 0.0
+            for uid, wt, _hp, min_w, min_h in row:
+                w_final = max(min_w, min(1.0 - x, round(float(wt), 4)))
+                row_out[uid] = clamp(
+                    {"x": round(x, 4), "y": round(y, 2), "w": w_final, "h": round(row_h, 2)},
+                    min_h=min_h,
+                    min_w=min_w,
+                )
+                x = round(x + w_final + gap_frac, 4)
+            y_end = round(y + row_h, 2)
+        out.update(row_out)
+        y = round(y_end + gap_px, 2)
+    return out, y
+
+
+def _partition_body_rows(
+    count: int,
+    *,
+    orientation: str = "portrait",
+    has_story: bool = False,
+) -> list[int]:
+    """Return balanced row sizes for tiling *count* main body cards."""
+    if count <= 0:
+        return []
+    is_land = str(orientation or "").strip().lower() == "landscape"
+    if count == 1:
+        return [1]
+    if count == 2:
+        return [2]
+    if not is_land:
+        # Portrait is narrower: cap at 2 cards per row so charts remain readable.
+        rows = [2] * (count // 2)
+        if count % 2:
+            rows.append(1)
+        return rows
+    # Landscape: fit up to 3 chart cards per row by default (e.g. 3 -> [3],
+    # 4 -> [3, 1], 5 -> [3, 2], 6 -> [3, 3]) so wide screens maximize density.
+    rows = [3] * (count // 3)
+    rem = count % 3
+    if rem > 0:
+        rows.append(rem)
+    return rows
+
+
+def tile_auto_layout(
+    *,
+    title_map: Optional[dict] = None,
+    kpi_map: Optional[dict] = None,
+    slicer_map: Optional[dict] = None,
+    chart_map: Optional[dict] = None,
+    story_map: Optional[dict] = None,
+    stamp_map: Optional[dict] = None,
+    orientation: str = "portrait",
+    gap_px: float = TILE_GAP_PX,
+    gap_frac: float = TILE_GAP_FRAC,
+    title_h: Optional[float] = None,
+    title_text: Optional[str] = None,
+    title_size: Optional[float] = None,
+    slicer_widgets: Optional[dict] = None,
+    kpi_specs: Optional[dict] = None,
+    slicer_specs: Optional[dict] = None,
+    story_specs: Optional[dict] = None,
+    chart_row_h: Optional[float] = None,
+) -> dict:
+    """Compute a gap-free tiling window layout for a single Board Canvas page.
+
+    All coordinates remain in the standard ``{x, y, w, h}`` schema so HTML/PDF/PNG
+    exports, ``.lyt`` sessions and undo/redo work unchanged:
+
+    1. Header band (Title + optional Timestamp) stretched cleanly across ``1.0``.
+    2. Auto-fit KPI & Slicer strip using Portrait/Landscape reference width so
+       each KPI and slicer widget fits its intrinsic minimum width without clipping,
+       separating tall multi-select list slicers onto their own row when paired
+       with compact KPIs/slicers.
+    3. Main tiling window body (Charts + Story/Image cards) arranged in balanced
+       full-width rows with flush top/bottom edges and aspect-aware weights
+       (narrower weight for portrait Story/Image cards next to wide Charts).
+    """
+    out: dict = {}
+    y_cursor = 0.0
+    ref_w = ref_canvas_width(orientation)
+    is_land = str(orientation or "").strip().lower() == "landscape"
+
+    # Band 1: Header (Title + optional Timestamp)
+    clean_title = clamp_all(title_map, min_h=TITLE_MIN_H) if title_map else {}
+    clean_stamp = clamp_all(stamp_map) if stamp_map else {}
+    if clean_title or clean_stamp:
+        hdr_rows: list[tuple[str, float, float, float, float]] = []
+        fitted_th = (
+            max(TITLE_MIN_H, _num(title_h, DEFAULT_TITLE_H))
+            if title_h is not None else None
+        )
+        clean_t_text = str(title_text or "").strip()
+        if clean_t_text and fitted_th is None:
+            _, fitted_th = best_fit_title_size(
+                clean_t_text, _num(title_size, 28.0), ref_canvas_w=ref_w
+            )
+        for u in visual_order(clean_title):
+            g = clean_title[u]
+            h_val = fitted_th if fitted_th is not None else max(TITLE_MIN_H, _num(g.get("h"), DEFAULT_TITLE_H))
+            wt = 0.78 if clean_stamp else 1.0
+            hdr_rows.append((u, wt, h_val, MIN_W, TITLE_MIN_H))
+        for u in visual_order(clean_stamp):
+            g = clean_stamp[u]
+            h_val = fitted_th if fitted_th is not None else max(TITLE_MIN_H, _num(g.get("h"), DEFAULT_TITLE_H))
+            hdr_rows.append((u, 0.22, h_val, MIN_W, TITLE_MIN_H))
+        hdr_out, y_end = _stretch_row(hdr_rows, y_cursor, gap_frac=gap_frac)
+        out.update(hdr_out)
+        y_cursor = round(y_end + gap_px, 2)
+
+    # Band 2: Orientation-aware auto-fit KPI & Slicer strip
+    clean_kpis = clamp_all(kpi_map, min_h=KPI_MIN_H, min_w=KPI_MIN_W) if kpi_map else {}
+    clean_slicers = clamp_all(slicer_map, min_h=SLICER_MIN_H) if slicer_map else {}
+    compact_strip: list[tuple[str, float, float, float, float]] = []
+    tall_strip: list[tuple[str, float, float, float, float]] = []
+
+    k_specs = kpi_specs or {}
+    for u in visual_order(clean_kpis):
+        spec = k_specs.get(u)
+        if isinstance(spec, dict):
+            kw, kh = best_fit_kpi_size(
+                label=str(spec.get("label") or ""),
+                value_text=str(spec.get("value_text") or ""),
+                has_sparkline=bool(spec.get("has_sparkline")),
+                ref_canvas_w=ref_w,
+            )
+        else:
+            kw, kh = best_fit_kpi_size(ref_canvas_w=ref_w)
+        compact_strip.append((u, kw, kh, KPI_MIN_W, KPI_MIN_H))
+
+    sw_map = slicer_widgets or {}
+    s_specs = slicer_specs or {}
+    for u in visual_order(clean_slicers):
+        spec = s_specs.get(u)
+        if isinstance(spec, dict):
+            sw, sh = best_fit_slicer_size(
+                widget=str(spec.get("widget") or sw_map.get(u) or "list"),
+                label=str(spec.get("label") or ""),
+                options=spec.get("options"),
+                ref_canvas_w=ref_w,
+            )
+        else:
+            kind = str(sw_map.get(u, "") or "").strip().lower()
+            sw, sh = best_fit_slicer_size(widget=kind, ref_canvas_w=ref_w)
+        entry = (u, sw, sh, MIN_W, SLICER_MIN_H)
+        if sh > 108.0:
+            tall_strip.append(entry)
+        else:
+            compact_strip.append(entry)
+
+    if compact_strip:
+        packed_compact, y_cursor = _pack_tiling_strip(
+            compact_strip, y_cursor, gap_px=gap_px, gap_frac=gap_frac
+        )
+        out.update(packed_compact)
+    if tall_strip:
+        packed_tall, y_cursor = _pack_tiling_strip(
+            tall_strip, y_cursor, gap_px=gap_px, gap_frac=gap_frac
+        )
+        out.update(packed_tall)
+
+    # Band 3: Tiling Window Body (Charts + Story/Image Cards)
+    clean_charts = clamp_all(chart_map, min_h=MIN_H) if chart_map else {}
+    clean_stories = clamp_all(story_map, min_h=STORY_MIN_H, min_w=STORY_MIN_W) if story_map else {}
+    body_clean = {**clean_charts, **clean_stories}
+    ordered_body = visual_order(body_clean)
+    if ordered_body:
+        story_set = set(clean_stories.keys())
+        st_specs = story_specs or {}
+        base_row_h = float(chart_row_h) if chart_row_h is not None else (360.0 if is_land else 310.0)
+        base_row_h = max(MIN_H, base_row_h)
+        row_counts = _partition_body_rows(
+            len(ordered_body),
+            orientation=orientation,
+            has_story=bool(story_set),
+        )
+        idx = 0
+        for rc in row_counts:
+            chunk = ordered_body[idx:idx + rc]
+            idx += rc
+            row_h = max(base_row_h, 420.0) if (len(ordered_body) == 1 and is_land) else base_row_h
+            row_items: list[tuple[str, float, float, float, float]] = []
+            row_has_chart = any(u not in story_set for u in chunk)
+            for u in chunk:
+                if u in story_set:
+                    s_info = st_specs.get(u) if isinstance(st_specs.get(u), dict) else {}
+                    is_img = bool(s_info.get("has_image"))
+                    if row_has_chart:
+                        # Give portrait/image or narrative story cards a balanced
+                        # side column (~28-34%) next to wide charts.
+                        wt = (0.28 if is_land else 0.34) if is_img else (0.32 if is_land else 0.38)
+                    else:
+                        wt = 1.0
+                    row_items.append((u, wt, row_h, STORY_MIN_W, STORY_MIN_H))
+                else:
+                    wt = (0.72 if is_land else 0.66) if (len(chunk) == 2 and any(x in story_set for x in chunk)) else 1.0
+                    row_items.append((u, wt, row_h, MIN_W, MIN_H))
+            row_out, y_end = _stretch_row(row_items, y_cursor, gap_frac=gap_frac)
+            out.update(row_out)
+            y_cursor = round(y_end + gap_px, 2)
 
     return out
 

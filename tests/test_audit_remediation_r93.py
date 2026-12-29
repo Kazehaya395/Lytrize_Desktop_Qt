@@ -200,9 +200,8 @@ console.log(JSON.stringify({
         rpm_spec = (REPO_ROOT / "rpm_packaging" / "lytrize.spec").read_text(encoding="utf-8")
         self.assertIn("fc-cache -f", rpm_spec)
 
-        ci_yml = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        self.assertTrue("PySide6" in ci_yml or "requirements.txt" in ci_yml)
-        self.assertIn("QT_QPA_PLATFORM: offscreen", ci_yml)
+        req_txt = (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8")
+        self.assertIn("PySide6", req_txt)
 
     # ── Batch 3: Temp Dir Isolation (S1), Worker Retirement (U1), CSP (S2) ──
 
@@ -236,7 +235,7 @@ console.log(JSON.stringify({
 
         # Teardown drains retiring workers so Qt never destroys running QThreads
         mw_src = (REPO_ROOT / "desktop" / "main_window.py").read_text(encoding="utf-8")
-        self.assertIn('("_retiring_workers", "_retired_workers")', mw_src)
+        self.assertIn('("_retiring_workers", "_retired_workers", "_retiring_cloud_workers")', mw_src)
         for rel_dlg in ("desktop/widgets/cloud_import_dialog.py", "desktop/widgets/gdrive_browser_dialog.py"):
             self.assertIn("_wait_retiring_workers", (REPO_ROOT / rel_dlg).read_text(encoding="utf-8"))
 

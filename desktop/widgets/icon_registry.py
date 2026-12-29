@@ -119,6 +119,8 @@ ICON_PATHS: dict[str, str] = {
     "analysis.waterfall": "Visual Lab/Waterfall.png",
     "analysis.funnel": "Visual Lab/Funnel.png",
     "analysis.radial_gauge": "Visual Lab/Radial Gauge.png",
+    "analysis.pace_chart": "Visual Lab/Pace Chart.png",
+    "analysis.waffle_chart": "Visual Lab/Parliament Waffle.png",
 
     # -- Board Canvas (10 Collapsible Sections) --
     "canvas.session_info": "Board Canvas/Dashboard Info.png",
@@ -199,6 +201,15 @@ _ANALYSIS_ALIASES: dict[str, str] = {
     "radial_gauge": "analysis.radial_gauge",
     "radial gauge": "analysis.radial_gauge",
     "gauge": "analysis.radial_gauge",
+    "pace_chart": "analysis.pace_chart",
+    "pace chart": "analysis.pace_chart",
+    "pace": "analysis.pace_chart",
+    "waffle_chart": "analysis.waffle_chart",
+    "parliament / waffle": "analysis.waffle_chart",
+    "parliament waffle": "analysis.waffle_chart",
+    "parliament": "analysis.waffle_chart",
+    "waffle": "analysis.waffle_chart",
+    "scatter / bubble": "analysis.scatter",
 }
 
 

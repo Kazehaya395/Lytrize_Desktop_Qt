@@ -178,11 +178,8 @@ def font_files() -> List[Path]:
     """Every bundled font file, deduplicated by filename stem in a stable order."""
     if not FONT_DIR.is_dir():
         return []
-    # Keep supporting the original flat font bundle and discover newer
-    # family packs stored in named subdirectories under assets/fonts.
-    # Prefer subdirectory family packs (e.g. assets/fonts/fonts/Inter-Variable.ttf,
-    # which registers as 'Inter') over older flat copies (which register as
-    # 'Inter Variable' and miss desktop/theme.py's setFamilies(['Inter', ...])).
+    # Discover bundled fonts in backend/assets/fonts/ (and any optional
+    # subdirectory family packs, preferring deeper entries on name clash).
     candidates = sorted(
         (p for p in FONT_DIR.rglob("*")
          if p.suffix.lower() in (".ttf", ".otf") and p.is_file()),

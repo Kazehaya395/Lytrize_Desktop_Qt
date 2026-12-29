@@ -18,7 +18,10 @@ Design invariants:
 from __future__ import annotations
 from desktop.widgets import block_signals
 
+import base64
 import logging
+import mimetypes
+from pathlib import Path
 from typing import Optional
 
 import pandas as pd
@@ -26,8 +29,8 @@ from PySide6.QtCore import Qt, QObject, QPointF, QRectF, QRunnable, QThreadPool,
 from PySide6.QtGui import QBrush, QColor, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QColorDialog, QDialog, QDialogButtonBox,
-    QDoubleSpinBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton,
-    QSpinBox, QTabWidget, QVBoxLayout, QWidget,
+    QDoubleSpinBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
+    QPushButton, QSlider, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from services import kpi_service as kpi_svc
@@ -38,7 +41,20 @@ _ALLOWED_STYLE_KEYS = (
     "value_color", "label_color", "card_bg", "border_color",
     "border_radius", "val_size", "label_size", "label_upper",
     "val_align", "label_align", "pad", "gap",
+    "unit", "font_family", "value_font_style", "label_font_style",
+    "bg_image", "bg_image_opacity",
 )
+
+
+def _encode_image_file(path: str | Path) -> str:
+    """Encode an image file as a base64 data URI."""
+    p = Path(path).expanduser().resolve()
+    raw = p.read_bytes()
+    mime, _ = mimetypes.guess_type(str(p))
+    if not mime or not mime.startswith("image/"):
+        mime = "image/png"
+    b64 = base64.b64encode(raw).decode("ascii")
+    return f"data:{mime};base64,{b64}"
 
 
 class _KpiPreviewSignals(QObject):
@@ -574,6 +590,42 @@ class KpiDialog(QDialog):
         geom_lay.addWidget(self.sp_radius)
         style_lay.addWidget(_field_row("Box & Shape", geom_widget))
 
+        bg_img_widget = QWidget()
+        bg_img_lay = QHBoxLayout(bg_img_widget)
+        bg_img_lay.setContentsMargins(0, 0, 0, 0)
+        bg_img_lay.setSpacing(8)
+        self.btn_pick_bg_img = QPushButton("Choose Image...")
+        self.btn_pick_bg_img.setCursor(Qt.PointingHandCursor)
+        self.btn_pick_bg_img.setToolTip(
+            "Select a background image that auto-stretches to fill this KPI card as you resize it.")
+        self.btn_clear_bg_img = QPushButton("Clear")
+        self.btn_clear_bg_img.setCursor(Qt.PointingHandCursor)
+        self.lbl_bg_img_status = QLabel("None")
+        self.lbl_bg_img_status.setStyleSheet("font-size: 11px; color: palette(dark);")
+        bg_img_lay.addWidget(self.btn_pick_bg_img)
+        bg_img_lay.addWidget(self.btn_clear_bg_img)
+        bg_img_lay.addWidget(self.lbl_bg_img_status, 1)
+        style_lay.addWidget(_field_row(
+            "Background", bg_img_widget,
+            "Optional background image for this KPI card (auto-stretches to card size)."))
+
+        bg_op_widget = QWidget()
+        bg_op_lay = QHBoxLayout(bg_op_widget)
+        bg_op_lay.setContentsMargins(0, 0, 0, 0)
+        bg_op_lay.setSpacing(8)
+        self.sl_bg_opacity = QSlider(Qt.Horizontal)
+        self.sl_bg_opacity.setRange(0, 100)
+        self.sl_bg_opacity.setValue(100)
+        self.lbl_bg_opacity = QLabel("100%")
+        self.lbl_bg_opacity.setFixedWidth(38)
+        self.lbl_bg_opacity.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        bg_op_lay.addWidget(self.sl_bg_opacity, 1)
+        bg_op_lay.addWidget(self.lbl_bg_opacity)
+        self._row_bg_opacity = _field_row(
+            "Image opacity", bg_op_widget,
+            "Opacity of the KPI background image without fading the label or value.")
+        style_lay.addWidget(self._row_bg_opacity)
+
         style_lay.addStretch(1)
         return style_box
 
@@ -658,11 +710,23 @@ class KpiDialog(QDialog):
             self.sp_pad.setValue(int(ov["pad"]) if ov.get("pad") not in (None, "") else -1)
             self.sp_gap.setValue(int(ov["gap"]) if ov.get("gap") not in (None, "") else -1)
             self.sp_radius.setValue(int(ov["border_radius"]) if ov.get("border_radius") not in (None, "") else -1)
+            raw_op = ov.get("bg_image_opacity")
+            try:
+                op_pct = max(0, min(100, int(round(float(raw_op))))) if raw_op not in (None, "") else 100
+            except (TypeError, ValueError):
+                op_pct = 100
+            self.sl_bg_opacity.blockSignals(True)
+            try:
+                self.sl_bg_opacity.setValue(op_pct)
+            finally:
+                self.sl_bg_opacity.blockSignals(False)
+            self.lbl_bg_opacity.setText(f"{op_pct}%")
         finally:
             for w in widgets:
                 w.blockSignals(False)
         for key in self._style_buttons:
             self._refresh_swatch(key)
+        self._refresh_bg_image_status()
 
     def _on_style_widget_changed(self) -> None:
         """Handle the style widget changed event."""
@@ -685,6 +749,56 @@ class KpiDialog(QDialog):
         _put("pad", self.sp_pad.value() if self.sp_pad.value() >= 0 else None)
         _put("gap", self.sp_gap.value() if self.sp_gap.value() >= 0 else None)
         _put("border_radius", self.sp_radius.value() if self.sp_radius.value() >= 0 else None)
+        self._paint_preview_from_last()
+
+    def _refresh_bg_image_status(self) -> None:
+        """Refresh KPI background image status label and enable state."""
+        uri = str(self._style_override.get("bg_image") or "").strip()
+        has_img = bool(uri)
+        if has_img:
+            kb = max(1, len(uri) // 1024)
+            self.lbl_bg_img_status.setText(f"Image set ({kb} KB, auto-stretch)")
+        else:
+            self.lbl_bg_img_status.setText("None")
+        self.btn_clear_bg_img.setEnabled(has_img)
+        if hasattr(self, "sl_bg_opacity"):
+            self.sl_bg_opacity.setEnabled(has_img)
+            self.lbl_bg_opacity.setEnabled(has_img)
+
+    def _on_bg_opacity_changed(self, value: int) -> None:
+        """Handle KPI background image opacity slider changes."""
+        pct = max(0, min(100, int(value)))
+        self.lbl_bg_opacity.setText(f"{pct}%")
+        if self._style_override.get("bg_image"):
+            self._style_override["bg_image_opacity"] = pct
+        else:
+            self._style_override.pop("bg_image_opacity", None)
+        self._paint_preview_from_last()
+
+    def _pick_bg_image(self) -> None:
+        """Open a file picker to select a KPI background image."""
+        from desktop.widgets.image_file_dialog import pick_image_file
+        fp = pick_image_file(
+            self, "Choose KPI Background Image", str(Path.home()),
+            "Images (*.png *.jpg *.jpeg *.webp *.gif *.bmp *.svg);;All Files (*)",
+        )
+        if not fp:
+            return
+        try:
+            self._style_override["bg_image"] = _encode_image_file(fp)
+            if "bg_image_opacity" not in self._style_override:
+                self._style_override["bg_image_opacity"] = self.sl_bg_opacity.value()
+        except Exception as exc:
+            QMessageBox.warning(self, "Image Error", f"Could not load image:\n{exc}")
+            return
+        self._refresh_bg_image_status()
+        self._paint_preview_from_last()
+
+    def _clear_bg_image(self) -> None:
+        """Clear the per-KPI background image."""
+        self._style_override.pop("bg_image", None)
+        self._style_override.pop("bg_image_opacity", None)
+        self._refresh_bg_image_status()
         self._paint_preview_from_last()
 
     def _reset_style_override(self) -> None:
@@ -931,6 +1045,9 @@ class KpiDialog(QDialog):
                    self.cb_unit, self.cb_font,
                    self.cb_val_font_style, self.cb_label_font_style):
             cb.currentIndexChanged.connect(lambda _i: self._on_style_widget_changed())
+        self.btn_pick_bg_img.clicked.connect(self._pick_bg_image)
+        self.btn_clear_bg_img.clicked.connect(self._clear_bg_image)
+        self.sl_bg_opacity.valueChanged.connect(self._on_bg_opacity_changed)
 
     @staticmethod
     def _fill(combo: QComboBox, items: list) -> None:

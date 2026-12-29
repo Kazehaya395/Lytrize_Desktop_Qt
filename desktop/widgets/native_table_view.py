@@ -845,7 +845,7 @@ class NativeTableView(QWidget):
         title_color = str(display.get("title_color", "auto"))
         if title_color.lower() == "auto":
             title_color = _theme_color(str(display.get("text_color", "auto")), "font", mode)
-        align = str(display.get("title_align", "left")).lower()
+        align = str(display.get("title_align", "center")).lower()
         if align == "center":
             self._title.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         elif align == "right":

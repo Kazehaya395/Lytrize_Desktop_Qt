@@ -1010,8 +1010,20 @@ class SessionBridge(QObject):
         }
         try:
             from services import page_state
+
+            def _compact_media(obj):
+                if isinstance(obj, str):
+                    if len(obj) >= 4096 and obj.startswith("data:"):
+                        return f"data_sha1:{len(obj)}:{hashlib.sha1(obj.encode('utf-8', errors='ignore')).hexdigest()}"
+                    return obj
+                if isinstance(obj, dict):
+                    return {k: _compact_media(v) for k, v in obj.items()}
+                if isinstance(obj, list):
+                    return [_compact_media(v) for v in obj]
+                return obj
+
             pages_sig = page_state.page_state_json(
-                page_state.assemble_from_bridge(self._manager.get)
+                _compact_media(page_state.assemble_from_bridge(self._manager.get))
             )
         except Exception:
             pages_sig = "{}"
@@ -1356,6 +1368,9 @@ class SessionBridge(QObject):
             "heatmap": "matrix_heatmap",
             "rose": "nightingale_rose",
             "gauge": "radial_gauge",
+            "pace": "pace_chart",
+            "waffle": "waffle_chart",
+            "parliament": "waffle_chart",
             "map": "map_plot",
             "pivot": "matrix_table",
             "table": "data_table",
@@ -1416,6 +1431,8 @@ class SessionBridge(QObject):
                     "page_geometry": {pid: dict(tile_geometry)},
                     "page_kpis": {pid: list(self._manager.get("kpis", []) or [])},
                     "page_slicers": {pid: [], "__global__": list(self._manager.get("slicers", []) or [])},
+                    "page_cards": {pid: list(self._manager.get("story_cards", []) or [])},
+                    "page_themes": {pid: page_state.extract_theme_from_bridge(self._manager.get)},
                 })
             else:
                 page_state.apply_to_bridge(self._manager.set, None)

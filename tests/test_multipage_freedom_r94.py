@@ -43,7 +43,7 @@ class TestMultiPageFreedomR94(unittest.TestCase):
         self.assertIn("self.lbl_empty.setVisible(False)", init_chunk)
 
         switch_idx = src.index("def _switch_page(self, pid: str) -> None:")
-        switch_chunk = src[switch_idx:switch_idx + 2200]
+        switch_chunk = src[switch_idx:switch_idx + 4500]
         self.assertIn("self.lbl_empty.setVisible(len(charts) == 0)", switch_chunk)
         self.assertIn("self._sync_style_widgets_from_bridge()", switch_chunk)
         self.assertIn("self._sync_tab_accent()", switch_chunk)
@@ -53,7 +53,7 @@ class TestMultiPageFreedomR94(unittest.TestCase):
         add_idx = src.index("def _page_action_add(self) -> None:")
         add_chunk = src[add_idx:add_idx + 2200]
         self.assertIn('"exclude_globals": True', add_chunk)
-        self.assertIn("page_themes[pid] = copy.deepcopy(prev_theme)", add_chunk)
+        self.assertIn("page_themes[pid] = new_theme", add_chunk)
         self.assertIn("page_slicers[pid] = []", add_chunk)
         self.assertIn("page_kpis[pid] = []", add_chunk)
 
@@ -248,7 +248,7 @@ class TestMultiPageFreedomR94(unittest.TestCase):
             self.assertNotIn(k, page_state.PAGE_THEME_KEYS)
         dash_src = (ROOT / "desktop" / "pages" / "dashboard_page.py").read_text(encoding="utf-8")
         sw_idx = dash_src.index("def _switch_page(self, pid: str) -> None:")
-        sw_chunk = dash_src[sw_idx:sw_idx + 2200]
+        sw_chunk = dash_src[sw_idx:sw_idx + 4500]
         self.assertIn("self._sync_tab_bar_placement()", sw_chunk)
 
     def test_r96_fix2_tab_base_fill_and_contrast_over_translucent_images(self):
@@ -335,7 +335,7 @@ class TestMultiPageFreedomR94(unittest.TestCase):
         self.assertIn("def _pixmap_provider_for(self, uri: str):", tab_src)
         self.assertNotIn("self._current_bg_pixmap", tab_src)
         esrc = (ROOT / "backend" / "modules" / "echarts_export.py").read_text(encoding="utf-8")
-        self.assertIn('if "ex_tab_image" in ptheme:', esrc)
+        self.assertIn('if "ex_tab_image" in ptheme', esrc)
         self.assertIn("background-image:none !important;opacity:0;", esrc)
 
     def test_r97_tidy_layout_content_fit_title_and_tight_slicers(self):

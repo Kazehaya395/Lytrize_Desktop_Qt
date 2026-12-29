@@ -21,25 +21,21 @@ class TestAuditRemediationR79(unittest.TestCase):
     """Verify behavioral fixes for AUD-01 through AUD-34."""
 
     def test_aud01_ci_workflow_valid_paths_and_matrix(self) -> None:
-        ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        self.assertNotIn("docs/website/assets/js/", ci)
-        self.assertIn("windows-latest", ci)
-        self.assertIn("ubuntu-latest", ci)
-        if "requirements.txt" in ci:
-            req = (ROOT / "requirements.txt").read_text(encoding="utf-8")
-            self.assertIn("polars", req)
-            self.assertIn("duckdb", req)
-            self.assertIn("msal", req)
-        else:
-            self.assertIn("polars", ci)
-            self.assertIn("duckdb", ci)
-            self.assertIn("msal", ci)
+        # .github/workflows/ci.yml was intentionally removed; verify Windows/Linux build targets & core deps directly.
+        self.assertTrue((ROOT / "build_exe.ps1").is_file())
+        self.assertTrue((ROOT / "Lytrize.spec").is_file())
+        self.assertTrue((ROOT / "build_deb.sh").is_file())
+        self.assertTrue((ROOT / "build_rpm.sh").is_file())
+        req = (ROOT / "requirements.txt").read_text(encoding="utf-8")
+        self.assertIn("polars", req)
+        self.assertIn("duckdb", req)
+        self.assertIn("msal", req)
 
     def test_aud02_report_canvas_declares_history_requested(self) -> None:
         rc = (ROOT / "desktop" / "widgets" / "report_canvas.py").read_text(encoding="utf-8")
         canvas_section = rc.split("class ReportCanvas(QWidget):")[1]
         self.assertIn("history_requested = Signal(str)", canvas_section)
-        self.assertIn("self._bridge.history_requested.connect(self.history_requested)", canvas_section)
+        self.assertIn("self._forward_if_active(p, self.history_requested, kind)", canvas_section)
         self.assertIn("_js_string(str(pending))", canvas_section)
 
     def test_aud03_echarts_export_sanitizes_tooltip_color(self) -> None:

@@ -19,6 +19,8 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import os
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -216,7 +218,26 @@ def write_blueprint_file(blueprint: Dict[str, Any], path: str | Path) -> Path:
         raise ValueError("Blueprints must not contain raw dataset rows.")
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(blueprint, indent=2, ensure_ascii=False), encoding="utf-8")
+    payload = json.dumps(blueprint, indent=2, ensure_ascii=False)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(out.parent),
+            prefix=f".{out.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, out)
+    except Exception:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
     return out
 
 

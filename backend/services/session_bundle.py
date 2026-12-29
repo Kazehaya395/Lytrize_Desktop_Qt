@@ -173,6 +173,7 @@ def save_dataset(df: Optional[pd.DataFrame]) -> tuple[str, str]:
                 return hit
             root = _bundle_dir()
             import uuid as _uuid
+            tmp = None
             tmp = root / f".eager-{os.getpid()}-{_uuid.uuid4().hex[:10]}.parquet.tmp"
             df.write_parquet(tmp)
             digest = hashlib.sha256()
@@ -194,6 +195,11 @@ def save_dataset(df: Optional[pd.DataFrame]) -> tuple[str, str]:
             _last_save_store(df, key, frame_hash, uri)
             return frame_hash, uri
         except Exception as exc:
+            if locals().get("tmp") is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
             log.warning("session_bundle: could not persist Polars dataset: %s", exc)
             return "", ""
     try:
@@ -221,6 +227,11 @@ def save_dataset(df: Optional[pd.DataFrame]) -> tuple[str, str]:
             tmp.replace(path)
         return frame_hash, uri
     except Exception as exc:
+        if locals().get("tmp") is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
         log.warning("session_bundle: could not persist dataset: %s", exc)
         return "", ""
 

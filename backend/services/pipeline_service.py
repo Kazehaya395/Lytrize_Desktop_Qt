@@ -246,9 +246,12 @@ def execute_pipeline_step(
         if "Trim" in op:
             length = int(spec["length"])
             side = spec["side"]
-            new_series = (
-                series.str.slice(0, length) if "Left" in side else series.str.slice(-length)
-            )
+            if length <= 0:
+                new_series = series.str.slice(0, 0)
+            else:
+                new_series = (
+                    series.str.slice(0, length) if "Left" in side else series.str.slice(-length)
+                )
         elif "Pad" in op:
             length = int(spec["length"])
             char = spec.get("char", " ")
@@ -271,6 +274,7 @@ def execute_pipeline_step(
                 pl.concat_str(
                     [pl.col(col).cast(pl.String), pl.col(spec["col2"]).cast(pl.String)],
                     separator=spec.get("sep", " "),
+                    ignore_nulls=True,
                 )
             ).to_series()
         elif "Regex" in op:

@@ -16,10 +16,9 @@ from typing import Optional
 
 import polars as pl
 from PySide6.QtCore import QSize, Qt, Signal, QThread, QTimer
-from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QFileDialog, QTableView, QLineEdit, QComboBox, QGroupBox,
+    QFileDialog, QTableView, QLineEdit, QComboBox,
     QMessageBox, QProgressBar, QSplitter, QFrame, QTabWidget, QHeaderView,
     QScrollArea, QDialog,
 )
@@ -65,6 +64,54 @@ class _CloudFileReadWorker(QThread):
         except Exception as exc:
             log.error("Cloud file read failed: %s", exc)
             self.failed.emit(str(exc))
+
+
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _neutralize_csv_cell(value: Any) -> Any:
+    """Prefix spreadsheet formula triggers so exported CSV cells cannot execute."""
+    if not isinstance(value, str) or not value:
+        return value
+    if value[0] in _CSV_FORMULA_PREFIXES:
+        # Leave plain signed numeric strings (for example -42.5) untouched.
+        if value[0] in ("+", "-"):
+            rest = value[1:]
+            if rest and all(ch.isdigit() or ch == "." for ch in rest) and rest.count(".") <= 1:
+                return value
+        return "'" + value
+    return value
+
+
+def _sanitize_df_for_csv(df: Any) -> Any:
+    """Return a copy of *df* with string cells neutralized against CSV formula injection."""
+    if hasattr(df, "write_csv") and hasattr(df, "schema"):
+        try:
+            import polars as pl  # type: ignore
+
+            exprs = []
+            for col_name, dtype in df.schema.items():
+                if dtype in (pl.Utf8, pl.String, pl.Categorical, getattr(pl, "Enum", None)):
+                    exprs.append(
+                        pl.col(col_name)
+                        .cast(pl.Utf8)
+                        .map_elements(_neutralize_csv_cell, return_dtype=pl.Utf8)
+                        .alias(col_name)
+                    )
+            return df.with_columns(exprs) if exprs else df
+        except Exception as exc:
+            log.error("CSV formula sanitization failed for Polars frame: %s", exc)
+            raise RuntimeError(f"CSV export aborted because formula sanitization failed: {exc}") from exc
+    if hasattr(df, "to_csv") and hasattr(df, "select_dtypes"):
+        try:
+            out = df.copy()
+            for col_name in out.select_dtypes(include=["object", "string", "category"]).columns:
+                out[col_name] = out[col_name].map(_neutralize_csv_cell)
+            return out
+        except Exception as exc:
+            log.error("CSV formula sanitization failed for pandas frame: %s", exc)
+            raise RuntimeError(f"CSV export aborted because formula sanitization failed: {exc}") from exc
+    return df
 
 
 class UploadPage(QWidget):
@@ -511,7 +558,7 @@ class UploadPage(QWidget):
         super().resizeEvent(event)
         if not getattr(self, "_user_resized_splitter", False) and getattr(self, "_transform_scroll", None) is not None:
             if self._transform_scroll.isVisible():
-                QTimer.singleShot(0, self._fit_table_splitter_to_preview)
+                QTimer.singleShot(0, self, self._fit_table_splitter_to_preview)
 
     def _fit_table_splitter_to_preview(self) -> None:
         """Size the top preview table snugly to visible rows so there is no dead gap."""
@@ -763,20 +810,25 @@ class UploadPage(QWidget):
         self.progress.setVisible(True)
         self.progress.setValue(10)
         self.btn_import.setEnabled(False)
+        self.btn_combine.setEnabled(False)
+        self.btn_db.setEnabled(False)
         self.btn_sync_now.setEnabled(False)
         label = cloud_ref.effective_filename() if cloud_ref is not None else Path(file_path).name
         self.lbl_file.setText(f"Importing {label}…")
 
-        self._import_worker = ImportWorker(file_path, self)
+        self._import_worker = ImportWorker(file_path, None)
+        self._import_worker._import_mode = self._pending_import_mode
         self._import_worker.finished_ok.connect(self._on_import_finished)
         if self._pending_import_mode == "replace":
             self._import_worker.polars_ready.connect(self.bridge.set_polars_dataset)
         self._import_worker.failed.connect(self._on_import_failed)
+        self._import_worker.finished.connect(self._import_worker.deleteLater)
         self._import_worker.start()
 
     def _on_import_finished(self, df: pl.DataFrame) -> None:
         """Handle successful import from the worker thread."""
-        mode = getattr(self, "_pending_import_mode", "replace") or "replace"
+        worker = getattr(self, "_import_worker", None)
+        mode = getattr(worker, "_import_mode", None) or getattr(self, "_pending_import_mode", "replace") or "replace"
         self._pending_import_mode = "replace"
         if mode == "append":
             file_path = getattr(self, "_pending_import_file", None) or ""
@@ -869,6 +921,27 @@ class UploadPage(QWidget):
             except Exception:
                 pass
         from desktop.workers import retire_worker
+        for top_attr in (
+            "_import_worker",
+            "_cloud_read_worker",
+            "_compose_worker",
+            "_db_worker",
+        ):
+            tw = getattr(self, top_attr, None)
+            if tw is not None:
+                setattr(self, top_attr, None)
+                try:
+                    retire_worker(tw)
+                except Exception:
+                    pass
+        retiring_cloud = getattr(self, "_retiring_cloud_workers", None)
+        if retiring_cloud:
+            for cw in list(retiring_cloud):
+                try:
+                    retire_worker(cw)
+                except Exception:
+                    pass
+            retiring_cloud.clear()
         for panel_attr in (
             "_descriptive_overview_panel",
             "_data_cleaner_panel",
@@ -1087,27 +1160,9 @@ class UploadPage(QWidget):
         if getattr(self, "_auto_sync_ctrl", None) is not None:
             self._auto_sync_ctrl.set_busy(False)
         if w is not None:
+            from desktop.workers import retire_worker
             try:
-                if w.isRunning():
-                    retiring = getattr(self, "_retiring_cloud_workers", None)
-                    if retiring is None:
-                        retiring = []
-                        self._retiring_cloud_workers = retiring
-                    retiring.append(w)
-                    def _drop_w(tw=w) -> None:
-                        try:
-                            retiring.remove(tw)
-                        except ValueError:
-                            pass
-                        try:
-                            tw.deleteLater()
-                        except RuntimeError:
-                            pass
-                    w.finished.connect(_drop_w)
-                    if not w.isRunning():
-                        _drop_w()
-                else:
-                    w.deleteLater()
+                retire_worker(w)
             except RuntimeError:
                 pass
 
@@ -1135,7 +1190,7 @@ class UploadPage(QWidget):
         self.progress.setVisible(True)
         self.lbl_cloud_status.setText("☁️ Refreshing dataset in place…")
 
-        reader = _CloudFileReadWorker(local_path, sheet_name=sheet_name, parent=self)
+        reader = _CloudFileReadWorker(local_path, sheet_name=sheet_name, parent=None)
         reader.loaded.connect(self._on_cloud_sync_frame_loaded)
         reader.failed.connect(self._on_cloud_sync_failed)
         reader.finished.connect(reader.deleteLater)
@@ -1383,7 +1438,7 @@ class UploadPage(QWidget):
 
         self._pending_multi_sync_model = None
         self._pending_multi_sync_polars = None
-        worker = DatasetComposeWorker(rebuilt, self)
+        worker = DatasetComposeWorker(rebuilt, None)
         worker.model_ready.connect(lambda m: setattr(self, "_pending_multi_sync_model", m))
         worker.polars_ready.connect(lambda ds: setattr(self, "_pending_multi_sync_polars", ds))
         worker.finished_ok.connect(self._on_multi_cloud_recompose_finished)
@@ -1523,11 +1578,12 @@ class UploadPage(QWidget):
         self.btn_db.setEnabled(False)
         self.btn_import.setEnabled(False)
         self.lbl_file.setText("Loading from database…")
-        worker = DatabaseLoadWorker(spec, self)
+        worker = DatabaseLoadWorker(spec, None)
         worker.finished_ok.connect(self._on_db_loaded)
         if mode == "replace":
             worker.polars_ready.connect(self.bridge.set_polars_dataset)
         worker.failed.connect(self._on_db_failed)
+        worker.finished.connect(worker.deleteLater)
         self._db_worker = worker
         worker.start()
 
@@ -1693,6 +1749,7 @@ class UploadPage(QWidget):
         self.btn_import.setEnabled(True)
         self.btn_combine.setEnabled(True)
         self.btn_db.setEnabled(True)
+        self.btn_sync_now.setEnabled(True)
 
     def _on_combine_datasets(self) -> None:
         """Open multi-file Union/Join composer and run composition off-thread."""
@@ -1710,7 +1767,7 @@ class UploadPage(QWidget):
         self.btn_db.setEnabled(False)
         self.lbl_file.setText(f"Combining datasets ({spec.get('mode', 'union')})…")
 
-        worker = DatasetComposeWorker(spec, self)
+        worker = DatasetComposeWorker(spec, None)
         worker.finished_ok.connect(self._on_compose_finished)
         worker.polars_ready.connect(self.bridge.set_polars_dataset)
         worker.model_ready.connect(self.bridge.set_data_model)
@@ -2122,7 +2179,7 @@ class UploadPage(QWidget):
             # Show transform tabs (now includes Column Classification as
             # its first tab, alongside Column Manager/Data Cleaner/etc.)
             self._transform_scroll.setVisible(True)
-            QTimer.singleShot(0, self._fit_table_splitter_to_preview)
+            QTimer.singleShot(0, self, self._fit_table_splitter_to_preview)
             if self._classifier_panel is not None:
                 saved_cls = self._saved_classification_for_current_table()
                 self._classifier_panel.set_dataframe(df, saved_classification=saved_cls)
@@ -2240,7 +2297,7 @@ class UploadPage(QWidget):
             # All rows), so the index gutter has to be re-measured -- this
             # is what stops a 6-digit-wide gutter on a 10-row preview.
             self._auto_fit_index_width()
-            QTimer.singleShot(0, self._fit_table_splitter_to_preview)
+            QTimer.singleShot(0, self, self._fit_table_splitter_to_preview)
 
     def _on_search(self, text: str) -> None:
         """Debounce entry point: restart the timer on every keystroke
@@ -2628,10 +2685,11 @@ class UploadPage(QWidget):
             file_path += ".csv"
 
         try:
-            if hasattr(df, "write_csv"):
-                df.write_csv(file_path)
+            safe_df = _sanitize_df_for_csv(df)
+            if hasattr(safe_df, "write_csv"):
+                safe_df.write_csv(file_path)
             else:
-                df.to_csv(file_path, index=False)
+                safe_df.to_csv(file_path, index=False)
             scope = (
                 f"{len(df):,} of {total:,} rows (filters applied)"
                 if filtered_out
