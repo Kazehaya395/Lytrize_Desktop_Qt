@@ -1,7 +1,7 @@
 # Privacy Policy, Lytrize Analytics Desktop
 
 **Effective Date:** December 12, 2026  
-**Last Updated:** December 26, 2026  
+**Last Updated:** December 31, 2026  
 **Application:** Lytrize Analytics Desktop ("Lytrize")  
 **Repository:** [https://github.com/Kazehaya395/lytrize_desktop](https://github.com/Kazehaya395/lytrize_desktop)  
 **Contact:** `vnat8638@gmail.com`
@@ -29,6 +29,13 @@ If you choose to connect an optional cloud storage account (**Google Drive / Goo
   - Lytrize cannot browse, modify or delete other files in your Google Drive that you have not explicitly granted.
 - **Microsoft OneDrive & SharePoint (`User.Read`, `Files.Read` and optionally `Sites.Read.All` for SharePoint):**
   - Used only to display your folders/document libraries inside Lytrize, check file change metadata (`eTag` / `lastModifiedDateTime`) and download selected datasets directly to your local machine.
+
+### Optional Cloud Data Warehouse Add-Ons
+If you choose to install an optional cloud data warehouse add-on (**Databricks SQL Warehouse**, **Snowflake Data Cloud** or **Google BigQuery**) by clicking **Install Add-On** in the Database dialog:
+
+- Lytrize downloads the official Apache-2.0 Python driver (`databricks-sql-connector`, `snowflake-connector-python` or `google-cloud-bigquery` plus `pyarrow`) into an isolated local folder (`addons/<warehouse>/`) without modifying system Python or OS keyrings.
+- Connections run directly from your local machine to your own warehouse account using your credentials (PAT, password, corporate SAML SSO, Service Account JSON or `gcloud` ADC).
+- Saved database connection profiles are stored in Lytrize's local encrypted credential store on your device; passwords, tokens and keys are automatically redacted from error banners/logs and are never stored in `lytrize.db` or exported in `.lybackup` Session Packages.
 
 ### Optional Online Map Tiles
 By default, **Map Plot** renders completely offline using bundled Natural Earth boundary data and MapLibre GL. Network requests to map tile providers occur **only** if you explicitly select an optional online satellite basemap inside Map Plot settings.

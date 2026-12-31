@@ -351,6 +351,12 @@ class SqlSource:
     """
 
     kind = "sql"
+    identifier_quote: str = '"'
+    table_part_pattern = _SIMPLE_IDENT
+
+    def _quote_ident(self, name: str) -> str:
+        q = self.identifier_quote or '"'
+        return q + str(name).replace(q, q + q) + q
 
     def __init__(self, *, connection: Any = None, uri: str = "",
                  query: str = "", table: str = "",
@@ -381,16 +387,17 @@ class SqlSource:
             raise DataSourceError("Pass either query= or table=, not both.")
         if table:
             parts = [p.strip() for p in table.split(".")]
-            if len(parts) > 2:
+            if len(parts) > 3:
                 raise DataSourceError(
-                    f"table={table!r} is not a plain (optionally schema-qualified) "
+                    f"table={table!r} is not a plain (optionally catalog/schema-qualified) "
                     "identifier; use query= for anything more complex.")
+            part_pat = getattr(self, "table_part_pattern", _SIMPLE_IDENT)
             for part in parts:
-                if not _SIMPLE_IDENT.match(part):
+                if not part_pat.match(part):
                     raise DataSourceError(
                         f"table={table!r} is not a plain identifier; "
                         "use query= for anything more complex.")
-            query = "SELECT * FROM " + ".".join(_quote_ident(p) for p in parts)
+            query = "SELECT * FROM " + ".".join(self._quote_ident(p) for p in parts)
         if not query:
             raise DataSourceError("SqlSource needs a query or a table.")
         _q_body = str(query).strip().rstrip(";").strip()

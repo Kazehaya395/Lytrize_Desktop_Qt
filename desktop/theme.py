@@ -181,7 +181,7 @@ _last_applied_qss_mode = None
 
 # Typography
 BASE_FONT_PT = 10
-HEADER_FONT_PT = 12
+HEADER_FONT_PT = 10
 TITLE_FONT_PT = 14
 
 
@@ -393,7 +393,8 @@ QTableView, QTableWidget {{ background: palette(window); color: palette(window-t
 QTableView::item, QTableWidget::item {{ padding: 4px 6px; }}
 QTableView::item:selected, QTableWidget::item:selected {{ background: {ACCENT_RGBA_SELECTED}; color: palette(window-text); }}
 QTableView::item:hover, QTableWidget::item:hover {{ background: {ACCENT_RGBA_HOVER}; }}
-QHeaderView::section {{ background: {t["header_bg"]}; color: {t["header_text"]}; border: none; border-bottom: 1px solid {t["border"]}; padding: 7px 8px; font-weight: 700; font-size: {HEADER_FONT_PT}pt; }}
+QHeaderView::section {{ background: {t["header_bg"]}; color: {t["header_text"]}; border: none; border-bottom: 1px solid {t["border"]}; padding: 4px 8px; font-weight: 600; font-size: {HEADER_FONT_PT}pt; }}
+QHeaderView::section:vertical {{ background: {t["index_bg"]}; color: {t["index_text"]}; border: none; border-bottom: 1px solid {t["border_subtle"]}; border-right: 1px solid {t["border"]}; padding: 1px 6px; font-weight: 400; font-size: 9pt; }}
 QTableCornerButton::section {{ background: {t["header_bg"]}; border: none; border-bottom: 1px solid {t["border"]}; }}
 """
 

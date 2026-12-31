@@ -42,6 +42,7 @@ log-journal/
 CHANGELOG.md
 docs/website/
 extra(Do Not read⁄touch this folder)/
+docs/experimental_lyra/
 
 # IDEs, editors & OS temporary files
 .vscode/
@@ -58,3 +59,12 @@ Thumbs.db
 backend/services/cloud_connectors/app_credentials.py
 .env
 .env.*
+
+# Cloud warehouse keys, encrypted tokens & local SQLite / backup files
+*.pem
+*.key
+*.p8
+*service_account*.json
+tokens.enc
+*.lybackup
+lytrize.db*

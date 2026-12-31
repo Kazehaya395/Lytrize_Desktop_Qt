@@ -9,7 +9,7 @@ One connector = one `.py` file. Drop it into a plugin directory, restart Lytrize
 `backend/services/connector_plugins.py` scans plugin directories in the following order (**later directories win on `kind` conflicts**, with an info log):
 
 1. **Bundled plugins:**
-   - Source checkout: `<repo>/plugins/` (ships with `postgres.py` and `duckdb.py`).
+   - Source checkout: `<repo>/plugins/` (ships with `postgres.py`, `duckdb.py`, `databricks.py`, `snowflake.py` and `bigquery.py`).
    - Packaged / frozen build: `<bundle>/_MEIPASS/plugins/` and `<exe_dir>/plugins/`.
 2. **Per-user add-ons:** `~/.lytrize/plugins/`
 3. **Environment override (opt-in):** `$LYTRIZE_PLUGINS_DIR` (`os.pathsep`-separated list, e.g., `/opt/team-plugins:/opt/experimental`). Requires **`LYTRIZE_ALLOW_CUSTOM_PLUGINS=1`** to be set explicitly so untrusted environment variables cannot inject arbitrary code.
@@ -81,7 +81,7 @@ class PostgresSource(SqlSource):
         ...
 ```
 
-See the bundled **`plugins/postgres.py`** (catalog query via `information_schema.tables`) and **`plugins/duckdb.py`** (DuckDB 2.x-compatible `information_schema.tables` query) for complete reference implementations.
+See the bundled **`plugins/postgres.py`** (catalog query via `information_schema.tables`), **`plugins/duckdb.py`** (DuckDB 2.x-compatible `information_schema.tables` query), **`plugins/databricks.py`** (Unity Catalog 1-query fast path + backtick quoting), **`plugins/snowflake.py`** (single-session `SHOW TABLES`/`SHOW VIEWS` + `ORGNAME-ACCOUNTNAME` normalization) and **`plugins/bigquery.py`** (free metadata API browsing + `addon_id` / `extra_fields` with `file_filter` file picker) for complete reference implementations.
 
 ---
 

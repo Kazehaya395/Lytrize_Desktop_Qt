@@ -8237,11 +8237,13 @@ class DashboardPage(QWidget):
         # be interpreted as legacy integer grid cells on restore; omitting the
         # slicer map made slicers jump back to their default positions.
         slicer_geom = dict(getattr(self, "_slicer_geom", {}) or {})
-        grid_fullwidth_json = json.dumps({
+        merged_live_geom = {
             **chart_geom, **kpi_geom,
             **{f"slicer:{key}": value for key, value in slicer_geom.items()},
             _MODE_KEY: _FREE_MODE,
-        }, allow_nan=False)
+        }
+        self.bridge.set("tile_geometry", merged_live_geom)
+        grid_fullwidth_json = json.dumps(merged_live_geom, allow_nan=False)
         # The 23-key style dict (colors, typography, layout density from
         # the dashboard style panel) was being read/applied correctly
         # during a live session but never persisted at all -- the DB
@@ -8746,10 +8748,86 @@ class DashboardPage(QWidget):
         of only living on the in-memory ChartCard instance."""
         self.bridge.set_chart_meta(uid, display_options=style)
 
+    def _sync_live_layout_to_saved_session(self, sid: int) -> None:
+        """Persist current title, session name, tiling mode and card geometry to *sid* before refresh."""
+        try:
+            from services import page_state
+            from services.database_service import get_session_meta, invalidate_sessions_cache, update_session_db
+            from services.chart_service import charts_to_json
+
+            user_id = self.bridge.get("user_id")
+            sm = get_session_meta(sid, user_id)
+            if not sm:
+                return
+            session_name = self.session_name.text().strip() or sm.get("session_name") or "Saved Session"
+            dash_title = self.dash_title.text()
+            layout_mode = "landscape" if self.layout_mode.currentText() == "Landscape" else "portrait"
+            grid_cols_n = int(self.bridge.get("grid_cols_n", sm.get("grid_cols_n") or 2))
+
+            active_charts = self._active_page_charts()
+            chart_geom, kpi_geom = self._current_geometry(
+                active_charts, self.bridge.get("kpis", []), grid_cols_n
+            )
+            slicer_geom = dict(getattr(self, "_slicer_geom", {}) or {})
+            merged_live_geom = {
+                **chart_geom, **kpi_geom,
+                **{f"slicer:{key}": value for key, value in slicer_geom.items()},
+                _MODE_KEY: _FREE_MODE,
+            }
+            self.bridge.set("tile_geometry", merged_live_geom)
+            self.bridge.set("editing_session_name", session_name)
+            self.bridge.set("dashboard_title", dash_title)
+            grid_fullwidth_json = json.dumps(merged_live_geom, allow_nan=False)
+            export_colours_json = json.dumps(self._export_style_dict())
+            pages_json = page_state.page_state_json(
+                page_state.assemble_from_bridge(self.bridge.get)
+            )
+
+            charts = self.bridge.get("charts", []) or []
+            if charts:
+                meta_map = {uid: self.bridge.get_chart_meta(uid) for uid, _, _ in charts}
+                notes = {uid: self.bridge.get_note(uid) for uid, _, _ in charts}
+                type_map = {
+                    uid: (
+                        self.bridge.get(f"chart_type_{uid}", "")
+                        or (fig.get("chart_type") if isinstance(fig, dict) else "")
+                        or ""
+                    )
+                    for uid, _, fig in charts
+                }
+                charts_json = charts_to_json(charts, notes=notes, meta_map=meta_map, type_map=type_map)
+            else:
+                charts_json = None
+
+            if charts_json is not None:
+                update_session_db(
+                    session_id=sid,
+                    session_name=session_name,
+                    charts_json=charts_json,
+                    analysis_types=self.bridge.get("selected_analyses", []) or json.loads(sm.get("analysis_types") or "[]"),
+                    user_id=user_id,
+                    dashboard_title=dash_title,
+                    kpis_json=json.dumps(self.bridge.get("kpis", []) or []),
+                    layout_mode=layout_mode,
+                    grid_cols_n=grid_cols_n,
+                    grid_order_json=sm.get("grid_order_json") or "[]",
+                    grid_fullwidth_json=grid_fullwidth_json,
+                    export_text_json=sm.get("export_text_json") or "{}",
+                    export_colours_json=export_colours_json,
+                    dataset_uri=sm.get("dataset_uri") or "",
+                    dataset_hash=sm.get("dataset_hash") or "",
+                    slicers_json=json.dumps(list(self.bridge.get("slicers", []) or [])),
+                    pages_json=pages_json,
+                )
+                invalidate_sessions_cache()
+        except Exception:
+            log.debug("Pre-refresh layout sync failed (non-fatal)", exc_info=True)
+
     def _on_open_dataset_refresh(self) -> None:
         """Jump to Backup & Restore's Update Session Dataset workflow."""
         sid = self.bridge.get("editing_session_id")
         if sid:
+            self._sync_live_layout_to_saved_session(sid)
             self.bridge.set("refresh_target_session_id", sid)
             self.navigate_requested.emit("profile")
         else:
@@ -9570,13 +9648,13 @@ class DashboardPage(QWidget):
                     self.bridge.set_data_model(RelationshipModel.from_json(sm.get("model_json")))
                 except Exception:
                     self.bridge.set_data_model(None)
+                resolved_sname = sm.get("session_name") or view_sname or "Saved Session"
+                self.bridge.set("editing_session_name", resolved_sname)
                 self.bridge.set("dashboard_title", sm.get("dashboard_title", ""))
                 self._syncing_widgets = True
                 try:
                     self.dash_title.setText(sm.get("dashboard_title", ""))
-                    self.session_name.setText(
-                        view_sname or sm.get("session_name") or "Saved Session"
-                    )
+                    self.session_name.setText(resolved_sname)
                     layout = sm.get("layout_mode", "portrait")
                     self.layout_mode.setCurrentText(
                         "Landscape" if layout == "landscape" else "Portrait"
@@ -9728,8 +9806,17 @@ class DashboardPage(QWidget):
                 # leaves what was just restored intact.
                 try:
                     from services import page_state
+                    saved_tiles_fallback = self.bridge.get("tile_geometry") or {}
                     page_state.apply_to_bridge(self.bridge.set,
                                                sm.get("pages_json"))
+                    if not (self.bridge.get("tile_geometry") or {}) and saved_tiles_fallback:
+                        self.bridge.set("tile_geometry", saved_tiles_fallback)
+                    # Re-sync per-page tiling mode, title visibility and theme widgets
+                    # AFTER pages_json is loaded into the bridge (the earlier sync ran
+                    # before apply_to_bridge and saw stale page state).
+                    self._sync_style_widgets_from_bridge()
+                    self._sync_page_title_toggle()
+                    self._sync_page_layout_mode_toggle()
                     self._page_render_sigs.clear()
                     canvas = getattr(self, "report_canvas", None)
                     if canvas is not None and hasattr(canvas, "clear_page_cache"):

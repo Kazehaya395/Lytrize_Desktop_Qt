@@ -235,6 +235,11 @@ class UploadPage(QWidget):
             "A row limit is applied server-side, so an exploratory load\n"
             "cannot materialise an entire production table.")
         header.addWidget(self.btn_db)
+        self.btn_edit_query = QPushButton("Edit Query")
+        self.btn_edit_query.setProperty("kind", "secondary")
+        self.btn_edit_query.setToolTip("Edit the active database table or LyQL query and reload.")
+        self.btn_edit_query.setVisible(False)
+        header.addWidget(self.btn_edit_query)
         root.addLayout(header)
 
         # -- File info + Cloud Sync bar --
@@ -528,6 +533,7 @@ class UploadPage(QWidget):
         self.btn_combine.clicked.connect(self._on_combine_datasets)
         self.btn_new_table.clicked.connect(self._on_new_table)
         self.btn_db.clicked.connect(self._on_db_import)
+        self.btn_edit_query.clicked.connect(self._on_edit_db_query)
         self.btn_go_analysis.clicked.connect(self._on_go_analysis)
         self.preview_mode.currentIndexChanged.connect(self._on_preview_mode)
         self.search_box.textChanged.connect(self._on_search)
@@ -1637,6 +1643,38 @@ class UploadPage(QWidget):
                             source_spec=source_spec)
         self.btn_db.setEnabled(True)
         self.btn_import.setEnabled(True)
+        if hasattr(self, "btn_edit_query"):
+            self.btn_edit_query.setVisible(True)
+
+    def _on_edit_db_query(self) -> None:
+        """Re-open DatabaseDialog pre-filled with the active database connection and query."""
+        from desktop.widgets.database_dialog import DatabaseDialog
+
+        active_spec = getattr(self, "_db_spec", None) or {}
+        if not active_spec:
+            self._on_db_import()
+            return
+        dialog = DatabaseDialog(self)
+        dialog.prefill_from_spec(active_spec)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        spec = dialog.load_spec()
+        if not spec:
+            return
+        self._pending_import_mode = "replace"
+        self._db_spec = dict(spec)
+        self.progress.setVisible(True)
+        self.progress.setValue(10)
+        self.btn_db.setEnabled(False)
+        self.btn_import.setEnabled(False)
+        self.lbl_file.setText("Reloading from database…")
+        worker = DatabaseLoadWorker(spec, None)
+        worker.finished_ok.connect(self._on_db_loaded)
+        worker.polars_ready.connect(self.bridge.set_polars_dataset)
+        worker.failed.connect(self._on_db_failed)
+        worker.finished.connect(worker.deleteLater)
+        self._db_worker = worker
+        worker.start()
 
     def _on_db_failed(self, error: str) -> None:
         """Handle the db failed event."""
@@ -2133,7 +2171,7 @@ class UploadPage(QWidget):
         # _ingest_loaded. _on_preview_mode slices AND re-fits the gutter.
         self._on_preview_mode()
         self._update_preview_label()
-        self._build_filter_row(df)
+        self._build_filter_row(df.drop("__ly_row_id") if (df is not None and "__ly_row_id" in df.columns) else df)
         # Size the columns to the data once the column set is known, capped
         # to a head slice (see resizable_table.fit_columns_to_content) so a
         # 1.3M-row frame never stalls the fit. Done here, not on every
@@ -2144,6 +2182,12 @@ class UploadPage(QWidget):
             self.btn_go_analysis.setEnabled(True)
             self.btn_save_csv.setEnabled(True)
             self.btn_clear_data.setEnabled(True)
+            try:
+                vis_cols = sum(1 for c in df.columns if c != "__ly_row_id")
+                disp_name = str(self.bridge.get("file_name") or self._current_file or "Loaded dataset").strip()
+                self.lbl_file.setText(f"{disp_name} — {df.shape[0]:,} rows × {vis_cols} columns")
+            except Exception:
+                pass
             # Restore Cloud Sync bar if a cloud-backed saved session (single or composed) was opened
             src_spec = self.bridge.get("source_spec")
             if isinstance(src_spec, dict) and isinstance(src_spec.get("cloud_ref"), dict) and src_spec["cloud_ref"].get("file_id"):
@@ -2368,6 +2412,8 @@ class UploadPage(QWidget):
         profile changed since (a Dtype Transformer conversion) are
         re-derived; nothing is ever dropped.
         """
+        if "__ly_row_id" in df.columns:
+            df = df.drop("__ly_row_id")
         roles = resolve_roles(
             df,
             explicit=self._confirmed_classification(),
@@ -2470,6 +2516,8 @@ class UploadPage(QWidget):
         df = self.bridge.df
         if df is None:
             return None
+        if "__ly_row_id" in df.columns:
+            df = df.drop("__ly_row_id")
         try:
             text = (getattr(self, "_pending_search_text", "") or "").strip()
             if text:

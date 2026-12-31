@@ -1,6 +1,6 @@
-# Cloud Warehouse Extension Guide (Dormant in v2.0.0)
+# Cloud Warehouse Extension Guide (v2.0.0)
 
-> **Status:** Dormant by design in `v2.0.0`. All seams are present, tested and inert in production so future versions can ship big cloud data warehouse connectors (Snowflake, BigQuery, Redshift, Databricks, ClickHouse, Trino) as drop-in plugins without refactoring core Lytrize modules.
+> **Status:** **Active in `v2.0.0`.** Three cloud data warehouse connectors ship as verified one-click isolated add-ons via `backend/services/addon_manager.py`: **Databricks SQL Warehouse** (`plugins/databricks.py`), **Snowflake Data Cloud** (`plugins/snowflake.py`) and **Google BigQuery** (`plugins/bigquery.py`). Experimental plugin gating (`experimental=True`) and `DirectQuery` pushdown seams remain ready for future warehouses (such as Amazon Redshift, ClickHouse and Trino).
 
 ---
 

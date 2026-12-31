@@ -1,7 +1,7 @@
 # Terms of Service, Lytrize Analytics Desktop
 
 **Effective Date:** December 12, 2026  
-**Last Updated:** December 26, 2026  
+**Last Updated:** December 31, 2026  
 **Application:** Lytrize Analytics Desktop ("Lytrize")  
 **Repository:** [https://github.com/Kazehaya395/lytrize_desktop](https://github.com/Kazehaya395/lytrize_desktop)  
 **Contact:** `vnat8638@gmail.com`
@@ -29,10 +29,10 @@ Lytrize is distributed under the **MIT + NO CLAUDE License (MITNC-1.0)** (`Licen
 
 ## 4. Optional Third-Party Cloud Integrations
 
-Lytrize provides optional connectors to third-party services including **Google Drive / Google Sheets**, **Microsoft OneDrive** and **Microsoft SharePoint**:
+Lytrize provides optional connectors and one-click add-ons for third-party services including **Google Drive / Google Sheets**, **Microsoft OneDrive**, **Microsoft SharePoint**, **Databricks SQL Warehouse**, **Snowflake Data Cloud** and **Google BigQuery**:
 
 - Your use of those services remains governed by the respective third-party terms (such as Google's Terms of Service and Microsoft's Services Agreement) and your organization's IT policies.
-- Lytrize is not affiliated with, endorsed by or sponsored by Google LLC or Microsoft Corporation.
+- Lytrize is not affiliated with, endorsed by or sponsored by Google LLC, Microsoft Corporation, Databricks Inc. or Snowflake Inc.
 - Cloud connector availability depends on third-party APIs, quotas and network connectivity, which may change or become temporarily unavailable outside our control. Some enterprise integrations (such as SharePoint document libraries) are provided on a best-effort basis and may require additional testing in your specific tenant environment.
 
 ---

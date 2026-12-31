@@ -39,18 +39,18 @@ import logging
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
-    QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-    QPlainTextEdit, QProgressBar, QPushButton, QRadioButton, QSizePolicy,
-    QSpinBox, QVBoxLayout, QWidget,
+    QApplication, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
+    QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+    QMenu, QPlainTextEdit, QProgressBar, QPushButton, QRadioButton, QScrollArea, QSizePolicy,
+    QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 log = logging.getLogger(__name__)
 
 from services.connector_plugins import (
-    ConnectorSpec, PluginLoadResult, compose_uri, driver_status,
+    ConnectorSpec, PluginLoadResult, compose_uri, driver_available, driver_status,
     filter_visible_specs,
     load_connector_plugins,
 )
@@ -59,11 +59,19 @@ _DEFAULT_SCHEMAS = frozenset({"", "public", "main"})
 
 
 def _table_identifier(entry: dict) -> str:
-    """Return the plain ``table`` or ``schema.table`` identifier for a catalog entry."""
+    """Return ``table``, ``schema.table`` or 3-part ``catalog/database/project.schema.table``."""
+    top = str(
+        entry.get("catalog")
+        or entry.get("database")
+        or entry.get("project")
+        or ""
+    ).strip()
     schema = str(entry.get("schema") or "").strip()
     name = str(entry.get("name") or "").strip()
     if not name:
         return ""
+    if top and schema:
+        return f"{top}.{schema}.{name}"
     if schema.lower() in _DEFAULT_SCHEMAS:
         return name
     return f"{schema}.{name}"
@@ -157,6 +165,42 @@ class _TestWorker(QThread):
             self.failed.emit(_redact(str(exc)))
 
 
+class _PreviewWorker(QThread):
+    """Fetch a fast 20-row preview off the UI thread before importing."""
+
+    preview_ready = Signal(list, list, float)  # columns, rows, elapsed_sec
+    failed = Signal(str)
+
+    def __init__(self, spec: dict, limit: int = 20, parent=None) -> None:
+        super().__init__(parent)
+        self._spec = dict(spec or {})
+        self._limit = max(1, int(limit))
+
+    def run(self) -> None:
+        import time
+        try:
+            from services import data_source as ds
+            spec = self._spec
+            kwargs = {"limit": self._limit, "engine": spec.get("engine", "")}
+            if spec.get("table"):
+                kwargs["table"] = spec["table"]
+            else:
+                kwargs["query"] = spec.get("query", "SELECT 1")
+            source = ds.make_source(spec.get("kind", "sql"), uri=spec.get("uri", ""), **kwargs)
+            started = time.monotonic()
+            df = source.lazy_frame().collect()
+            elapsed = time.monotonic() - started
+            if "__ly_row_id" in df.columns:
+                df = df.drop("__ly_row_id")
+            cols = [str(c) for c in df.columns]
+            rows = [[("" if v is None else str(v)) for v in row] for row in df.iter_rows()]
+            self.preview_ready.emit(cols, rows, elapsed)
+        except Exception as exc:
+            from services.data_source import _redact
+            log.debug("database preview failed", exc_info=True)
+            self.failed.emit(_redact(str(exc)))
+
+
 class _ListTablesWorker(QThread):
     """Fetch available tables and views off the UI thread."""
 
@@ -196,14 +240,34 @@ class _ListTablesWorker(QThread):
             self.failed.emit(_redact(str(exc)))
 
 
+class _AddonInstallWorker(QThread):
+    """Install a connector add-on into its isolated local folder off the UI thread."""
+
+    progress = Signal(str)
+    done_result = Signal(dict)
+
+    def __init__(self, addon_id: str, parent=None) -> None:
+        super().__init__(parent)
+        self._addon_id = str(addon_id or "").strip()
+
+    def run(self) -> None:
+        try:
+            from services.addon_manager import install_addon
+            res = install_addon(self._addon_id, progress_cb=self.progress.emit)
+        except Exception as exc:
+            res = {"ok": False, "addon_id": self._addon_id, "error": str(exc)}
+        self.done_result.emit(res)
+
+
 class DatabaseDialog(QDialog):
     """Collect a database connection + what to read; return a load spec."""
 
     DEFAULT_LIMIT = 500_000
 
-    def __init__(self, parent=None) -> None:
+    def __init__(self, parent=None, *, accept_label: str = "Load into Lytrize") -> None:
         """Initialize the instance and its state."""
         super().__init__(parent)
+        self._accept_label = str(accept_label or "Load into Lytrize")
         self.setWindowTitle("Connect to database")
         self.setMinimumWidth(580)
 
@@ -213,17 +277,40 @@ class DatabaseDialog(QDialog):
         self._specs.append(_core_sql_spec())
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 14, 16, 14)
-        root.setSpacing(10)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(8)
 
-        # -- Driver availability (selected connector) ------------------------
+        self._scroll_area = QScrollArea()
+        self._scroll_area.setWidgetResizable(True)
+        self._scroll_area.setFrameShape(QFrame.NoFrame)
+        self._scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._scroll_body = QWidget()
+        body = QVBoxLayout(self._scroll_body)
+        body.setContentsMargins(0, 0, 4, 0)
+        body.setSpacing(8)
+        self._scroll_area.setWidget(self._scroll_body)
+        root.addWidget(self._scroll_area, 1)
+
+        # -- Driver availability + one-click add-on install ------------------
+        self._addon_worker: Optional[_AddonInstallWorker] = None
+        self._extra_inputs: dict[str, QLineEdit] = {}
+        self._extra_rows: list[QWidget] = []
+        driver_row = QHBoxLayout()
+        driver_row.setSpacing(6)
         self.lbl_driver = QLabel("")
         self.lbl_driver.setWordWrap(True)
         self.lbl_driver.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Maximum)
         self.lbl_driver.setStyleSheet(
             "font-size: 11px; padding: 6px 8px; border-radius: 4px;"
             " background: palette(alternate-base);")
-        root.addWidget(self.lbl_driver)
+        driver_row.addWidget(self.lbl_driver, 1)
+        self.btn_install_addon = QPushButton("Install Add-On")
+        self.btn_install_addon.setToolTip(
+            "Download and install this connector driver into Lytrize's isolated local add-ons folder.")
+        self.btn_install_addon.clicked.connect(self._on_install_addon)
+        self.btn_install_addon.setVisible(False)
+        driver_row.addWidget(self.btn_install_addon)
+        body.addLayout(driver_row)
 
         if self._load.failures:
             file_list = ", ".join(Path(f).name for f, _ in self._load.failures)
@@ -237,7 +324,7 @@ class DatabaseDialog(QDialog):
                 " background: #7f1d1d; color: #fecaca;")
             self.lbl_plugin_failures.setToolTip(
                 "\n".join(f"{f}: {why}" for f, why in self._load.failures))
-            root.addWidget(self.lbl_plugin_failures)
+            body.addWidget(self.lbl_plugin_failures)
 
         # -- Connector + reader ---------------------------------------------
         kind_row = QHBoxLayout()
@@ -258,7 +345,26 @@ class DatabaseDialog(QDialog):
             "How the query is executed for non-sqlite URIs.\n"
             "Auto picks the driver polars prefers (connectorx).")
         kind_row.addWidget(self.cb_engine, 1)
-        root.addLayout(kind_row)
+        body.addLayout(kind_row)
+
+        # -- Saved encrypted connections (local file, zero OS keyring) -------
+        saved_row = QHBoxLayout()
+        saved_row.setSpacing(6)
+        saved_row.addWidget(QLabel("Saved"))
+        self.cb_saved_profiles = QComboBox()
+        self.cb_saved_profiles.setToolTip(
+            "Locally encrypted connection profiles stored inside Lytrize's data folder.")
+        self.cb_saved_profiles.currentIndexChanged.connect(self._on_saved_profile_selected)
+        saved_row.addWidget(self.cb_saved_profiles, 1)
+        self.btn_save_profile = QPushButton("Save")
+        self.btn_save_profile.setToolTip("Save current connection fields encrypted locally")
+        self.btn_save_profile.clicked.connect(self._on_save_profile)
+        saved_row.addWidget(self.btn_save_profile)
+        self.btn_delete_profile = QPushButton("Delete")
+        self.btn_delete_profile.setToolTip("Delete selected saved connection profile")
+        self.btn_delete_profile.clicked.connect(self._on_delete_profile)
+        saved_row.addWidget(self.btn_delete_profile)
+        body.addLayout(saved_row)
 
         # -- Connection mode: fields vs URI ----------------------------------
         mode_row = QHBoxLayout()
@@ -268,7 +374,7 @@ class DatabaseDialog(QDialog):
         mode_row.addWidget(self.rb_fields)
         mode_row.addWidget(self.rb_uri)
         mode_row.addStretch()
-        root.addLayout(mode_row)
+        body.addLayout(mode_row)
 
         self.fields_box = QWidget()
         form = QFormLayout(self.fields_box)
@@ -296,13 +402,15 @@ class DatabaseDialog(QDialog):
         self.le_database = QLineEdit()
         self.le_database.setPlaceholderText("lytrize")
         form.addRow("Database", self.le_database)
+        self._lbl_user = QLabel("User")
         self.le_user = QLineEdit()
         self.le_user.setPlaceholderText("username")
-        form.addRow("User", self.le_user)
+        form.addRow(self._lbl_user, self.le_user)
+        self._lbl_password = QLabel("Password")
         self.le_password = QLineEdit()
         self.le_password.setEchoMode(QLineEdit.Password)
         self.le_password.setPlaceholderText("password (never logged)")
-        form.addRow("Password", self.le_password)
+        form.addRow(self._lbl_password, self.le_password)
         self.cb_sslmode = QComboBox()
         form.addRow("SSL mode", self.cb_sslmode)
         self.lbl_sql_note = QLabel(
@@ -311,7 +419,7 @@ class DatabaseDialog(QDialog):
         self.lbl_sql_note.setStyleSheet("font-size: 10px; color: palette(dark);")
         self.lbl_sql_note.setVisible(False)
         form.addRow("", self.lbl_sql_note)
-        root.addWidget(self.fields_box)
+        body.addWidget(self.fields_box)
 
         self.uri_box = QWidget()
         uri_lay = QVBoxLayout(self.uri_box)
@@ -323,7 +431,7 @@ class DatabaseDialog(QDialog):
             "The full connection URI. Quotes/encoding are your "
             "responsibility here; use Fields mode for automatic encoding.")
         uri_lay.addWidget(self.le_uri)
-        root.addWidget(self.uri_box)
+        body.addWidget(self.uri_box)
         self.uri_box.setVisible(False)
 
         self.rb_fields.toggled.connect(self._on_mode_toggled)
@@ -348,7 +456,7 @@ class DatabaseDialog(QDialog):
         table_row.setSpacing(6)
         self.le_table = QLineEdit()
         self.le_table.setPlaceholderText(
-            "table or schema.table — plain identifiers only")
+            "table, schema.table or catalog.schema.table")
         table_row.addWidget(self.le_table, 1)
         self.btn_browse_tables = QPushButton("Browse tables")
         self.btn_browse_tables.setProperty("kind", "secondary")
@@ -372,11 +480,27 @@ class DatabaseDialog(QDialog):
         self.le_table_filter.textChanged.connect(self._on_filter_tables)
         tables_lay.addWidget(self.le_table_filter)
         self.lw_tables = QListWidget()
-        self.lw_tables.setMaximumHeight(150)
+        self.lw_tables.setMaximumHeight(96)
         self.lw_tables.setAlternatingRowColors(True)
         self.lw_tables.itemClicked.connect(self._on_table_item_clicked)
         self.lw_tables.itemDoubleClicked.connect(self._on_table_item_double_clicked)
+        self.lw_tables.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.lw_tables.customContextMenuRequested.connect(self._on_table_context_menu)
         tables_lay.addWidget(self.lw_tables)
+        tbl_actions = QHBoxLayout()
+        tbl_actions.setSpacing(6)
+        self.btn_copy_table = QPushButton("Copy name")
+        self.btn_copy_table.setProperty("kind", "secondary")
+        self.btn_copy_table.setToolTip("Copy selected table identifier to clipboard for LyQL queries")
+        self.btn_copy_table.clicked.connect(self._on_copy_selected_table)
+        tbl_actions.addWidget(self.btn_copy_table)
+        self.btn_query_table = QPushButton("Query in LyQL")
+        self.btn_query_table.setProperty("kind", "secondary")
+        self.btn_query_table.setToolTip("Switch to LyQL mode with a SELECT starter query for this table")
+        self.btn_query_table.clicked.connect(self._on_query_selected_table)
+        tbl_actions.addWidget(self.btn_query_table)
+        tbl_actions.addStretch()
+        tables_lay.addLayout(tbl_actions)
         self.tables_box.setVisible(False)
         what_lay.addWidget(self.tables_box)
 
@@ -403,7 +527,7 @@ class DatabaseDialog(QDialog):
         limit_row.addWidget(self.lbl_limit_note)
         limit_row.addStretch()
         what_lay.addLayout(limit_row)
-        root.addWidget(what)
+        body.addWidget(what)
         self.rb_table.toggled.connect(self._on_source_toggled)
 
         # -- Test connection ---------------------------------------------------
@@ -415,16 +539,57 @@ class DatabaseDialog(QDialog):
             "or a 1-row probe on the selected table/query).")
         self.btn_test.clicked.connect(self._on_test)
         test_row.addWidget(self.btn_test)
+        self.btn_preview = QPushButton("Preview (20 rows)")
+        self.btn_preview.setProperty("kind", "secondary")
+        self.btn_preview.setToolTip("Run a fast 20-row preview of the selected table or LyQL query before importing.")
+        self.btn_preview.clicked.connect(self._on_preview)
+        test_row.addWidget(self.btn_preview)
         self.lbl_status = QLabel("")
+        self.lbl_status.setTextFormat(Qt.PlainText)
         self.lbl_status.setWordWrap(True)
+        self.lbl_status.setMaximumHeight(56)
         self.lbl_status.setStyleSheet("font-size: 11px;")
         test_row.addWidget(self.lbl_status, 1)
-        root.addLayout(test_row)
+        body.addLayout(test_row)
 
-        # -- Dialog buttons -----------------------------------------------------
+        self.preview_box = QWidget()
+        self.preview_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        pv_lay = QVBoxLayout(self.preview_box)
+        pv_lay.setContentsMargins(0, 2, 0, 2)
+        pv_lay.setSpacing(4)
+        pv_hdr = QHBoxLayout()
+        pv_hdr.setContentsMargins(0, 0, 0, 0)
+        pv_hdr.setSpacing(6)
+        self.lbl_preview_info = QLabel("")
+        self.lbl_preview_info.setStyleSheet("font-size: 11px; color: palette(dark);")
+        pv_hdr.addWidget(self.lbl_preview_info, 1)
+        self.btn_clear_preview = QPushButton("Clear preview")
+        self.btn_clear_preview.setProperty("kind", "secondary")
+        self.btn_clear_preview.setToolTip("Clear and hide the preview table.")
+        self.btn_clear_preview.clicked.connect(self._on_clear_preview)
+        pv_hdr.addWidget(self.btn_clear_preview)
+        pv_lay.addLayout(pv_hdr)
+        self.tbl_preview = QTableWidget()
+        self.tbl_preview.setMinimumHeight(150)
+        self.tbl_preview.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.tbl_preview.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.tbl_preview.setAlternatingRowColors(True)
+        self.tbl_preview.verticalHeader().setDefaultSectionSize(24)
+        self.tbl_preview.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        pv_lay.addWidget(self.tbl_preview, 1)
+        self.preview_box.setVisible(False)
+        body.addWidget(self.preview_box, 1)
+
+        # -- Dialog buttons (pinned footer, never pushed off-screen) ------------
+        footer_sep = QFrame()
+        footer_sep.setFrameShape(QFrame.HLine)
+        footer_sep.setFrameShadow(QFrame.Sunken)
+        root.addWidget(footer_sep)
+
         buttons = QDialogButtonBox(QDialogButtonBox.Cancel)
+        self._footer_buttons = buttons
         self.btn_load = buttons.addButton(
-            "Load into Lytrize", QDialogButtonBox.AcceptRole)
+            self._accept_label, QDialogButtonBox.AcceptRole)
         self.btn_load.setProperty("kind", "primary")
         buttons.rejected.connect(self.reject)
         buttons.accepted.connect(self._on_load)
@@ -432,21 +597,54 @@ class DatabaseDialog(QDialog):
 
         self._test_worker: Optional[_TestWorker] = None
         self._tables_worker: Optional[_ListTablesWorker] = None
+        self._preview_worker: Optional[_PreviewWorker] = None
         self._discovered_tables: list[dict] = []
         self.cb_kind.currentIndexChanged.connect(self._on_connector_changed)
         self._on_connector_changed(0)
 
     # -- UI state --------------------------------------------------------------
     def _fit_dialog_height(self) -> None:
-        """Shrink or expand dialog height to fit visible fields without dead space."""
+        """Shrink or expand dialog height to fit visible fields while keeping the pinned footer on-screen."""
+        if getattr(self, "_scroll_body", None) is not None and self._scroll_body.layout() is not None:
+            self._scroll_body.layout().activate()
         lay = self.layout()
         if lay is not None:
             lay.activate()
-        self.adjustSize()
+        body_hint = (
+            self._scroll_body.sizeHint()
+            if getattr(self, "_scroll_body", None) is not None
+            else self.sizeHint()
+        )
+        footer_h = (
+            self._footer_buttons.sizeHint().height()
+            if getattr(self, "_footer_buttons", None) is not None
+            else 36
+        )
+        target_w = max(self.width(), body_hint.width() + 36, 580)
+        target_h = body_hint.height() + footer_h + 44
+        if getattr(self, "preview_box", None) is not None and self.preview_box.isVisible():
+            target_w = max(target_w, 760)
+            target_h = max(target_h, self.height())
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            target_w = min(target_w, int(avail.width() * 0.88))
+            target_h = min(target_h, int(avail.height() * 0.84))
+            self.resize(target_w, target_h)
+            if self.isVisible():
+                cur_x, cur_y = self.x(), self.y()
+                new_x = max(avail.left() + 8, min(cur_x, avail.right() - target_w - 8))
+                new_y = max(avail.top() + 8, min(cur_y, avail.bottom() - target_h - 8))
+                if (new_x, new_y) != (cur_x, cur_y):
+                    self.move(new_x, new_y)
+            return
+        self.resize(target_w, target_h)
 
     def _on_mode_toggled(self, fields_on: bool) -> None:
         """Handle the mode toggled event."""
         self._clear_table_explorer()
+        if getattr(self, "preview_box", None) is not None and self.preview_box.isVisible():
+            self._on_clear_preview()
         self.fields_box.setVisible(bool(fields_on))
         self.uri_box.setVisible(not fields_on)
         self._fit_dialog_height()
@@ -505,22 +703,44 @@ class DatabaseDialog(QDialog):
         is_duckdb = spec.kind == "duckdb"
         is_file_db = is_sql or is_duckdb
 
-        # port + SSL fields follow the connector's own capabilities
+        # port + SSL + auth_mode fields follow the connector's own capabilities
+        auth_mode = str(getattr(spec, "auth_mode", "basic") or "basic").lower()
+        is_token_auth = auth_mode == "token"
+        is_keypair_auth = auth_mode == "keypair"
         self._form.setRowVisible(self.sb_port, not is_file_db and bool(spec.default_port))
-        self._form.setRowVisible(self.le_database, not is_file_db)
-        self._form.setRowVisible(self.le_user, not is_file_db)
-        self._form.setRowVisible(self.le_password, not is_file_db)
+        self._form.setRowVisible(self.le_database, not is_file_db and not is_token_auth and not is_keypair_auth)
+        self.le_database.setPlaceholderText(
+            "optional (leave blank to browse all)" if spec.kind == "snowflake" else "lytrize"
+        )
+        self._form.setRowVisible(self.le_user, not is_file_db and not is_token_auth and not is_keypair_auth)
+        self._form.setRowVisible(self.le_password, not is_file_db and not is_keypair_auth)
+        self._lbl_password.setText("Access Token" if is_token_auth else "Password")
+        self.le_password.setPlaceholderText(
+            "dapi... personal access token (never logged)" if is_token_auth
+            else "password (never logged)"
+        )
         has_ssl = (not is_file_db) and bool(spec.ssl_modes)
         self._form.setRowVisible(self.cb_sslmode, has_ssl)
         self.btn_browse.setVisible(is_file_db)
-        self._lbl_host.setText("Database file" if is_file_db else "Host")
+        custom_host_label = str(getattr(spec, "host_label", "") or "").strip()
+        self._lbl_host.setText(
+            custom_host_label or ("Database file" if is_file_db else "Host")
+        )
+        custom_user_label = str(getattr(spec, "user_label", "") or "").strip()
+        self._lbl_user.setText(custom_user_label or "User")
+        custom_user_ph = str(getattr(spec, "user_placeholder", "") or "").strip()
+        self.le_user.setPlaceholderText(custom_user_ph or "username")
         self.lbl_sql_note.setVisible(is_sql)
-        if is_duckdb:
+        custom_host_ph = str(getattr(spec, "host_placeholder", "") or "").strip()
+        if custom_host_ph:
+            self.le_host.setPlaceholderText(custom_host_ph)
+        elif is_duckdb:
             self.le_host.setPlaceholderText("/path/to/analytics.duckdb")
         elif is_sql:
             self.le_host.setPlaceholderText("/path/to/file.db")
         else:
             self.le_host.setPlaceholderText("localhost")
+        self._rebuild_extra_fields(spec)
 
         if spec.default_port:
             self.sb_port.setValue(int(spec.default_port))
@@ -538,18 +758,32 @@ class DatabaseDialog(QDialog):
             self.le_uri.setPlaceholderText(
                 "postgresql://user:pass@host:5432/db  or  sqlite:///path.db")
         elif spec.uri_template:
-            host = self.le_host.text().strip() or "host"
+            host = self.le_host.text().strip() or (str(getattr(spec, "host_placeholder", "") or "").split(" ", 1)[0]) or "host"
+            extra_ph = {
+                str(f.get("key")): str(f.get("placeholder") or f.get("default") or "")
+                for f in tuple(getattr(spec, "extra_fields", ()) or ())
+                if f.get("key") and f.get("required")
+            }
+            if spec.kind == "snowflake" and "warehouse" not in extra_ph:
+                extra_ph["warehouse"] = "COMPUTE_WH"
+            elif spec.kind == "bigquery":
+                extra_ph.setdefault("credentials_path", "/path/to/key.json")
+                extra_ph.setdefault("dataset", "my_dataset")
+            pw_ph = "dapi_token" if is_token_auth else ("" if is_keypair_auth else "pass")
+            db_ph = "" if (is_token_auth or is_keypair_auth) else "db"
             self.le_uri.setPlaceholderText(
                 compose_uri(spec, host=host, port=spec.default_port or 0,
-                            database="db", user="user", password="pass",
-                            sslmode=self.cb_sslmode.currentText()))
+                            database=db_ph, user="user", password=pw_ph,
+                            sslmode=self.cb_sslmode.currentText(),
+                            extra=extra_ph))
 
         can_browse = (
             spec.kind in ("postgres", "duckdb", "sql")
             or "schema_browse" in getattr(spec, "capabilities", ())
         )
         self.btn_browse_tables.setVisible(can_browse)
-        self.lbl_driver.setText(driver_status(spec))
+        self._refresh_driver_banner(spec)
+        self._refresh_saved_profiles(spec.kind)
         self._fit_dialog_height()
 
     # -- Building the load spec -------------------------------------------------
@@ -569,6 +803,7 @@ class DatabaseDialog(QDialog):
             password="" if is_file_db else self.le_password.text(),
             sslmode=(self.cb_sslmode.currentText()
                      if (not is_file_db and spec.ssl_modes) else spec.default_ssl),
+            extra=self._extra_values(),
         )
 
     def _connection_spec(self) -> Optional[dict]:
@@ -639,7 +874,63 @@ class DatabaseDialog(QDialog):
             from services.data_source import _redact
             self._set_status(_redact(str(exc)), error=True)
             return None
+        load_spec["_dialog_fields"] = {
+            "mode": "uri" if self.rb_uri.isChecked() else "fields",
+            "host": self.le_host.text().strip(),
+            "port": int(self.sb_port.value()),
+            "database": self.le_database.text().strip(),
+            "user": self.le_user.text().strip(),
+            "password": self.le_password.text(),
+            "sslmode": self.cb_sslmode.currentText(),
+            "extra": self._extra_values(),
+            "uri_text": self.le_uri.text().strip() if self.rb_uri.isChecked() else "",
+        }
         return load_spec
+
+    def prefill_from_spec(self, spec: dict) -> None:
+        """Pre-populate the dialog from an active database spec (for Edit Query)."""
+        if not spec:
+            return
+        kind = str(spec.get("kind") or "").strip().lower()
+        for i in range(self.cb_kind.count()):
+            cspec = self.cb_kind.itemData(i)
+            item_kind = cspec if isinstance(cspec, str) else getattr(cspec, "kind", "")
+            if str(item_kind or "").strip().lower() == kind:
+                self.cb_kind.setCurrentIndex(i)
+                break
+        fields = spec.get("_dialog_fields") or {}
+        if fields.get("mode") == "uri" and fields.get("uri_text"):
+            self.rb_uri.setChecked(True)
+            self.le_uri.setText(str(fields.get("uri_text") or ""))
+        elif fields:
+            self.rb_fields.setChecked(True)
+            self.le_host.setText(str(fields.get("host") or ""))
+            if fields.get("port"):
+                try:
+                    self.sb_port.setValue(int(fields["port"]))
+                except Exception:
+                    pass
+            self.le_database.setText(str(fields.get("database") or ""))
+            self.le_user.setText(str(fields.get("user") or ""))
+            self.le_password.setText(str(fields.get("password") or ""))
+            extra = fields.get("extra") or {}
+            for k, edit in self._extra_inputs.items():
+                if k in extra:
+                    edit.setText(str(extra.get(k) or ""))
+        if spec.get("query"):
+            self.rb_query.setChecked(True)
+            self.te_query.setPlainText(str(spec.get("query") or ""))
+        elif spec.get("table"):
+            self.rb_table.setChecked(True)
+            self.le_table.setText(str(spec.get("table") or ""))
+        if spec.get("limit") is not None:
+            try:
+                self.sb_limit.setValue(int(spec["limit"]))
+            except Exception:
+                pass
+        else:
+            self.sb_limit.setValue(0)
+        self._fit_dialog_height()
 
     def load_spec(self) -> Optional[dict]:
         """The validated spec, available after Load is pressed."""
@@ -700,8 +991,8 @@ class DatabaseDialog(QDialog):
             item.setData(Qt.UserRole, ident)
             schema = str(entry.get("schema") or "").strip()
             kind = str(entry.get("type") or "").strip()
-            if schema:
-                item.setToolTip(f"{schema}.{entry.get('name', '')} ({kind or 'table'})")
+            if ident:
+                item.setToolTip(f"{ident} ({kind or 'table'})")
             self.lw_tables.addItem(item)
             if current_table and ident == current_table:
                 item.setSelected(True)
@@ -751,11 +1042,134 @@ class DatabaseDialog(QDialog):
         if self.le_table.text().strip():
             self._on_load()
 
+    def _selected_table_ident(self) -> str:
+        item = self.lw_tables.currentItem()
+        if item is not None:
+            ident = str(item.data(Qt.UserRole) or "").strip()
+            if ident:
+                return ident
+        return self.le_table.text().strip()
+
+    def _on_copy_selected_table(self) -> None:
+        ident = self._selected_table_ident()
+        if not ident:
+            self._set_status("Select a table first to copy its name.", error=True)
+            return
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(ident)
+        self._set_status(f"Copied '{ident}' to clipboard.")
+
+    def _on_query_selected_table(self) -> None:
+        ident = self._selected_table_ident()
+        if not ident:
+            self._set_status("Select a table first to query in LyQL.", error=True)
+            return
+        self.rb_query.setChecked(True)
+        self.te_query.setPlainText(f"SELECT *\nFROM {ident}\nLIMIT 100")
+        self.te_query.setFocus()
+        self._set_status(f"Ready to query '{ident}' in LyQL. Click Preview (20 rows) or Load.")
+
+    def _on_table_context_menu(self, pos) -> None:
+        item = self.lw_tables.itemAt(pos)
+        if item is None:
+            return
+        self.lw_tables.setCurrentItem(item)
+        menu = QMenu(self)
+        act_copy = menu.addAction("Copy table name")
+        act_query = menu.addAction("Query in LyQL")
+        act_copy.triggered.connect(self._on_copy_selected_table)
+        act_query.triggered.connect(self._on_query_selected_table)
+        menu.exec(self.lw_tables.mapToGlobal(pos))
+
+    def _retire_preview_worker(self) -> None:
+        w = getattr(self, "_preview_worker", None)
+        self._preview_worker = None
+        if w is None:
+            return
+        for sig, slot in (
+            (w.preview_ready, self._on_preview_ready),
+            (w.failed, self._on_preview_failed),
+            (w.finished, self._on_preview_finished),
+        ):
+            try:
+                sig.disconnect(slot)
+            except Exception:
+                pass
+        from desktop.workers import retire_worker
+        retire_worker(w)
+
+    def _on_preview_finished(self) -> None:
+        self._preview_worker = None
+        if hasattr(self, "btn_preview") and self.btn_preview is not None:
+            self.btn_preview.setEnabled(True)
+
+    def _on_preview(self) -> None:
+        spec = self._load_spec()
+        if spec is None:
+            return
+        self._retire_preview_worker()
+        self.btn_preview.setEnabled(False)
+        self._set_status("Loading 20-row preview…")
+        worker = _PreviewWorker(spec, limit=20, parent=None)
+        worker.preview_ready.connect(self._on_preview_ready)
+        worker.failed.connect(self._on_preview_failed)
+        worker.finished.connect(self._on_preview_finished)
+        worker.finished.connect(worker.deleteLater)
+        self._preview_worker = worker
+        worker.start()
+
+    def _on_preview_ready(self, cols: list, rows: list, seconds: float) -> None:
+        self.tbl_preview.clear()
+        self.tbl_preview.setColumnCount(len(cols))
+        self.tbl_preview.setRowCount(len(rows))
+        self.tbl_preview.setHorizontalHeaderLabels([str(c) for c in cols])
+        for r_idx, row in enumerate(rows):
+            for c_idx, val in enumerate(row):
+                self.tbl_preview.setItem(r_idx, c_idx, QTableWidgetItem(str(val)))
+        self.tbl_preview.resizeColumnsToContents()
+        self.lbl_preview_info.setText(
+            f"Preview: {len(rows)} row(s) × {len(cols)} column(s) ({seconds * 1000:.0f} ms)"
+        )
+        self.preview_box.setVisible(True)
+        self._set_status(f"Preview loaded ({len(rows)} rows, {len(cols)} columns).")
+        self._fit_dialog_height()
+        if getattr(self, "_scroll_area", None) is not None:
+            QTimer.singleShot(0, lambda: self._scroll_area.ensureWidgetVisible(self.preview_box, 0, 12))
+
+    def _on_preview_failed(self, message: str) -> None:
+        self.preview_box.setVisible(False)
+        self._set_status(f"Preview failed: {message}", error=True)
+
+    def _on_clear_preview(self) -> None:
+        """Clear preview rows, hide the preview pane and reclaim dialog height."""
+        self._retire_preview_worker()
+        self.tbl_preview.clear()
+        self.tbl_preview.setRowCount(0)
+        self.tbl_preview.setColumnCount(0)
+        self.lbl_preview_info.setText("")
+        self.preview_box.setVisible(False)
+        self._fit_dialog_height()
+
     # -- Test connection ---------------------------------------------------------
 
+    @staticmethod
+    def _clean_status_text(text: str) -> str:
+        """Strip raw HTML/CSS error pages and collapse whitespace so status never blows out layout."""
+        import re as _re
+        raw = str(text or "").strip()
+        if "<html" in raw.lower() or "<!doctype" in raw.lower() or "<style" in raw.lower():
+            raw = _re.sub(r"<style[^>]*>.*?</style>", " ", raw, flags=_re.IGNORECASE | _re.DOTALL)
+            raw = _re.sub(r"<script[^>]*>.*?</script>", " ", raw, flags=_re.IGNORECASE | _re.DOTALL)
+            raw = _re.sub(r"<[^>]+>", " ", raw)
+        return _re.sub(r"\s+", " ", raw).strip()
+
     def _set_status(self, text: str, *, error: bool = False) -> None:
-        """Set status."""
-        self.lbl_status.setText(text)
+        """Set status cleanly without letting raw HTML or long tracebacks clip buttons."""
+        cleaned = self._clean_status_text(text)
+        short = (cleaned[:220].rstrip() + "…") if len(cleaned) > 220 else cleaned
+        self.lbl_status.setText(short)
+        self.lbl_status.setToolTip(cleaned)
         self.lbl_status.setStyleSheet(
             "font-size: 11px; color: #ef4444;" if error
             else "font-size: 11px; color: #22c55e;")
@@ -821,8 +1235,198 @@ class DatabaseDialog(QDialog):
         self._spec = spec
         self.accept()
 
+    def _rebuild_extra_fields(self, spec: ConnectorSpec) -> None:
+        """Render connector-specific extra fields (e.g. Snowflake warehouse, Databricks HTTP Path)."""
+        for row_widget in self._extra_rows:
+            self._form.removeRow(row_widget)
+        self._extra_rows.clear()
+        self._extra_inputs.clear()
+        for fdef in tuple(getattr(spec, "extra_fields", ()) or ()):
+            key = str(fdef.get("key") or "").strip()
+            if not key:
+                continue
+            label = str(fdef.get("label") or key.replace("_", " ").title())
+            edit = QLineEdit()
+            edit.setPlaceholderText(str(fdef.get("placeholder") or ""))
+            if fdef.get("default"):
+                edit.setText(str(fdef["default"]))
+            if fdef.get("secret"):
+                edit.setEchoMode(QLineEdit.Password)
+            file_filter = str(fdef.get("file_filter") or "").strip()
+            if file_filter:
+                row_w = QWidget()
+                row_l = QHBoxLayout(row_w)
+                row_l.setContentsMargins(0, 0, 0, 0)
+                row_l.setSpacing(6)
+                row_l.addWidget(edit, 1)
+                btn_pick = QPushButton("Browse…")
+                btn_pick.setToolTip(f"Select {label}")
+                btn_pick.clicked.connect(
+                    lambda _checked=False, _ed=edit, _lbl=label, _flt=file_filter: self._on_browse_extra_file(_ed, _lbl, _flt)
+                )
+                row_l.addWidget(btn_pick)
+                self._form.addRow(label, row_w)
+                self._extra_rows.append(row_w)
+            else:
+                self._form.addRow(label, edit)
+                self._extra_rows.append(edit)
+            self._extra_inputs[key] = edit
+
+    def _on_browse_extra_file(self, edit: QLineEdit, label: str, file_filter: str) -> None:
+        start_dir = ""
+        current = edit.text().strip()
+        if current:
+            p = Path(current).expanduser()
+            if p.parent.is_dir():
+                start_dir = str(p.parent)
+        chosen, _ = QFileDialog.getOpenFileName(self, f"Select {label}", start_dir, file_filter)
+        if chosen:
+            edit.setText(chosen)
+
+    def _extra_values(self) -> dict[str, str]:
+        return {k: w.text().strip() for k, w in self._extra_inputs.items()}
+
+    def _refresh_driver_banner(self, spec: ConnectorSpec) -> None:
+        self.lbl_driver.setText(driver_status(spec))
+        addon_id = str(getattr(spec, "addon_id", "") or "").strip()
+        needs_install = bool(addon_id) and not driver_available(spec)
+        self.btn_install_addon.setVisible(needs_install)
+        if needs_install:
+            self.btn_install_addon.setEnabled(self._addon_worker is None)
+
+    def _retire_addon_worker(self) -> None:
+        w = self._addon_worker
+        self._addon_worker = None
+        if w is None:
+            return
+        for sig, slot in (
+            (w.progress, self._on_addon_progress),
+            (w.done_result, self._on_addon_finished),
+        ):
+            try:
+                sig.disconnect(slot)
+            except Exception:
+                pass
+        from desktop.workers import retire_worker
+        retire_worker(w)
+
+    def _on_install_addon(self) -> None:
+        spec = self._current_spec()
+        addon_id = str(getattr(spec, "addon_id", "") or "").strip()
+        if not addon_id or self._addon_worker is not None:
+            return
+        self.btn_install_addon.setEnabled(False)
+        self._set_status(f"Installing {spec.display_name} add-on...")
+        worker = _AddonInstallWorker(addon_id, parent=None)
+        worker.progress.connect(self._on_addon_progress)
+        worker.done_result.connect(self._on_addon_finished)
+        worker.finished.connect(worker.deleteLater)
+        self._addon_worker = worker
+        worker.start()
+
+    def _on_addon_progress(self, message: str) -> None:
+        self._set_status(str(message))
+
+    def _on_addon_finished(self, result: dict) -> None:
+        self._addon_worker = None
+        spec = self._current_spec()
+        self._refresh_driver_banner(spec)
+        if result.get("ok"):
+            self._set_status(f"{spec.display_name} add-on installed and ready.")
+        else:
+            err = str(result.get("error") or "Add-on installation failed.")
+            self._set_status(f"Add-on install failed: {err}", error=True)
+
+    def _refresh_saved_profiles(self, kind: str) -> None:
+        try:
+            from services.db_credential_store import list_profiles
+            profiles = list_profiles(kind=kind)
+        except Exception:
+            profiles = []
+        with block_signals(self.cb_saved_profiles):
+            self.cb_saved_profiles.clear()
+            self.cb_saved_profiles.addItem("Choose saved connection...", "")
+            for rec in profiles:
+                self.cb_saved_profiles.addItem(rec["name"], rec["name"])
+        self.btn_delete_profile.setEnabled(False)
+
+    def _on_saved_profile_selected(self, index: int) -> None:
+        name = str(self.cb_saved_profiles.itemData(index) or "").strip()
+        self.btn_delete_profile.setEnabled(bool(name))
+        if not name:
+            return
+        try:
+            from services.db_credential_store import load_profile
+            rec = load_profile(name)
+        except Exception:
+            return
+        if not rec:
+            return
+        fields = rec.get("fields") or {}
+        self.le_host.setText(str(fields.get("host", "")))
+        if fields.get("port"):
+            try:
+                self.sb_port.setValue(int(fields["port"]))
+            except Exception:
+                pass
+        self.le_database.setText(str(fields.get("database", "")))
+        self.le_user.setText(str(fields.get("user", "")))
+        self.le_password.setText(str(fields.get("password", "")))
+        extra = fields.get("extra") or {}
+        for k, edit in self._extra_inputs.items():
+            edit.setText(str(extra.get(k, "")))
+        self._set_status(f"Loaded saved profile '{name}'.")
+
+    def _on_save_profile(self) -> None:
+        spec = self._current_spec()
+        host = self.le_host.text().strip()
+        default_name = f"{spec.display_name} ({host})" if host else spec.display_name
+        name, ok = QInputDialog.getText(
+            self,
+            "Save Connection Profile",
+            "Profile name (stored encrypted in Lytrize's local data folder):",
+            text=default_name,
+        )
+        if not ok or not str(name or "").strip():
+            return
+        fields = {
+            "host": host,
+            "port": int(self.sb_port.value()),
+            "database": self.le_database.text().strip(),
+            "user": self.le_user.text().strip(),
+            "password": self.le_password.text(),
+            "sslmode": self.cb_sslmode.currentText(),
+            "extra": self._extra_values(),
+        }
+        try:
+            from services.db_credential_store import save_profile
+            save_profile(str(name).strip(), spec.kind, fields)
+            self._refresh_saved_profiles(spec.kind)
+            idx = self.cb_saved_profiles.findData(str(name).strip())
+            if idx >= 0:
+                with block_signals(self.cb_saved_profiles):
+                    self.cb_saved_profiles.setCurrentIndex(idx)
+                self.btn_delete_profile.setEnabled(True)
+            self._set_status(f"Saved encrypted connection '{str(name).strip()}'.")
+        except Exception as exc:
+            self._set_status(f"Could not save profile: {exc}", error=True)
+
+    def _on_delete_profile(self) -> None:
+        name = str(self.cb_saved_profiles.currentData() or "").strip()
+        if not name:
+            return
+        try:
+            from services.db_credential_store import delete_profile
+            delete_profile(name)
+            self._refresh_saved_profiles(self._current_spec().kind)
+            self._set_status(f"Deleted saved profile '{name}'.")
+        except Exception as exc:
+            self._set_status(f"Could not delete profile: {exc}", error=True)
+
     def done(self, result: int) -> None:
         """Retire any active probe/browse workers before dialog destruction."""
         self._retire_test_worker()
         self._retire_tables_worker()
+        self._retire_preview_worker()
+        self._retire_addon_worker()
         super().done(result)

@@ -34,6 +34,7 @@ plugin directory is one connector. No setup.py, no package, no edits to core:
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import logging
 import os
 import re
@@ -115,6 +116,12 @@ class ConnectorSpec:
     auth_mode: str = "basic"
     capabilities: tuple[str, ...] = ()
     experimental: bool = False
+    extra_fields: tuple[dict[str, Any], ...] = ()
+    addon_id: str = ""
+    host_label: str = ""
+    host_placeholder: str = ""
+    user_label: str = ""
+    user_placeholder: str = ""
 
     # -- carried plumbing, not for plugin authors ------------------------
     source_path: str = field(default="<built-in>", compare=False)
@@ -195,17 +202,31 @@ def plugin_dirs() -> list[Path]:
 
 def compose_uri(spec: ConnectorSpec, *, host: str, port: int,
                 database: str, user: str, password: str,
-                sslmode: str) -> str:
+                sslmode: str, extra: Optional[dict[str, str]] = None) -> str:
     """Build the connection URI for ``spec`` from already-collected fields.
 
-    User/password are percent-encoded here (template path only — a
+    User/password are percent-encoded here (template path only; a
     ``compose_uri`` callable gets the plain values). ``{auth}`` is the
     encoded userinfo including the trailing ``@``, or "".
     """
     if spec.compose_uri is not None:
-        return spec.compose_uri(host=host, port=int(port), database=database,
-                                user=user, password=password,
-                                sslmode=sslmode)
+        kwargs = dict(
+            host=host,
+            port=int(port),
+            database=database,
+            user=user,
+            password=password,
+            sslmode=sslmode,
+        )
+        try:
+            sig = inspect.signature(spec.compose_uri)
+            if "extra" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                kwargs["extra"] = dict(extra or {})
+        except (TypeError, ValueError):
+            pass
+        return spec.compose_uri(**kwargs)
     from urllib.parse import quote
     user_enc = quote(user, safe="") if user else ""
     pass_enc = quote(password, safe="") if password else ""
@@ -222,8 +243,31 @@ def compose_uri(spec: ConnectorSpec, *, host: str, port: int,
         sslmode=effective_ssl)
 
 
+def driver_available(spec: ConnectorSpec) -> bool:
+    """Return True when ``spec`` has no external driver or at least one driver module is importable."""
+    try:
+        from services.addon_manager import activate_installed_addons
+        activate_installed_addons()
+    except Exception:
+        pass
+    if not spec.driver_modules:
+        return True
+    for module in spec.driver_modules:
+        try:
+            if importlib.util.find_spec(module) is not None:
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def driver_status(spec: ConnectorSpec) -> str:
     """One-line availability summary for ``spec`` (never raises)."""
+    try:
+        from services.addon_manager import activate_installed_addons
+        activate_installed_addons()
+    except Exception:
+        pass
     if not spec.driver_modules:
         return "Built-in reader (managed by connector — no extra driver required)"
     try:
@@ -352,6 +396,11 @@ def load_connector_plugins() -> PluginLoadResult:
     specs (for the dialog) plus any per-file failures (for the warning row).
     """
     from services import data_source as ds
+    try:
+        from services.addon_manager import activate_installed_addons
+        activate_installed_addons()
+    except Exception:
+        pass
 
     by_kind: dict[str, ConnectorSpec] = {}
     failures: list[tuple[str, str]] = []

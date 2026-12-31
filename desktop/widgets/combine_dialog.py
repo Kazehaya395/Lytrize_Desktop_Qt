@@ -98,6 +98,77 @@ class _ModelTableLoadWorker(QThread):
             self.failed.emit(str(exc))
 
 
+class _DbTableFetchWorker(QThread):
+    """Fetch a database or cloud warehouse table/query off-thread into a local Parquet cache."""
+
+    fetched = Signal(str, dict)  # (parquet_path, redacted_db_ref)
+    failed = Signal(str)         # redacted error text
+
+    def __init__(self, spec: dict, parent=None) -> None:
+        super().__init__(parent)
+        self._spec = dict(spec or {})
+
+    def run(self) -> None:
+        """Execute the database query via data_source and spill to a local Parquet file."""
+        try:
+            import tempfile
+            from services import data_source as ds
+            from services.data_source import _redact
+
+            spec = self._spec
+            kind = str(spec.get("kind") or "postgres")
+            kwargs: dict[str, Any] = {"engine": str(spec.get("engine") or "")}
+            limit = spec.get("limit")
+            if limit:
+                kwargs["limit"] = int(limit)
+            if spec.get("table"):
+                kwargs["table"] = spec["table"]
+            elif spec.get("query"):
+                kwargs["query"] = spec["query"]
+            if self.isInterruptionRequested():
+                return
+            source = ds.make_source(kind, uri=str(spec.get("uri", "")), **kwargs)
+            dataset = source.to_dataset()
+            if self.isInterruptionRequested():
+                return
+            frame = dataset.frame.collect()
+            for internal_col in (getattr(dataset, "row_id", None), "__ly_row_id"):
+                if internal_col and internal_col in frame.columns:
+                    frame = frame.drop(internal_col)
+            if self.isInterruptionRequested():
+                return
+            try:
+                from services.cloud_connectors.auth_store import get_lytrize_system_dir
+                cache_dir = get_lytrize_system_dir() / "cache" / "unify_db"
+            except Exception:
+                cache_dir = Path(tempfile.gettempdir()) / "lytrize_unify_db"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            dest_path = cache_dir / f"db_{uuid.uuid4().hex[:12]}.parquet"
+            frame.write_parquet(dest_path)
+
+            db_ref: dict[str, Any] = {
+                "kind": kind,
+                "display_name": str(spec.get("display_name") or kind),
+                "uri": _redact(str(spec.get("uri") or "")),
+                "table": str(spec.get("table") or ""),
+                "query": str(spec.get("query") or ""),
+                "engine": str(spec.get("engine") or ""),
+                "limit": int(spec.get("limit") or 0),
+                "rows": int(frame.height),
+            }
+            if self.isInterruptionRequested():
+                try:
+                    dest_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return
+            self.fetched.emit(str(dest_path), db_ref)
+        except Exception as exc:
+            from services.data_source import _redact
+            log.debug("background database fetch for Unify failed", exc_info=True)
+            self.failed.emit(_redact(str(exc)))
+
+
 class _ModeTabWidget(QTabWidget):
     """QTabWidget that uses current-page sizeHint for compact tabs.
 
@@ -164,6 +235,8 @@ class CombineDatasetsDialog(QDialog):
         self._existing_model: Optional[RelationshipModel] = None
         self._preloaded_frames: dict[str, Any] = {}
         self._model_load_worker: Optional[_ModelTableLoadWorker] = None
+        self._db_fetch_worker: Optional[_DbTableFetchWorker] = None
+        self._temp_db_cache_paths: set[str] = set()
         self._auto_detected_once: bool = False
         self._syncing_rel_editor = False
         self._build_ui()
@@ -193,16 +266,27 @@ class CombineDatasetsDialog(QDialog):
         self.btn_add_files.setProperty("kind", "primary")
         self.btn_add_files.setToolTip("Add local CSV, Parquet, or Excel files.")
         self.btn_add_files.clicked.connect(self._on_add_files)
-        self.btn_add_cloud = QPushButton("Cloud")
+        self.btn_add_cloud = QPushButton("Cloud Files")
         _ico_cl = get_icon("unify.cloud")
         if not _ico_cl.isNull():
             self.btn_add_cloud.setIcon(_ico_cl)
             self.btn_add_cloud.setIconSize(QSize(18, 18))
         self.btn_add_cloud.setProperty("kind", "secondary")
         self.btn_add_cloud.setToolTip(
-            "Import a dataset from Google Drive, OneDrive, or SharePoint into this Union, Join, or Relationship Model."
+            "Import a dataset from Google Drive, OneDrive or SharePoint into this Union, Join or Relationship Model."
         )
         self.btn_add_cloud.clicked.connect(self._on_add_cloud_file)
+        self.btn_add_db = QPushButton("Database")
+        _ico_db = get_icon("data.database")
+        if not _ico_db.isNull():
+            self.btn_add_db.setIcon(_ico_db)
+            self.btn_add_db.setIconSize(QSize(18, 18))
+        self.btn_add_db.setProperty("kind", "secondary")
+        self.btn_add_db.setToolTip(
+            "Import a table or LyQL query from a local database (SQLite, DuckDB, PostgreSQL) "
+            "or cloud warehouse (Databricks, Snowflake, BigQuery)."
+        )
+        self.btn_add_db.clicked.connect(self._on_add_database_source)
         self.btn_remove_file = QPushButton("Remove Selected")
         _ico_rm = get_icon("unify.remove_selected")
         if not _ico_rm.isNull():
@@ -210,9 +294,15 @@ class CombineDatasetsDialog(QDialog):
             self.btn_remove_file.setIconSize(QSize(18, 18))
         self.btn_remove_file.setProperty("kind", "secondary")
         self.btn_remove_file.clicked.connect(self._on_remove_selected)
+        self.lbl_db_status = QLabel("")
+        self.lbl_db_status.setProperty("class", "muted")
+        self.lbl_db_status.setVisible(False)
         file_bar.addWidget(self.btn_add_files)
         file_bar.addWidget(self.btn_add_cloud)
+        file_bar.addWidget(self.btn_add_db)
         file_bar.addWidget(self.btn_remove_file)
+        file_bar.addSpacing(8)
+        file_bar.addWidget(self.lbl_db_status)
         file_bar.addStretch()
         root.addLayout(file_bar)
 
@@ -610,10 +700,12 @@ class CombineDatasetsDialog(QDialog):
         sheet_name: Any = None,
         *,
         cloud_ref: Any = None,
+        db_ref: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         """Inspect file schema cheaply (header/few rows) and register it."""
         p = Path(path).expanduser().resolve()
         cloud_ref_dict: Optional[dict[str, Any]] = None
+        db_ref_dict: Optional[dict[str, Any]] = dict(db_ref) if isinstance(db_ref, dict) else None
         display_stem = p.stem
         display_file = p.name
         if cloud_ref is not None:
@@ -628,6 +720,16 @@ class CombineDatasetsDialog(QDialog):
             if eff_name:
                 display_file = eff_name
                 display_stem = Path(eff_name).stem or p.stem
+        elif db_ref_dict is not None:
+            raw_tbl = str(db_ref_dict.get("table") or "").strip()
+            if raw_tbl:
+                leaf = raw_tbl.split(".")[-1].strip('"`[] ')
+                display_stem = leaf or p.stem
+                display_file = raw_tbl
+            else:
+                db_kind = str(db_ref_dict.get("kind") or "db").strip().lower()
+                display_stem = f"{db_kind}_query"
+                display_file = f"{db_kind} LyQL query"
 
         ext = p.suffix.lower()
         if ext in (".xlsx", ".xlsm", ".xlsb", ".xls") and sheet_name is None:
@@ -661,6 +763,8 @@ class CombineDatasetsDialog(QDialog):
         }
         if cloud_ref_dict:
             entry["cloud_ref"] = cloud_ref_dict
+        if db_ref_dict:
+            entry["db_ref"] = db_ref_dict
         self._sources.append(entry)
         self._model_roles.setdefault(disp_name, "fact")
         self._auto_detected_once = False
@@ -1173,6 +1277,11 @@ class CombineDatasetsDialog(QDialog):
             for s in self._sources
             if isinstance(s.get("cloud_ref"), dict) and s["cloud_ref"].get("file_id")
         }
+        db_sources = {
+            s["name"]: dict(s["db_ref"])
+            for s in self._sources
+            if isinstance(s.get("db_ref"), dict) and s["db_ref"].get("kind")
+        }
         if self.tabs.currentIndex() == 2:
             default_tbl = self.cmb_model_default.currentText() or (
                 sources[0].name if sources else ""
@@ -1192,6 +1301,8 @@ class CombineDatasetsDialog(QDialog):
                 spec["sort_by"] = {t: dict(m) for t, m in self._model_sort_by.items() if m}
             if cloud_sources:
                 spec["cloud_sources"] = cloud_sources
+            if db_sources:
+                spec["db_sources"] = db_sources
             return spec
         if self.tabs.currentIndex() == 1:
             src_by_orig_idx: dict[int, ComposeSource] = {}
@@ -1236,6 +1347,8 @@ class CombineDatasetsDialog(QDialog):
             }
             if cloud_sources:
                 spec["cloud_sources"] = cloud_sources
+            if db_sources:
+                spec["db_sources"] = db_sources
             return spec
         src_col = (
             self.txt_source_col.text().strip() or "_source_file"
@@ -1250,6 +1363,8 @@ class CombineDatasetsDialog(QDialog):
         }
         if cloud_sources:
             spec["cloud_sources"] = cloud_sources
+        if db_sources:
+            spec["db_sources"] = db_sources
         return spec
 
     # -- Slots: File list ---------------------------------------------------
@@ -1286,6 +1401,86 @@ class CombineDatasetsDialog(QDialog):
                 )
                 QMessageBox.warning(self, "Could Not Read Cloud File", f"{label}:\n{exc}")
 
+    def _set_source_buttons_enabled(self, enabled: bool) -> None:
+        """Enable or disable source toolbar buttons during background DB fetch."""
+        for btn in (self.btn_add_files, self.btn_add_cloud, self.btn_add_db, self.btn_remove_file):
+            if btn is not None:
+                btn.setEnabled(enabled)
+        if hasattr(self, "buttons") and self.buttons is not None:
+            self.buttons.setEnabled(enabled)
+
+    def _on_add_database_source(self) -> None:
+        """Open DatabaseDialog and stream the selected table/LyQL query into Unify."""
+        if self._db_fetch_worker is not None and self._db_fetch_worker.isRunning():
+            return
+        from desktop.widgets.database_dialog import DatabaseDialog
+
+        dlg = DatabaseDialog(self, accept_label="Add to Unify")
+        if dlg.exec() != QDialog.Accepted:
+            return
+        spec = dlg.load_spec()
+        if not spec:
+            return
+        spec = dict(spec)
+        if hasattr(dlg, "cb_kind") and dlg.cb_kind is not None:
+            spec["display_name"] = dlg.cb_kind.currentText() or str(spec.get("kind") or "Database")
+        target_lbl = str(spec.get("table") or "LyQL query")
+        self._set_source_buttons_enabled(False)
+        self.lbl_db_status.setText(f"Loading {target_lbl} from {spec.get('display_name', 'database')}…")
+        self.lbl_db_status.setVisible(True)
+
+        worker = _DbTableFetchWorker(spec, parent=None)
+        self._db_fetch_worker = worker
+        worker.fetched.connect(self._on_db_source_fetched)
+        worker.failed.connect(self._on_db_source_failed)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _on_db_source_fetched(self, parquet_path: str, db_ref: dict) -> None:
+        """Register the cached database Parquet file as a Unify source."""
+        self._db_fetch_worker = None
+        self._set_source_buttons_enabled(True)
+        self.lbl_db_status.setVisible(False)
+        self.lbl_db_status.setText("")
+        self._temp_db_cache_paths.add(str(parquet_path))
+        try:
+            self.add_source_path(parquet_path, db_ref=db_ref)
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                "Could Not Add Database Table",
+                f"Loaded data from {db_ref.get('display_name', 'database')}, but could not register it:\n{exc}",
+            )
+
+    def _on_db_source_failed(self, err: str) -> None:
+        """Re-enable controls and report database fetch failure."""
+        self._db_fetch_worker = None
+        self._set_source_buttons_enabled(True)
+        self.lbl_db_status.setVisible(False)
+        self.lbl_db_status.setText("")
+        QMessageBox.warning(
+            self,
+            "Database Load Failed",
+            f"Could not fetch table from database:\n{err}",
+        )
+
+    def _retire_db_fetch_worker(self) -> None:
+        """Detach and retire any in-flight database fetch worker before closing."""
+        w = getattr(self, "_db_fetch_worker", None)
+        self._db_fetch_worker = None
+        if w is None:
+            return
+        for sig, slot in (
+            (w.fetched, self._on_db_source_fetched),
+            (w.failed, self._on_db_source_failed),
+        ):
+            try:
+                sig.disconnect(slot)
+            except Exception:
+                pass
+        from desktop.workers import retire_worker
+        retire_worker(w)
+
     def _on_remove_selected(self) -> None:
         """Remove the selected table from the model (including Calendar DIM)."""
         row = self.list_files.currentRow()
@@ -1303,6 +1498,13 @@ class CombineDatasetsDialog(QDialog):
                 self._on_delete_calendar_table()
             return
         is_cal = bool(target.get("is_calendar")) or _is_calendar_table_name(rname, target.get("columns") or [])
+        removed_path = str(target.get("path") or "")
+        if removed_path and removed_path in self._temp_db_cache_paths:
+            self._temp_db_cache_paths.discard(removed_path)
+            try:
+                Path(removed_path).unlink(missing_ok=True)
+            except OSError:
+                pass
         self._sources = [s for s in self._sources if s["name"] != rname]
         self._model_roles.pop(rname, None)
         self._model_sort_by.pop(rname, None)
@@ -1347,10 +1549,17 @@ class CombineDatasetsDialog(QDialog):
                     and len(raw_fname) >= 40
                     and all(ch in "0123456789abcdef" for ch in raw_fname[:-8].lower())
                 )
+                dref = s.get("db_ref")
                 if isinstance(cref, dict) and cref.get("file_id"):
                     prov = _prov_names.get(str(cref.get("provider") or ""), "Cloud")
                     orig = str(cref.get("name") or raw_fname)
-                    label_txt = f"{s['name']} — {len(s['columns'])} cols ({prov}: {orig})"
+                    label_txt = f"{s['name']} ({len(s['columns'])} cols · {prov}: {orig})"
+                elif isinstance(dref, dict) and dref.get("kind"):
+                    db_lbl = str(dref.get("display_name") or dref.get("kind"))
+                    target_txt = str(dref.get("table") or "LyQL query")
+                    rows_n = dref.get("rows")
+                    rows_part = f"{int(rows_n):,} rows · " if isinstance(rows_n, int) else ""
+                    label_txt = f"{s['name']} ({rows_part}{len(s['columns'])} cols · {db_lbl}: {target_txt})"
                 elif s.get("is_calendar") or s["name"].lower() == "calendar":
                     label_txt = f"{s['name']} — {len(s['columns'])} cols (Date Dimension · DIM)"
                 elif is_hash_parquet or not raw_fname:
@@ -2181,8 +2390,16 @@ class CombineDatasetsDialog(QDialog):
         retire_worker(w)
 
     def done(self, result: int) -> None:
-        """Retire any active model table loader before dialog destruction."""
+        """Retire active background workers and clean unused DB cache files on cancel."""
         self._retire_model_load_worker()
+        self._retire_db_fetch_worker()
+        if result != QDialog.Accepted and self._temp_db_cache_paths:
+            for tp in list(self._temp_db_cache_paths):
+                try:
+                    Path(tp).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self._temp_db_cache_paths.clear()
         super().done(result)
 
     def _start_model_table_load(self, pending: list[dict]) -> None:

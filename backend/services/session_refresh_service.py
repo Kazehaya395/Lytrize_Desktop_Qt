@@ -43,7 +43,7 @@ _SUPPORTED_FILE_EXTS = {
 }
 
 _DB_KINDS = {"sql", "postgres", "postgresql", "mysql", "mariadb", "sqlite",
-             "duckdb", "mssql", "snowflake", "bigquery", "oracle", "database"}
+             "duckdb", "mssql", "snowflake", "databricks", "bigquery", "oracle", "database"}
 
 
 # ---------------------------------------------------------------------------
@@ -152,6 +152,29 @@ def _serialize_compose_spec(raw_compose: Any) -> Optional[dict]:
                 if not any(tok in str(k).lower() for tok in ("token", "secret", "password", "api_key", "private_key"))
             }
 
+    def _sanitize_db_ref(raw_ref: Any) -> Optional[dict]:
+        if not isinstance(raw_ref, dict) or not raw_ref.get("kind"):
+            return None
+        from services.data_source import _redact
+        safe: Dict[str, Any] = {}
+        for k in ("kind", "display_name", "table", "query", "engine", "profile_name"):
+            v = raw_ref.get(k)
+            if v not in (None, ""):
+                safe[k] = str(v)
+        if raw_ref.get("limit") not in (None, ""):
+            try:
+                safe["limit"] = int(raw_ref["limit"])
+            except (TypeError, ValueError):
+                pass
+        if raw_ref.get("rows") not in (None, ""):
+            try:
+                safe["rows"] = int(raw_ref["rows"])
+            except (TypeError, ValueError):
+                pass
+        if raw_ref.get("uri"):
+            safe["uri"] = _redact(str(raw_ref["uri"]))
+        return safe if safe.get("kind") else None
+
     raw_cloud_sources = raw_compose.get("cloud_sources")
     clean_cloud_sources: Dict[str, dict] = {}
     if isinstance(raw_cloud_sources, dict):
@@ -160,6 +183,14 @@ def _serialize_compose_spec(raw_compose: Any) -> Optional[dict]:
             if sref:
                 clean_cloud_sources[str(cname)] = sref
 
+    raw_db_sources = raw_compose.get("db_sources")
+    clean_db_sources: Dict[str, dict] = {}
+    if isinstance(raw_db_sources, dict):
+        for dname, dref in raw_db_sources.items():
+            sdref = _sanitize_db_ref(dref)
+            if sdref:
+                clean_db_sources[str(dname)] = sdref
+
     def _ser_source(src: Any) -> Optional[dict]:
         if isinstance(src, dict):
             p = src.get("path") or src.get("source_path")
@@ -167,12 +198,14 @@ def _serialize_compose_spec(raw_compose: Any) -> Optional[dict]:
             sheet = src.get("sheet_name")
             sep = src.get("separator") or ","
             sref = _sanitize_cloud_ref(src.get("cloud_ref"))
+            sdref = _sanitize_db_ref(src.get("db_ref"))
         else:
             p = getattr(src, "path", None)
             name = getattr(src, "name", "")
             sheet = getattr(src, "sheet_name", None)
             sep = getattr(src, "separator", ",") or ","
             sref = _sanitize_cloud_ref(getattr(src, "cloud_ref", None))
+            sdref = _sanitize_db_ref(getattr(src, "db_ref", None))
         if not p:
             return None
         entry: Dict[str, Any] = {"name": str(name), "path": str(p)}
@@ -185,6 +218,11 @@ def _serialize_compose_spec(raw_compose: Any) -> Optional[dict]:
         if sref is not None:
             entry["cloud_ref"] = sref
             clean_cloud_sources[str(name)] = sref
+        if sdref is None and str(name) in clean_db_sources:
+            sdref = clean_db_sources[str(name)]
+        if sdref is not None:
+            entry["db_ref"] = sdref
+            clean_db_sources[str(name)] = sdref
         return entry
 
     out: Dict[str, Any] = {"mode": mode}
@@ -201,6 +239,8 @@ def _serialize_compose_spec(raw_compose: Any) -> Optional[dict]:
         out["use_duckdb"] = bool(raw_compose.get("use_duckdb", False))
         if clean_cloud_sources:
             out["cloud_sources"] = clean_cloud_sources
+        if clean_db_sources:
+            out["db_sources"] = clean_db_sources
         return out
     if mode == "join":
         fact = _ser_source(raw_compose.get("fact_source"))
@@ -226,6 +266,8 @@ def _serialize_compose_spec(raw_compose: Any) -> Optional[dict]:
         out["join_configs"] = jcs
         if clean_cloud_sources:
             out["cloud_sources"] = clean_cloud_sources
+        if clean_db_sources:
+            out["db_sources"] = clean_db_sources
         return out
     # model
     sources = [_ser_source(s) for s in (raw_compose.get("sources") or [])]
@@ -245,6 +287,8 @@ def _serialize_compose_spec(raw_compose: Any) -> Optional[dict]:
         }
     if clean_cloud_sources:
         out["cloud_sources"] = clean_cloud_sources
+    if clean_db_sources:
+        out["db_sources"] = clean_db_sources
     return out
 
 

@@ -453,12 +453,16 @@ def safe_filename(name: str, fallback: str = "lytrize_report") -> str:
 # option", and it is why this list is explicit rather than inferred.
 _OPTION_CONFIG_KEYS = frozenset({
     "agg", "agg_func", "dual_y_agg", "hover_val1_agg", "hover_val2_agg",
-    "sort", "sort_rows", "direction", "date_part", "trendline",
+    "sort", "sort_rows", "sort_dir", "direction", "date_part", "trendline",
     "render_mode", "map_mode", "map_style",
     "choropleth_colorscale", "choropleth_projection", "choropleth_scope",
     "choropleth_show_borders", "invert_colorscale", "show_borders",
     "normalization", "classification", "custom_geojson_path", "geo_aliases",
     "null_policy", "missing_policy", "color_scale_mode", "heatmap_colorscale", "order_mode", "top_n", "palette",
+    "bar_style", "pareto_mode", "area_mode", "chart_mode",
+    "goal_mode", "goal_value", "pace_mode", "pace_pct",
+    "target_agg", "target_mode", "target_value",
+    "total_dots", "waffle_layout",
 })
 
 

@@ -38,7 +38,8 @@ class DataFrameModel(QAbstractTableModel):
         # 2c: computed once per frame, not once per cell paint. See data().
         self._numeric_cols: list = []
         self._refresh_numeric_cols()
-        self._header_font = QFont("Inter", 10, QFont.Weight.Bold)
+        self._header_font = QFont("Inter", 10, QFont.Weight.DemiBold)
+        self._index_font = QFont("Inter", 9, QFont.Weight.Normal)
         self._colors_cache: dict = {}
         self._colors_cache_mode: str = ""
         from desktop.theme import current_mode as _cm
@@ -187,7 +188,7 @@ class DataFrameModel(QAbstractTableModel):
                 if role == Qt.BackgroundRole:
                     return colors.get("index_bg")
                 if role == Qt.FontRole:
-                    return QFont("Inter", 10, QFont.Weight.Bold)
+                    return self._index_font
         if role != Qt.DisplayRole:
             return None
 

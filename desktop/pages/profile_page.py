@@ -776,15 +776,15 @@ class ProfilePage(QWidget):
         self.btn_pick_db.setProperty("kind", "ghost")
         src_row.addWidget(self.btn_pick_db)
 
-        self.btn_sync_cloud = QPushButton("Sync from Cloud")
+        self.btn_sync_cloud = QPushButton("Sync Cloud File")
         _ico_cloud = get_icon("vault.sync")
         if not _ico_cloud.isNull():
             self.btn_sync_cloud.setIcon(_ico_cloud)
             self.btn_sync_cloud.setIconSize(QSize(20, 20))
         self.btn_sync_cloud.setProperty("kind", "ghost")
         self.btn_sync_cloud.setToolTip(
-            "Download the latest data from this session's connected cloud source "
-            "(Google Drive, OneDrive, or SharePoint) and validate it for refresh."
+            "Re-download the latest file from this session's linked cloud storage "
+            "(Google Drive, OneDrive or SharePoint). Enabled only for cloud-file sessions."
         )
         self.btn_sync_cloud.setEnabled(False)
         src_row.addWidget(self.btn_sync_cloud)
@@ -1078,6 +1078,24 @@ class ProfilePage(QWidget):
             return
         from desktop.widgets.database_dialog import DatabaseDialog
         dialog = DatabaseDialog(self)
+        user_id = self.bridge.get("user_id")
+        if user_id:
+            try:
+                from services.database_service import get_session_meta
+                from services.session_refresh_service import _DB_KINDS
+                import json as _json
+                meta = get_session_meta(sid, user_id) or {}
+                raw_spec = meta.get("source_spec")
+                if isinstance(raw_spec, str) and raw_spec.strip():
+                    raw_spec = _json.loads(raw_spec)
+                if isinstance(raw_spec, dict) and (
+                    str(raw_spec.get("kind") or "").lower() in _DB_KINDS
+                    or raw_spec.get("table")
+                    or raw_spec.get("query")
+                ):
+                    dialog.prefill_from_spec(raw_spec)
+            except Exception:
+                pass
         if dialog.exec() != QDialog.Accepted:
             return
         spec = dialog.load_spec()
@@ -1263,6 +1281,33 @@ class ProfilePage(QWidget):
         sname = result.get("session_name") or "Saved Session"
         self._last_refreshed_sid = sid
         self._last_refreshed_name = sname
+
+        # Sync the refreshed dataset into the live in-memory bridge so Data Studio,
+        # Visual Lab and Board Canvas immediately reflect the updated rows/columns.
+        try:
+            active_sid = self.bridge.get("editing_session_id") or self.bridge.get("view_session_id")
+            if active_sid == sid or self.bridge.df is not None:
+                refreshed_df = None
+                ds_uri = result.get("dataset_uri")
+                if ds_uri:
+                    try:
+                        from services.session_bundle import load_frame
+                        refreshed_df = load_frame(ds_uri)
+                    except Exception:
+                        refreshed_df = None
+                if refreshed_df is None:
+                    refreshed_df = self._pending_df
+                if refreshed_df is not None:
+                    if hasattr(refreshed_df, "columns") and "__ly_row_id" in refreshed_df.columns:
+                        refreshed_df = refreshed_df.drop("__ly_row_id")
+                    new_fname = str(result.get("new_file_name") or "").strip()
+                    if new_fname:
+                        self.bridge.set("file_name", new_fname)
+                    if isinstance(self._pending_source_spec, dict) and self._pending_source_spec:
+                        self.bridge.set("source_spec", dict(self._pending_source_spec))
+                    self.bridge.set_df(refreshed_df, reset_pipeline=False)
+        except Exception as exc:
+            log.debug("Could not sync refreshed dataset to live bridge: %s", exc)
 
         # Refresh session list so updated filename and row/col counts appear immediately
         self._populate_sessions_combo(select_session_id=sid)

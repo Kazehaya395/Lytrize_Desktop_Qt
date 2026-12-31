@@ -170,6 +170,7 @@ class MainWindow(QMainWindow):
         rail_layout.addWidget(self.btn_gpu_mode)
         self._refresh_gpu_controls()
 
+
         # Theme toggle: pinned to the extreme top-right corner, one global
         # instance, always visible regardless of page or sidebar state.
         self.theme_btn = QToolButton()
