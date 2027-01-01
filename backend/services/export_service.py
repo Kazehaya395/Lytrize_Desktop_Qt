@@ -172,6 +172,7 @@ EXPORT_DEFAULTS = {
     "ex_tab_text": "",
     "ex_tab_active_text": "#ffffff",
     "ex_tab_active_bg": "",
+    "ex_tab_bg_transparent": False,
     "ex_tab_align": "center",
     "ex_tab_valign": "middle",
     "ex_tab_width": 0,

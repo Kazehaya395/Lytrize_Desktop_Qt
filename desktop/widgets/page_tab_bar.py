@@ -220,28 +220,35 @@ class _ResizableTabButton(QToolButton):
         pixmap = self._pixmap_provider() if callable(self._pixmap_provider) else None
         has_img = pixmap is not None and not pixmap.isNull()
 
-        # 1. Always paint base surface fill so translucent background images/GIFs
-        # sit ON TOP of the theme surface instead of floating over empty space.
-        if self.isChecked() and style_kind != "underline":
-            fill_col = QColor(str(ts.get("ex_tab_active_bg") or "").strip())
-            if fill_col.isValid():
-                p.fillPath(path, fill_col)
-            else:
-                p.fillPath(path, accent_col)
-        elif is_segmented:
-            track_col = QColor(15, 23, 42, 16) if bar_is_light else QColor(255, 255, 255, 18)
-            p.fillPath(path, track_col)
-            if self._hovered:
+        bg_transparent = bool(ts.get("ex_tab_bg_transparent", False))
+
+        # 1. Paint base surface fill unless Transparent button background is enabled
+        # so buttons (and image-backed buttons) can float cleanly on the canvas.
+        if not bg_transparent:
+            if self.isChecked() and style_kind != "underline":
+                fill_col = QColor(str(ts.get("ex_tab_active_bg") or "").strip())
+                if fill_col.isValid():
+                    p.fillPath(path, fill_col)
+                else:
+                    p.fillPath(path, accent_col)
+            elif is_segmented:
+                track_col = QColor(15, 23, 42, 16) if bar_is_light else QColor(255, 255, 255, 18)
+                p.fillPath(path, track_col)
+                if self._hovered:
+                    hov = QColor(accent_col)
+                    hov.setAlpha(34)
+                    p.fillPath(path, hov)
+            elif self._hovered:
                 hov = QColor(accent_col)
-                hov.setAlpha(34)
+                hov.setAlpha(28)
                 p.fillPath(path, hov)
+            elif has_img:
+                base_col = QColor(255, 255, 255, 170) if bar_is_light else QColor(15, 23, 42, 185)
+                p.fillPath(path, base_col)
         elif self._hovered:
             hov = QColor(accent_col)
-            hov.setAlpha(28)
+            hov.setAlpha(22)
             p.fillPath(path, hov)
-        elif has_img:
-            base_col = QColor(255, 255, 255, 170) if bar_is_light else QColor(15, 23, 42, 185)
-            p.fillPath(path, base_col)
 
         text = self.text()
         has_label = bool(text and text.strip())
@@ -356,8 +363,8 @@ class _ResizableTabButton(QToolButton):
                 bg_col = QColor(raw_active_bg) if raw_active_bg else accent_col
                 # Always evaluate effective surface lightness (base fill sits behind any translucent image).
                 is_light_surface = (
-                    (style_kind == "underline" and bar_is_light)
-                    or (style_kind != "underline" and bg_col.isValid() and bg_col.lightness() > 155)
+                    ((style_kind == "underline" or bg_transparent) and bar_is_light)
+                    or (style_kind != "underline" and (not bg_transparent) and bg_col.isValid() and bg_col.lightness() > 155)
                 )
                 if not tc.isValid():
                     tc = accent_col if (style_kind == "underline" and is_light_surface and accent_col.lightness() < 190) else (QColor("#0f172a") if is_light_surface else QColor("#ffffff"))
@@ -614,7 +621,7 @@ class _PageTabBar(QFrame):
         if not isinstance(pt, dict) or not pt:
             return self._accent, btn_style
         btn_accent = str(pt.get("ex_accent") or "").strip() or self._accent
-        for k in ("ex_tab_text", "ex_tab_active_text", "ex_tab_active_bg", "ex_tab_image_opacity"):
+        for k in ("ex_tab_text", "ex_tab_active_text", "ex_tab_active_bg", "ex_tab_bg_transparent", "ex_tab_image_opacity"):
             val = pt.get(k)
             if val is not None and (not isinstance(val, str) or val.strip() != ""):
                 btn_style[k] = val

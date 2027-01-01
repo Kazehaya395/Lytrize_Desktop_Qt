@@ -1024,5 +1024,113 @@ class TestDatabricksR251UxAndQuoting(unittest.TestCase):
             self.assertIn(token, dd_src)
         self.assertNotIn("tbl_preview.setMaximumHeight(", dd_src)
 
+    def test_r271_unify_db_cache_cleanup_and_logged_backend_excepts(self) -> None:
+        import time
+        from services.session_refresh_service import cleanup_stale_unify_db_cache
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_db = Path(tmp) / "lytrize.db"
+            cache_dir = Path(tmp) / "cache" / "unify_db"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            stale_f = cache_dir / "db_old.parquet"
+            fresh_f = cache_dir / "db_new.parquet"
+            stale_f.write_bytes(b"old")
+            fresh_f.write_bytes(b"new")
+            old_ts = time.time() - 48 * 3600
+            os.utime(stale_f, (old_ts, old_ts))
+
+            with mock.patch.dict(os.environ, {"LYTRIZE_DB_PATH": str(fake_db)}):
+                removed = cleanup_stale_unify_db_cache(max_age_hours=24.0)
+            self.assertEqual(removed, 1)
+            self.assertFalse(stale_f.exists())
+            self.assertTrue(fresh_f.exists())
+
+        app_src = (REPO_ROOT / "desktop" / "app.py").read_text(encoding="utf-8")
+        self.assertIn("cleanup_stale_unify_db_cache(max_age_hours=24.0)", app_src)
+
+    def test_r272_story_card_tooltip_only_and_trigger_label(self) -> None:
+        sc_src = (REPO_ROOT / "desktop" / "widgets" / "story_card_dialog.py").read_text(encoding="utf-8")
+        for token in (
+            "self.txt_tip_trigger = QLineEdit()",
+            'tip_f.addRow("Trigger label:", self.txt_tip_trigger)',
+            '"trigger_label": trigger_label',
+            'has_tooltip = (tip_mode == "text" and bool(tip_text)) or (tip_mode == "chart" and bool(tip_chart))',
+            'card_body = trigger_label or "Hover here for details"',
+            'tip_form.setRowVisible(self._tip_chart_wrap, mode == "chart")',
+        ):
+            self.assertIn(token, sc_src)
+
+    def test_r273_story_card_opens_respective_tab_on_edit(self) -> None:
+        sc_src = (REPO_ROOT / "desktop" / "widgets" / "story_card_dialog.py").read_text(encoding="utf-8")
+        for token in (
+            '"primary_tab": int(self.tabs.currentIndex())',
+            'target_tab = e.get("primary_tab")',
+            "self.tabs.setCurrentIndex(2)",
+            "self.tabs.setCurrentIndex(1)",
+            "self.tabs.setCurrentIndex(0)",
+            'prev_trigger = getattr(self, "_initial_trigger_label", "")',
+        ):
+            self.assertIn(token, sc_src)
+
+    def test_r274_story_card_transparent_label_bg_and_shadow_toggles(self) -> None:
+        sc_src = (REPO_ROOT / "desktop" / "widgets" / "story_card_dialog.py").read_text(encoding="utf-8")
+        for token in (
+            'self.chk_text_shadow = QCheckBox("Card shadow")',
+            'self.chk_tip_label_transparent = QCheckBox("Transparent label BG")',
+            'self.chk_tip_shadow = QCheckBox("Card shadow")',
+            "def _on_shadow_toggled(self, checked: bool)",
+            "def _on_tip_label_transparent_toggled(self, checked: bool)",
+            'tip_f.addRow("Label style:", self._tip_label_style_wrap)',
+        ):
+            self.assertIn(token, sc_src)
+
+    def test_r275_page_tab_button_bg_transparency(self) -> None:
+        from services.page_state import PAGE_THEME_KEYS
+        from modules.echarts_export import _tab_ui, _tabs_css, _paged_boards_html
+
+        es_src = (REPO_ROOT / "backend" / "services" / "export_service.py").read_text(encoding="utf-8")
+        self.assertIn('"ex_tab_bg_transparent": False,', es_src)
+        self.assertIn("ex_tab_bg_transparent", PAGE_THEME_KEYS)
+
+        # HTML export: pills and segmented styles omit active fill and shadow when transparent
+        ui_pills_solid = _tab_ui({"ex_tab_style": "pills", "ex_tab_active_bg": "#3d8ca8", "ex_tab_bg_transparent": False}, {}, "#ffffff")
+        css_pills_solid = _tabs_css(ui_pills_solid)
+        self.assertIn(".ly-tab.on{background:#3d8ca8;", css_pills_solid)
+
+        ui_pills_trans = _tab_ui({"ex_tab_style": "pills", "ex_tab_active_bg": "#3d8ca8", "ex_tab_bg_transparent": True}, {"text": "#1e293b"}, "#ffffff")
+        self.assertTrue(ui_pills_trans["bg_transparent"])
+        self.assertEqual(ui_pills_trans["active_text"], "#1e293b")
+        css_pills_trans = _tabs_css(ui_pills_trans)
+        self.assertIn(".ly-tab.on{background:transparent;", css_pills_trans)
+        self.assertIn("box-shadow:none;", css_pills_trans)
+
+        ui_seg_trans = _tab_ui({"ex_tab_style": "segmented", "ex_tab_active_bg": "#3d8ca8", "ex_tab_bg_transparent": True}, {"text": "#1e293b"}, "#ffffff")
+        css_seg_trans = _tabs_css(ui_seg_trans)
+        self.assertIn(".ly-tab.on{background:transparent;", css_seg_trans)
+        self.assertIn("#ly-tabs{background:transparent;", css_seg_trans)
+
+        # Per-page theme override respects ex_tab_bg_transparent
+        html_out = _paged_boards_html(
+            [
+                {"id": "p1", "name": "Overview", "html": "<div>A</div>", "theme": {"ex_tab_active_bg": "#0ea5e9", "ex_tab_bg_transparent": True}},
+                {"id": "p2", "name": "Solar", "html": "<div>B</div>", "theme": {"ex_tab_active_bg": "#f59e0b", "ex_tab_bg_transparent": False}},
+            ],
+            "",
+            raw_style={"ex_tab_style": "pills"},
+            board_style={"text": "#0f172a"},
+            board_background="#ffffff",
+        )
+        self.assertIn('#ly-tabs .ly-tab[data-ly-page="p1"].on{border-color:#0ea5e9;background:transparent;box-shadow:none;}', html_out)
+        self.assertIn('#ly-tabs .ly-tab[data-ly-page="p2"].on{border-color:#f59e0b;background:#f59e0b;}', html_out)
+
+        # Desktop widget & dashboard UI wiring
+        dp_src = (REPO_ROOT / "desktop" / "pages" / "dashboard_page.py").read_text(encoding="utf-8")
+        self.assertIn('self.ex_tab_bg_transparent = QCheckBox("Transparent button background")', dp_src)
+        self.assertIn('"ex_tab_bg_transparent"', dp_src)
+
+        ptb_src = (REPO_ROOT / "desktop" / "widgets" / "page_tab_bar.py").read_text(encoding="utf-8")
+        self.assertIn('bg_transparent = bool(ts.get("ex_tab_bg_transparent", False))', ptb_src)
+        self.assertIn('"ex_tab_bg_transparent"', ptb_src)
+
 if __name__ == "__main__":
     unittest.main()

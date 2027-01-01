@@ -33,6 +33,31 @@ from typing import Any, Dict, List, Optional, Tuple
 
 log = logging.getLogger(__name__)
 
+
+def cleanup_stale_unify_db_cache(max_age_hours: float = 24.0) -> int:
+    """Remove orphaned temporary Unify database Parquet files older than ``max_age_hours``."""
+    import time
+    try:
+        from services.cloud_connectors.auth_store import get_lytrize_system_dir
+        cache_dir = get_lytrize_system_dir() / "cache" / "unify_db"
+    except Exception as exc:
+        log.debug("Could not resolve unify_db cache directory: %s", exc)
+        return 0
+    if not cache_dir.is_dir():
+        return 0
+    cutoff = time.time() - max(0.0, float(max_age_hours)) * 3600.0
+    removed = 0
+    for f in cache_dir.glob("*.parquet"):
+        try:
+            if f.is_file() and f.stat().st_mtime < cutoff:
+                f.unlink(missing_ok=True)
+                removed += 1
+        except OSError as exc:
+            log.debug("Could not remove stale unify_db cache file %s: %s", f, exc)
+    if removed:
+        log.info("Removed %d stale unify_db cache file(s) from %s", removed, cache_dir)
+    return removed
+
 _SUPPORTED_FILE_EXTS = {
     ".csv": "csv",
     ".tsv": "tsv",
@@ -689,8 +714,8 @@ def auto_load_session_dataset(
                         cat = getattr(model, "semantic_catalog", None)
                         if cat is None or not (cat.list_metrics() if hasattr(cat, "list_metrics") else getattr(cat, "metrics", None)):
                             model.semantic_catalog = SemanticCatalog.from_dict(spec["_semantic_catalog"])
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        log.debug("Skipping semantic catalog restore from compose spec: %s", exc)
 
                 try:
                     from services.derived_table_service import recompute_derived_tables
@@ -786,8 +811,8 @@ def auto_load_session_dataset(
                 try:
                     from services.derived_table_service import recompute_derived_tables
                     recompute_derived_tables(data_model)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.warning("Derived table recomputation failed during session load: %s", exc)
                 if save_bundle:
                     data_model.persist_all_tables()
                 polars_ds = ensure_dataset(
@@ -911,8 +936,8 @@ def _safe_json_loads(raw: Any, default: Any) -> Any:
         parsed = json.loads(raw)
         if isinstance(parsed, type(default)):
             return parsed
-    except Exception:
-        pass
+    except Exception as exc:
+        log.debug("Failed to parse JSON payload (falling back to default): %s", exc)
     return copy.deepcopy(default)
 
 
@@ -1411,8 +1436,8 @@ def _refresh_slicers(slicers: list, df: Any) -> Tuple[list, List[str]]:
                         warnings.append(
                             f"Pruned stale selections on slicer '{s.get('label') or col}'."
                         )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.debug("Skipping slicer pruning for column %r: %s", col, exc)
         out.append(s)
 
     return out, warnings
@@ -1703,8 +1728,8 @@ def _refresh_model_table_session(
                         cmeta.get("layout") or {},
                         cmeta.get("typography") or {},
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.debug("Chart typography refresh skipped: %s", exc)
             refreshed_charts.append((uid, final_title, rebuilt_fig, desc, ctype, cmeta))
             charts_refreshed += 1
         else:
@@ -2008,8 +2033,8 @@ def refresh_session_with_dataset(
                         cmeta.get("layout") or {},
                         cmeta.get("typography") or {},
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.debug("Chart typography refresh skipped: %s", exc)
             refreshed_charts.append((uid, final_title, rebuilt_fig, desc, ctype, cmeta))
             charts_refreshed += 1
         else:

@@ -55,7 +55,7 @@ PAGE_THEME_KEYS: tuple[str, ...] = (
     "ex_slicer_label_color", "ex_slicer_value_color",
     # Strip placement/style/size/font/align stay universal across all pages;
     # tab theme colors AND per-button background image/opacity follow each page.
-    "ex_tab_text", "ex_tab_active_text", "ex_tab_active_bg",
+    "ex_tab_text", "ex_tab_active_text", "ex_tab_active_bg", "ex_tab_bg_transparent",
     "ex_tab_image", "ex_tab_image_name", "ex_tab_image_opacity",
     "ex_preset", "ex_chart_themes",
 )

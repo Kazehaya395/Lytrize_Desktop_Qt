@@ -90,8 +90,8 @@ def _connect():
 
     try:
         db_path.parent.mkdir(parents=True, exist_ok=True)
-    except Exception:
-        pass
+    except Exception as exc:
+        log.debug("Could not pre-create DB parent directory %s: %s", db_path.parent, exc)
 
 
     if not db_path.parent.is_dir():
@@ -722,8 +722,8 @@ def get_or_create_guest_user() -> dict:
                     c.execute(_ph("UPDATE users SET username=? WHERE id=?"), (new_name, row[0]))
                     conn.commit()
                     uname = new_name
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.debug("Local username migration skipped: %s", exc)
             return {"id": row[0], "username": uname, "is_guest": True}
 
         cols = {"username": _os_username(), "email": _GUEST_EMAIL,
@@ -829,8 +829,8 @@ def merge_user_data(source_user_id: int, target_user_id: int) -> None:
                         "UPDATE report_builds SET user_id=? WHERE user_id=?",
                         (target_user_id, source_user_id),
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.debug("User merge row reassignment skipped: %s", exc)
                 cur.execute("RELEASE SAVEPOINT draft_merge")
             except Exception:
                 cur.execute("ROLLBACK TO SAVEPOINT draft_merge")
@@ -1111,8 +1111,8 @@ def delete_session_db(session_id: int, user_id: int) -> bool:
                     (session_id,),
                 )
                 deleted = row is None
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("Session delete verification fallback failed: %s", exc)
 
     _invalidate_headless_caches()
     if not deleted:
@@ -1601,8 +1601,8 @@ def delete_user_db(user_id: int) -> bool:
             for tbl in ("user_activity", "analysed_datasets", "draft_sessions", "report_builds", "sessions"):
                 try:
                     _execute(conn, _ph(f"DELETE FROM {tbl} WHERE user_id=?"), (user_id,))
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.debug("Skipping cleanup of optional table %s: %s", tbl, exc)
             _execute(conn, _ph("DELETE FROM users WHERE id=?"), (user_id,))
         _invalidate_headless_caches()
         return True

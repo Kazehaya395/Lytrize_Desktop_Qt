@@ -310,6 +310,13 @@ def main() -> int:
     # wants to react (e.g. re-theme an embedded Plotly chart) can read it.
     bridge.set("theme_mode", theme.current_mode())
 
+    # Sweep orphaned Unify DB Parquet temp files left behind by prior crashes
+    try:
+        from services.session_refresh_service import cleanup_stale_unify_db_cache
+        cleanup_stale_unify_db_cache(max_age_hours=24.0)
+    except Exception as exc:
+        log.debug("Startup unify_db cache sweep skipped: %s", exc)
+
     # Create and show the main window
     window = MainWindow(bridge)
     if hasattr(_instance_server, "newConnection"):

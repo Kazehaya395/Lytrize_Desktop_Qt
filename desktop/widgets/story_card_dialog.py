@@ -386,6 +386,11 @@ class StoryCardDialog(QDialog):
         t_box_row.addSpacing(12)
         t_box_row.addWidget(QLabel("Padding:"))
         t_box_row.addWidget(self.spn_text_padding)
+        t_box_row.addSpacing(12)
+        self.chk_text_shadow = QCheckBox("Card shadow")
+        self.chk_text_shadow.setChecked(True)
+        self.chk_text_shadow.toggled.connect(self._on_shadow_toggled)
+        t_box_row.addWidget(self.chk_text_shadow)
         t_box_row.addStretch()
         tf.addRow("Spacing & shape:", t_box_row)
 
@@ -495,6 +500,7 @@ class StoryCardDialog(QDialog):
         self.chk_border.setChecked(False)
         self.chk_shadow = QCheckBox("Subtle elevation shadow")
         self.chk_shadow.setChecked(True)
+        self.chk_shadow.toggled.connect(self._on_shadow_toggled)
         vf.addRow("", self.chk_border)
         vf.addRow("", self.chk_shadow)
 
@@ -504,6 +510,7 @@ class StoryCardDialog(QDialog):
         tab_tip = QWidget()
         tip_f = QFormLayout(tab_tip)
         tip_f.setSpacing(8)
+        self._tip_form = tip_f
 
         self.cmb_tip_mode = QComboBox()
         self.cmb_tip_mode.addItem("Off (No hover popup)", "off")
@@ -511,6 +518,34 @@ class StoryCardDialog(QDialog):
         self.cmb_tip_mode.addItem("Visual from Visual Lab", "chart")
         self.cmb_tip_mode.currentIndexChanged.connect(self._on_tip_mode_changed)
         tip_f.addRow("Tooltip mode:", self.cmb_tip_mode)
+
+        self.txt_tip_trigger = QLineEdit()
+        self.txt_tip_trigger.setPlaceholderText(
+            "Hover here for details (shown on canvas when Tab 1 is empty)"
+        )
+        self.txt_tip_trigger.setToolTip(
+            "Visible label placed on the canvas that users hover over to open this tooltip. "
+            "Used automatically when Heading, Story text and Background image are left empty."
+        )
+        tip_f.addRow("Trigger label:", self.txt_tip_trigger)
+
+        self._tip_label_style_wrap = QWidget()
+        tls_lay = QHBoxLayout(self._tip_label_style_wrap)
+        tls_lay.setContentsMargins(0, 0, 0, 0)
+        tls_lay.setSpacing(12)
+        self.chk_tip_label_transparent = QCheckBox("Transparent label BG")
+        self.chk_tip_label_transparent.setToolTip(
+            "Make the visible trigger label background transparent on the canvas (also turns off card shadow)."
+        )
+        self.chk_tip_label_transparent.toggled.connect(self._on_tip_label_transparent_toggled)
+        self.chk_tip_shadow = QCheckBox("Card shadow")
+        self.chk_tip_shadow.setChecked(True)
+        self.chk_tip_shadow.setToolTip("Toggle drop shadow beneath this card on the canvas.")
+        self.chk_tip_shadow.toggled.connect(self._on_shadow_toggled)
+        tls_lay.addWidget(self.chk_tip_label_transparent)
+        tls_lay.addWidget(self.chk_tip_shadow)
+        tls_lay.addStretch()
+        tip_f.addRow("Label style:", self._tip_label_style_wrap)
 
         tip_bg_row = QHBoxLayout()
         self.btn_tip_bg = QPushButton("Custom BG Colour…")
@@ -831,6 +866,7 @@ class StoryCardDialog(QDialog):
         idx_m = self.cmb_tip_mode.findData(tmode)
         self.cmb_tip_mode.setCurrentIndex(max(0, idx_m))
         self.sld_tip_opacity.setValue(self._tip_opacity)
+        self.txt_tip_trigger.setText(str(tip.get("trigger_label") or ""))
         self.txt_tip_body.setPlainText(str(tip.get("text") or ""))
         cid = str(tip.get("chart_uid") or "")
         if cid:
@@ -852,10 +888,32 @@ class StoryCardDialog(QDialog):
         self._refresh_story_preview()
         self._refresh_tip_preview()
 
+        # Open directly on the tab matching this card's primary section
+        self._initial_trigger_label = str(tip.get("trigger_label") or "").strip()
+        target_tab = e.get("primary_tab")
+        if isinstance(target_tab, int) and 0 <= target_tab < self.tabs.count():
+            self.tabs.setCurrentIndex(target_tab)
+        else:
+            has_title = bool(str(e.get("title") or "").strip())
+            has_text = bool(str(e.get("text") or "").strip())
+            has_img = bool(self._image_uri)
+            if tmode != "off" and (self._initial_trigger_label or (not has_title and not has_img)):
+                self.tabs.setCurrentIndex(2)
+            elif has_img and not has_title and not has_text:
+                self.tabs.setCurrentIndex(1)
+            else:
+                self.tabs.setCurrentIndex(0)
+
     def _on_tip_mode_changed(self) -> None:
         mode = str(self.cmb_tip_mode.currentData() or "off")
         self._tip_text_wrap.setVisible(mode == "text")
         self._tip_chart_wrap.setVisible(mode == "chart")
+        tip_form = getattr(self, "_tip_form", None)
+        if tip_form is not None:
+            tip_form.setRowVisible(self.txt_tip_trigger, mode != "off")
+            tip_form.setRowVisible(self._tip_label_style_wrap, mode != "off")
+            tip_form.setRowVisible(self._tip_text_wrap, mode == "text")
+            tip_form.setRowVisible(self._tip_chart_wrap, mode == "chart")
 
     def _refresh_tip_bg_btn(self) -> None:
         if self._tip_bg and self._tip_bg.lower() != "auto":
@@ -964,8 +1022,41 @@ class StoryCardDialog(QDialog):
             lbl_text = "0% (Transparent)" if op == 0 else f"{op}%"
             self.lbl_text_bg_opacity.setText(lbl_text)
             self.lbl_bg_opacity.setText(lbl_text)
+            if hasattr(self, "chk_tip_label_transparent"):
+                is_trans = (mode == "Transparent" or op <= 0)
+                if self.chk_tip_label_transparent.isChecked() != is_trans:
+                    self.chk_tip_label_transparent.blockSignals(True)
+                    self.chk_tip_label_transparent.setChecked(is_trans)
+                    self.chk_tip_label_transparent.blockSignals(False)
         finally:
             self._syncing_bg = False
+
+    def _on_shadow_toggled(self, checked: bool) -> None:
+        """Keep the card shadow checkbox in sync across all 3 tabs."""
+        if getattr(self, "_syncing_shadow", False):
+            return
+        self._syncing_shadow = True
+        try:
+            state = bool(checked)
+            for name in ("chk_shadow", "chk_text_shadow", "chk_tip_shadow"):
+                cb = getattr(self, name, None)
+                if cb is not None and cb.isChecked() != state:
+                    cb.blockSignals(True)
+                    cb.setChecked(state)
+                    cb.blockSignals(False)
+        finally:
+            self._syncing_shadow = False
+
+    def _on_tip_label_transparent_toggled(self, checked: bool) -> None:
+        """Toggle transparent card background for the hover tooltip trigger label."""
+        if self._syncing_bg:
+            return
+        if checked:
+            self._apply_bg_controls("Transparent", 0)
+            self._on_shadow_toggled(False)
+        else:
+            self._apply_bg_controls("Theme Card", 100)
+        self._refresh_story_preview()
 
     def _on_bg_mode_changed(self, mode: str) -> None:
         """Keep both tabs in sync when background surface mode changes."""
@@ -1049,16 +1140,19 @@ class StoryCardDialog(QDialog):
         title = self.txt_title.text().strip()
         body = self.txt_body.toPlainText().strip()
         tip_mode = str(self.cmb_tip_mode.currentData() or "off")
-        if not title and not body and not self._image_uri:
-            QMessageBox.warning(
-                self, "Empty Card",
-                "Add a heading, story text, or a background image before saving.",
-            )
-            return
-        if tip_mode == "chart" and not str(self.cmb_tip_chart.currentData() or "").strip():
+        tip_text = self.txt_tip_body.toPlainText().strip()
+        tip_chart = str(self.cmb_tip_chart.currentData() or "").strip()
+        if tip_mode == "chart" and not tip_chart:
             QMessageBox.warning(
                 self, "Select a Chart",
                 "Choose a Visual Lab chart for the hover tooltip, or set Tooltip mode to Off.",
+            )
+            return
+        has_tooltip = (tip_mode == "text" and bool(tip_text)) or (tip_mode == "chart" and bool(tip_chart))
+        if not title and not body and not self._image_uri and not has_tooltip:
+            QMessageBox.warning(
+                self, "Empty Card",
+                "Add a heading, story text, background image or hover tooltip content before saving.",
             )
             return
         self.accept()
@@ -1076,8 +1170,10 @@ class StoryCardDialog(QDialog):
             bg = "auto"
 
         tip_mode = str(self.cmb_tip_mode.currentData() or "off")
+        trigger_label = self.txt_tip_trigger.text().strip() if tip_mode != "off" else ""
         tooltip_cfg: dict[str, Any] = {
             "mode": tip_mode,
+            "trigger_label": trigger_label,
             "bg_color": self._tip_bg or "auto",
             "bg_opacity": int(self.sld_tip_opacity.value()),
             "text": self.txt_tip_body.toPlainText() if tip_mode == "text" else "",
@@ -1089,10 +1185,22 @@ class StoryCardDialog(QDialog):
             "height": int(self.spn_tip_h.value()),
         }
 
+        card_title = self.txt_title.text().strip()
+        card_body = self.txt_body.toPlainText()
+        prev_trigger = getattr(self, "_initial_trigger_label", "")
+        if not card_title and not self._image_uri and tip_mode != "off":
+            stripped_body = card_body.strip()
+            if not stripped_body or (
+                trigger_label
+                and stripped_body in (prev_trigger, "Hover here for details")
+            ):
+                card_body = trigger_label or "Hover here for details"
+
         return {
             "uid": self._uid,
-            "title": self.txt_title.text().strip(),
-            "text": self.txt_body.toPlainText(),
+            "primary_tab": int(self.tabs.currentIndex()),
+            "title": card_title,
+            "text": card_body,
             "image_uri": self._image_uri,
             "image_fit": self.cmb_fit.currentText(),
             "image_opacity": int(self.sld_opacity.value()),

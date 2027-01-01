@@ -171,7 +171,7 @@ _LIVE_STYLE_KEYS = frozenset({
     "ex_slicer_bg", "ex_slicer_bd", "ex_slicer_text", "ex_slicer_accent",
     "ex_slicer_label_size", "ex_slicer_label_color",
     "ex_slicer_value_size", "ex_slicer_value_color",
-    "ex_tab_text", "ex_tab_active_text", "ex_tab_active_bg",
+    "ex_tab_text", "ex_tab_active_text", "ex_tab_active_bg", "ex_tab_bg_transparent",
     "ex_title_font", "ex_title_style", "ex_title_size", "ex_title_color",
     "ex_title_align", "ex_title_gap", "ex_title_pad", "ex_title_bg_transparent",
     "ex_notes_font", "ex_notes_style", "ex_notes_size", "ex_notes_color",
@@ -227,6 +227,7 @@ _NON_COLOUR_STYLE_KEYS = (
     "ex_kpi_val_size", "ex_kpi_label_size", "ex_kpi_label_upper",
     "ex_title_font", "ex_title_style", "ex_title_size",
     "ex_notes_font", "ex_notes_style", "ex_notes_size", "ex_not_bg_opacity",
+    "ex_tab_bg_transparent",
     "ex_bg_image", "ex_bg_image_opacity", "ex_bg_blend",
     "ex_chart_image", "ex_chart_image_opacity", "ex_chart_blend",
     "ex_chart_image_fit", "ex_chart_image_position",
@@ -1959,6 +1960,15 @@ class DashboardPage(QWidget):
             "Solid fill of the active tab when no background image/GIF is set. "
             "When a background image/GIF is active, this color highlights the active border & glow instead."))
 
+        self.ex_tab_bg_transparent = QCheckBox("Transparent button background")
+        self.ex_tab_bg_transparent.setChecked(bool(
+            self.bridge.get("ex_tab_bg_transparent", _STYLE_DEFAULTS["ex_tab_bg_transparent"])))
+        self.ex_tab_bg_transparent.toggled.connect(
+            lambda v: self._on_field_changed("ex_tab_bg_transparent", bool(v)))
+        section.add(FieldRow(
+            "Button BG", self.ex_tab_bg_transparent,
+            "Remove the solid or translucent fill behind page tab buttons so they sit directly on the canvas background (keeps the active border highlight)."))
+
         tab_img_row = QWidget()
         tab_img_row.setMinimumWidth(0)
         tab_img_row.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -2467,6 +2477,9 @@ class DashboardPage(QWidget):
         if w_tva is not None:
             va_i = w_tva.findData(str(style.get("ex_tab_valign", _STYLE_DEFAULTS["ex_tab_valign"]) or "middle").lower())
             w_tva.setCurrentIndex(va_i if va_i >= 0 else 1)
+        w_tbt = getattr(self, "ex_tab_bg_transparent", None)
+        if w_tbt is not None:
+            w_tbt.setChecked(bool(style.get("ex_tab_bg_transparent", _STYLE_DEFAULTS["ex_tab_bg_transparent"])))
         w_to = getattr(self, "ex_tab_image_opacity", None)
         if w_to is not None:
             _to_op = style.get("ex_tab_image_opacity", _STYLE_DEFAULTS["ex_tab_image_opacity"])

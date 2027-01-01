@@ -2451,12 +2451,17 @@ window.__lytrizeApplyDashboardStyle=function(s,changed){
     if(s.ex_border)tabBar.style.borderColor=s.ex_border;
     var tabInk=s.ex_tab_text||s.ex_text;
     var tabActBg=s.ex_tab_active_bg||s.ex_accent;
-    var tabActInk=s.ex_tab_active_text||'#ffffff';
+    var tabBgTrans=!!s.ex_tab_bg_transparent;
+    var tabActInk=s.ex_tab_active_text||(tabBgTrans?tabInk:'#ffffff');
     tabBar.querySelectorAll('.ly-tab').forEach(function(tb){
       var isOn=tb.classList.contains('on');
       if(isOn){
         put(tb,'color',tabActInk);
-        if(tabActBg){put(tb,'backgroundColor',tabActBg);put(tb,'borderColor',tabActBg);}
+        if(tabBgTrans){
+          tb.style.backgroundColor='transparent';
+          tb.style.boxShadow='none';
+          if(tabActBg)put(tb,'borderColor',tabActBg);
+        }else if(tabActBg){put(tb,'backgroundColor',tabActBg);put(tb,'borderColor',tabActBg);tb.style.removeProperty('box-shadow');}
       }else{
         put(tb,'color',tabInk);
         tb.style.removeProperty('background-color');
@@ -3703,10 +3708,15 @@ def _tab_ui(raw_style, board_style, board_background):
         "height_css": height_css,
         "size": _int("ex_tab_size", 13, 8, 28),
         "radius": _int("ex_tab_radius", 999, 0, 999),
+        "bg_transparent": bool(raw.get("ex_tab_bg_transparent", False)),
         "active_bg": _safe_color(raw.get("ex_tab_active_bg"), accent),
         "active_text": _safe_color(
             raw.get("ex_tab_active_text"),
-            text if (style == "underline" or _hex_luminance(_safe_color(raw.get("ex_tab_active_bg"), accent)) > 0.62) else "#ffffff",
+            text if (
+                style == "underline"
+                or bool(raw.get("ex_tab_bg_transparent", False))
+                or _hex_luminance(_safe_color(raw.get("ex_tab_active_bg"), accent)) > 0.62
+            ) else "#ffffff",
         ),
         "text": _safe_color(raw.get("ex_tab_text"), text),
         "bar_bg": _safe_color(raw.get("ex_tab_bar_bg"), "transparent"),
@@ -3763,27 +3773,32 @@ def _tabs_css(ui):
                if ui["vpos"] == "top" else
                "#ly-tabs{border-top:1px solid %(border)s;}" % ui)
     elif ui["style"] == "segmented":
-        on_bg = "transparent" if ui.get("image") else ui["active_bg"]
-        on_bd = f"2px solid {ui['active_bg']}" if ui.get("image") else "none"
+        no_fill = bool(ui.get("image") or ui.get("bg_transparent"))
+        on_bg = "transparent" if no_fill else ui["active_bg"]
+        on_bd = f"2px solid {ui['active_bg']}" if no_fill else "none"
+        on_shadow = "none" if ui.get("bg_transparent") else "0 2px 10px rgba(0,0,0,.28)"
+        bar_bg_seg = "transparent" if ui.get("bg_transparent") else "rgba(127,127,127,.12)"
         body = (
             ".ly-tab{background:transparent;color:%(text)s;border:none;"
             "border-radius:%(radius)spx;padding:9px 18px;opacity:.85;}"
             ".ly-tab:hover{opacity:1;}"
             f".ly-tab.on{{background:{on_bg};border:{on_bd};color:%(active_text)s;opacity:1;"
-            "box-shadow:0 2px 10px rgba(0,0,0,.28);}"
-            "#ly-tabs{background:rgba(127,127,127,.12);padding:6px 8px;border-radius:14px;"
+            f"box-shadow:{on_shadow};}}"
+            f"#ly-tabs{{background:{bar_bg_seg};padding:6px 8px;border-radius:14px;"
             "margin:10px 12px 0;width:calc(100%% - 24px);position:relative;}"
         ) % ui
         bar = ""
     else:  # pills
-        on_bg = "transparent" if ui.get("image") else ui["active_bg"]
-        on_bd_w = "2px" if ui.get("image") else "1px"
+        no_fill = bool(ui.get("image") or ui.get("bg_transparent"))
+        on_bg = "transparent" if no_fill else ui["active_bg"]
+        on_bd_w = "2px" if no_fill else "1px"
+        on_shadow = "none" if ui.get("bg_transparent") else "0 4px 14px rgba(0,0,0,.28)"
         body = (
             ".ly-tab{background:transparent;color:%(text)s;border:1px solid %(border)s;"
             "border-radius:%(radius)spx;padding:8px 18px;}"
             ".ly-tab:hover{border-color:%(active_bg)s;color:%(active_bg)s;transform:translateY(-1px);}"
             f".ly-tab.on{{background:{on_bg};border:{on_bd_w} solid %(active_bg)s;color:%(active_text)s;"
-            "box-shadow:0 4px 14px rgba(0,0,0,.28);}"
+            f"box-shadow:{on_shadow};}}"
         ) % ui
         bar = ""
     pages_css = (
@@ -3838,11 +3853,21 @@ def _paged_boards_html(per_page, background_layer_css, *, raw_style, board_style
                 per_tab_css.append(f'{sel}{{color:{p_txt};}}')
             if p_acc:
                 per_tab_css.append(f'{sel}:hover{{border-color:{p_acc};color:{p_acc};}}')
+            p_bg_trans = bool(
+                ptheme.get("ex_tab_bg_transparent")
+                if "ex_tab_bg_transparent" in ptheme
+                else ui.get("bg_transparent", False)
+            )
             on_rules = []
             if p_abg:
                 on_rules.append(f'border-color:{p_abg};')
                 if ui.get("style") != "underline":
-                    on_rules.append(f'background:{p_abg};')
+                    if p_bg_trans:
+                        on_rules.append('background:transparent;box-shadow:none;')
+                    else:
+                        on_rules.append(f'background:{p_abg};')
+            elif p_bg_trans and ui.get("style") != "underline":
+                on_rules.append('background:transparent;box-shadow:none;')
             if p_atxt:
                 on_rules.append(f'color:{p_atxt};')
             if on_rules:
