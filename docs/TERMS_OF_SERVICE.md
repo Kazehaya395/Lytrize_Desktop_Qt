@@ -1,7 +1,7 @@
 # Terms of Service, Lytrize Analytics Desktop
 
 **Effective Date:** December 12, 2026  
-**Last Updated:** December 31, 2026  
+**Last Updated:** January 2, 2027  
 **Application:** Lytrize Analytics Desktop ("Lytrize")  
 **Repository:** [https://github.com/Kazehaya395/lytrize_desktop](https://github.com/Kazehaya395/lytrize_desktop)  
 **Contact:** `vnat8638@gmail.com`
@@ -14,9 +14,9 @@ By downloading, installing or using **Lytrize Analytics Desktop** ("Lytrize"), y
 
 ---
 
-## 2. License & Source-Available Software
+## 2. License & Open-Source Software
 
-Lytrize is distributed under the **MIT + NO CLAUDE License (MITNC-1.0)** (`LicenseRef-MITNC-1.0`; see the `LICENSE` file in the repository). Subject to the terms and exclusions of that license, you may use, copy, modify and distribute the software on your devices for personal, educational or commercial analytics workflows.
+Lytrize is free, open-source software distributed under the **Apache License, Version 2.0** (`Apache-2.0`; see the `LICENSE` and `NOTICE` files in the repository). Subject to the terms of that license, you may use, copy, modify and distribute the software for personal, educational or commercial analytics workflows. Under Section 6 of the Apache License 2.0, the license does not grant permission to use the **Lytrize** name or logo except as required for describing origin and reproducing the `NOTICE` file.
 
 ---
 

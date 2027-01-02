@@ -49,10 +49,6 @@ class DataTableSettings(MatrixTableSettings):
         """Multi-column dropdown + Sort + Max rows + Totals toggle."""
         self._build()
         root, rl = page_root()
-        rl.addWidget(hint_label(
-            "Select columns to display side-by-side (supports text, numbers, scores, and badges). "
-            "Works on both raw datasets and derived tables."
-        ))
         flow = FlowGrid()
 
         cols = [str(c) for c in (self._all_cols or [])]

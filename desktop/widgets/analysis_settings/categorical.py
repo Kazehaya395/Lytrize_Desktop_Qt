@@ -126,7 +126,6 @@ class CategoricalSettings(StatisticalSettings):
         """Build generate."""
         self._build()
         root, rl = page_root()
-        rl.addWidget(hint_label('Adjust options below. All selections are live — no submit needed until Generate.'))
         # Eight slots in the old panel's order (Palette last, as in every
         # sibling type), flowed across the pane: as many per line as fit, the
         # rest wrapped onto the next line at the left (``base.FlowGrid``).

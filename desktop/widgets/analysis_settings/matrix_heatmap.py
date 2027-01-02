@@ -83,8 +83,6 @@ class MatrixHeatmapSettings(CorrelationSettings):
         """
         self._build()
         root, rl = page_root()
-        rl.addWidget(hint_label(
-            'Adjust options below. All selections are live — no submit needed until Generate.'))
         flow = FlowGrid()
 
         # Any column can be a cross-tab key, not just the dimension family, so

@@ -597,7 +597,6 @@ class StatisticalSettings(AnalysisSettingsBase):
         """Build generate."""
         self._build()
         root, rl = page_root()
-        rl.addWidget(hint_label('Adjust options below. All selections are live \u2014 no submit needed until Generate.'))
         # Sections flow across the pane (see FlowGrid): as many per line as
         # fit, each line stretched to the pane's full width, the remainder on
         # the next line at the left. A fixed three-per-row grid instead left
@@ -682,7 +681,6 @@ class StatisticalSettings(AnalysisSettingsBase):
         cl.setSpacing(SECTION_GAP)
         left, ll_ = self._option_column()
         right, rr = self._option_column()
-        rl.addWidget(hint_label('\u2728 Live Preview \u2014 changes appear instantly on the chart \u2192'))
         # -- Left column: chart / axis / legend titles (chart_designs.pdf) --
         self._le_title = QLineEdit(str(self._layout_opts.get('title', '') or ''))
         self._le_title.setPlaceholderText('Statistics of <metric> by <group>')
@@ -797,7 +795,6 @@ class StatisticalSettings(AnalysisSettingsBase):
         body, bl = self._option_column()
         head, hl = self._option_column()
         axis, al = self._option_column()
-        rl.addWidget(hint_label('\u2728 Live Preview \u2014 changes appear instantly on the chart \u2192'))
         # -- Column 1: body font (family / style) + its live preview --------
         self._cb_fam = QComboBox()
         cap_widget(self._cb_fam, 220)

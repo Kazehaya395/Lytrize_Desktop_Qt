@@ -127,7 +127,6 @@ class AdvancedChartSettings(CategoricalSettings):
         """
         from .base import page_root
         root, rl = page_root()
-        rl.addWidget(hint_label('Pick the columns below. Charts are live -- Generate re-renders with the current selection.'))
         flow = FlowGrid()
         labels = {
             'source_col': ('Source column', 'Where the flow starts'),
@@ -478,7 +477,6 @@ class AdvancedChartSettings(CategoricalSettings):
     def build_layout(self):
         """Clean, symmetrical 2-column Layout Options matching every other analysis chart."""
         root, rl = page_root()
-        rl.addWidget(hint_label('\u2728 Live Preview \u2014 changes appear instantly on the chart \u2192'))
         cols = QWidget()
         cl = QHBoxLayout(cols)
         cl.setContentsMargins(0, 0, 0, 0)

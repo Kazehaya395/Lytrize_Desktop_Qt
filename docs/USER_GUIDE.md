@@ -2,6 +2,23 @@
 
 Lytrize is an **offline-first desktop Business Intelligence (BI) application** for Windows and Linux, built with PySide6, Polars, DuckDB, ConnectorX, Apache ECharts 6 and MapLibre GL. All datasets, models, dashboards and sessions stay locally on your machine with no mandatory cloud server.
 
+## Quickstart: Your First Dashboard in 5 Minutes
+
+Follow these exact steps to go from a raw CSV, Excel or Parquet file to an interactive offline dashboard:
+
+1. **Open Data Studio & click `Import`:** Pick any `.csv`, `.tsv`, `.parquet` or `.xlsx` file from your computer. If you import an Excel workbook with multiple tabs, switch sheets anytime in the `Excel Sheets` tab.
+2. **Check `Column Classification`:** Verify that numbers are classified as `Numeric`, dates as `Datetime` and categories as `Categorical`. If a numeric or date column loaded as text, open the `Dtype Transformer` tab to convert it.
+3. **Clean or add formulas (optional):** Use the `Data Cleaner` tab for nulls, duplicates, text trimming or outlier handling, `Column Manager` for `LyCalc · Row` calculated columns and `Metrics` for `LyCalc · Measure` KPIs. Every change is logged in `Applied Steps` with undo/redo.
+4. **Click `Go to Analysis →` (Visual Lab):** Choose any of the **21 sidebar modules** (covering **24 chart, table and statistical modes**), assign your X/Y or category fields and click `Generate`. Adjust colors, units, decimals or tooltip labels in the right-hand tabs.
+5. **Click `Proceed to Dashboard →` (Board Canvas):** Your visual lands directly on a tiled dashboard page. Add more visuals, insert KPI cards or slicers (Dropdown, Checkbox List, Horizontal Pills, Range Slider, Date Range, Search or Top-N) and pick any of the **24 Quick Themes**.
+6. **Save & share:** Click `Save Session` to store your work locally in `lytrize.db`, or click `Export HTML`, `Export PDF` or `Export PNG` to share a standalone file with colleagues.
+
+> **What to Expect (Transparency Notes):**
+> - **Platforms:** Native installers target **Windows 10/11 (x64)** and **Linux (amd64 / x86_64)** only. macOS is not supported.
+> - **100% Local by Default:** Core BI, SQLite WAL sessions, Parquet snapshots and offline Natural Earth maps require zero internet connection and send zero telemetry. Cloud file sync (Google Drive, OneDrive/SharePoint) and cloud warehouse add-ons (Databricks, Snowflake, BigQuery) stay inactive unless you explicitly connect or install them.
+> - **Large Time Series (`> 4,000` points):** Raw unaggregated time-series charts apply a 4,000-point min/max envelope so spikes and dips remain visible while keeping interactive filtering responsive on 8 GB RAM laptops.
+> - **Offline HTML Exports on `file://`:** Exported `.html` dashboards work directly from local disk (`file://`) in Chrome, Edge, Brave and Firefox using a CSP-safe inline Web Worker fallback.
+
 ## 1. Workspaces & Navigation
 
 Lytrize is organized into five core workspaces accessible from the left navigation rail:
@@ -18,7 +35,7 @@ Lytrize is organized into five core workspaces accessible from the left navigati
 - Supported formats: **CSV**, **TSV**, **Parquet** (`.parquet`, `.pq`) and **Excel** (`.xlsx`, `.xls` with sheet picker and dedicated **Excel Sheets** tab).
 - Non-UTF-8 CSV encodings are automatically detected and cached per file (`path`, `size`, `mtime`) to avoid repeated scans.
 - Currency-formatted text columns (e.g., `$1,250.50`, `€99.00`, `₹12,000`) are automatically recognized by LyCalc, metric and slicer engines.
-- Exporting cleaned data to CSV automatically neutralizes spreadsheet formula injection prefixes (`=`, `+`, `-`, `@`, `\t`, `\r`) so exported files open safely in external spreadsheet tools.
+- Exporting cleaned data to CSV automatically neutralizes spreadsheet formula injection prefixes (`=`, `+`, `-`, `@`, `\t`, `\r`, `\n`) while preserving real signed numbers (such as `-12.5`) so exported files open safely in external spreadsheet tools.
 
 ### 2.2 Database Import, Table Explorer & LyQL (`Database`)
 - **Built-in Connectors:** Lytrize ships with ready-to-use **SQLite** (read-only `mode=ro`, `PRAGMA query_only = ON`), **PostgreSQL** (`plugins/postgres.py`) and **DuckDB** (`plugins/duckdb.py`, compatible with DuckDB 2.x) connectors.
@@ -98,7 +115,7 @@ Create new in-model tables directly from existing loaded tables without exportin
   6. **Calendar / Date Table (`calendar`):** Generate a complete contiguous date spine from a date range or an existing date column's min/max bounds, automatically adding `Date`, `Year`, `Quarter`, `QuarterNum`, `Month`, `MonthNum`, `MonthShort`, `YearMonth`, `Week`, `DayOfWeek`, `DayNum` and `IsWeekend`.
   7. **SQL Query (`sql`, LyQL):** Write read-only `SELECT` / `WITH` SQL queries against any loaded model tables (write and DDL statements are strictly blocked).
 - **Searchable Unique-Values Filter Picker (`Pick...`):** In every filter row, click **`Pick...`** next to the Value box to open a searchable multi-select checklist of unique values from that column (with **Select All**, **Clear** and live match counter). Selecting multiple values automatically formats a comma-separated list and upgrades `==`/`!=` to `in`/`not_in`.
-- **Auto-Link to Source Table & Automatic Topological Refresh:** Enable **Auto-link to source table** to automatically create an active `N:1` relationship between the source table and the new derived table so Board Canvas slicers cross-filter both seamlessly. Whenever upstream source data is refreshed (via **Sync Now** or **Update Session Dataset**), all derived tables rebuild automatically in topological dependency order.
+- **Auto-Link to Source Table & Automatic Topological Refresh:** Enable **Auto-link to source table** to automatically create an active `N:1` relationship between the source table and the new derived table so Board Canvas slicers cross-filter both directly. Whenever upstream source data is refreshed (via **Sync Now** or **Update Session Dataset**), all derived tables rebuild automatically in topological dependency order.
 - See **[Formula & Metrics Guide](FORMULA_AND_METRICS_GUIDE.md)** for complete LyCalc syntax, all 69 row functions, all 10 table-wide macros and a step-by-step **EU Energy Insights Scorecard Table** walkthrough.
 
 ## 3. Data Studio Tools & Complete Data Cleaner Reference

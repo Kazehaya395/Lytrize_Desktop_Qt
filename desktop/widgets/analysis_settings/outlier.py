@@ -66,8 +66,6 @@ class OutlierSettings(StatisticalSettings):
         """Build generate."""
         self._build()
         root, rl = page_root()
-        rl.addWidget(hint_label(
-            'Adjust options below. All selections are live — no submit needed until Generate.'))
         flow = FlowGrid()
         # -- Columns (numeric multi-select) ---------------------------------
         nbody = QWidget()

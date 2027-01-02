@@ -133,8 +133,8 @@ class TestBatch4RemediationR118(unittest.TestCase):
 
         layout_js = (REPO_ROOT / "docs" / "website" / "assets" / "js" / "layout.js").read_text(encoding="utf-8")
         tos = (REPO_ROOT / "docs" / "TERMS_OF_SERVICE.md").read_text(encoding="utf-8")
-        self.assertIn("Source-available, offline-first", layout_js)
-        self.assertIn("Source-Available Software", tos)
+        self.assertIn("Open-source, offline-first", layout_js)
+        self.assertIn("Open-Source Software", tos)
 
 
 if __name__ == "__main__":

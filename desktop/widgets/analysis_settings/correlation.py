@@ -141,7 +141,6 @@ class CorrelationSettings(StatisticalSettings):
         """Build generate."""
         self._build()
         root, rl = page_root()
-        rl.addWidget(hint_label('Adjust options below. All selections are live \u2014 no submit needed until Generate.'))
         # Sections flow across the pane (FlowGrid): as many per line as fit,
         # each line stretched to the full width, the remainder wrapped to the
         # next line. See the statistical template for the reasoning.
@@ -229,7 +228,6 @@ class CorrelationSettings(StatisticalSettings):
         cl.setSpacing(SECTION_GAP)
         left, ll_ = self._option_column()
         right, rr = self._option_column()
-        rl.addWidget(hint_label('\u2728 Live Preview \u2014 changes appear instantly on the chart \u2192'))
         # -- Left column: titles + legend, then the heatmap essentials -------
         self._le_title = QLineEdit(str(self._layout_opts.get('title', '') or ''))
         self._le_title.setPlaceholderText('Correlation Heatmap')

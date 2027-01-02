@@ -101,8 +101,6 @@ class PieChartSettings(StatisticalSettings):
         """
         self._build()
         root, rl = page_root()
-        rl.addWidget(hint_label(
-            'Adjust options below. All selections are live — no submit needed until Generate.'))
         flow = FlowGrid()
 
         dims = list(self._group_cols or [])

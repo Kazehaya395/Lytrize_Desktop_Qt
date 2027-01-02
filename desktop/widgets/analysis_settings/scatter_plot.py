@@ -70,8 +70,6 @@ class ScatterPlotSettings(TimeSeriesSettings):
         """
         self._build()
         root, rl = page_root()
-        rl.addWidget(hint_label(
-            'Adjust options below. All selections are live — no submit needed until Generate.'))
         flow = FlowGrid()
 
         nums = list(self._num_cols or [])
