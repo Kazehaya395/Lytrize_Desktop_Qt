@@ -125,6 +125,14 @@ class TestR300DocsAccuracyAndSeo(unittest.TestCase):
             txt = (ROOT / rel).read_text(encoding="utf-8")
             self.assertNotIn("MITNC", txt, f"Stale MITNC reference in {rel}")
 
+    def test_roadmap_section_present_on_website(self):
+        idx_txt = (WEBSITE_DIR / "index.html").read_text(encoding="utf-8")
+        dl_txt = (WEBSITE_DIR / "downloads.html").read_text(encoding="utf-8")
+        for token in ('id="roadmap"', 'href="#roadmap"', "Lyra AI Assistant", "Image Tile Slicer", "ClickHouse"):
+            self.assertIn(token, idx_txt)
+        self.assertIn("index.html#roadmap", dl_txt)
+        self.assertIn("Upcoming Roadmap (v2.1.0", dl_txt)
+
 
 if __name__ == "__main__":
     unittest.main()
