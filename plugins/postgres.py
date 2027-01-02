@@ -116,8 +116,8 @@ CONNECTOR = ConnectorSpec(
     # always right for libpq-style URIs.
     uri_template="postgresql://{auth}{host}:{port}/{database}?sslmode={sslmode}",
     default_port=5432,
-    ssl_modes=("prefer", "require", "disable"),
-    default_ssl="prefer",
+    ssl_modes=("require", "prefer", "verify-full", "disable"),
+    default_ssl="require",
     driver_modules=("connectorx", "adbc_driver_postgresql"),
     driver_hint="pip install connectorx   (or: pip install adbc-driver-postgresql)",
     factory=lambda **kwargs: PostgresSource(**kwargs),

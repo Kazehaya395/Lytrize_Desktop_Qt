@@ -127,20 +127,36 @@ def _to_numeric_expr(
     if _dtype_is_numeric(dt):
         return expr.cast(target, strict=False)
     if _dtype_is_string_like(dt):
-        raw = (
-            expr.cast(pl.String, strict=False)
-            .str.strip_chars()
-            .str.replace_all(r"^\((.*)\)$", "-$1")
+        # DC-05: Shared strict locale-aware numeric parser (space/NBSP thousands,
+        # trailing minus, accounting parens, EU dot-thousands and single-comma decimals).
+        base = expr.cast(pl.String, strict=False).str.strip_chars()
+        is_acct_neg = base.str.starts_with("(") & base.str.ends_with(")")
+        is_trail_neg = base.str.ends_with("-")
+        stripped = (
+            base
+            .str.replace_all(r"^[(\s]+|[)\s%]+$", "")
+            .str.replace_all(r"-$", "")
+            .str.replace_all(r"(?i)^(USD|EUR|GBP|INR|JPY|CHF|AUD|CAD)\s*", "")
+            .str.replace_all(r"[$€£₹¥₩₽\s\u00a0\u202f]", "")
         )
-        # Detect European decimals (e.g. '€1.234,56' or '12,34') before stripping commas.
-        is_eu = raw.str.contains(r"^[^0-9]*-?\d{1,3}(?:\.\d{3})+,\d+\D*$") | (
-            raw.str.contains(r"^[^0-9]*-?\d+,\d{1,2}\D*$") & ~raw.str.contains(r"\.")
+        is_eu_dot_comma = stripped.str.contains(r"^[+-]?\d{1,3}(?:\.\d{3})+,\d+$")
+        is_eu_multi_dot = stripped.str.contains(r"^[+-]?\d{1,3}(?:\.\d{3}){2,}$")
+        is_us_comma_thou = stripped.str.contains(r"^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$")
+        is_in_comma_thou = stripped.str.contains(r"^[+-]?\d{1,2}(?:,\d{2})*,\d{3}(?:\.\d+)?$")
+        is_single_comma_dec = stripped.str.contains(r"^[+-]?\d+,\d{1,2}$") & ~is_us_comma_thou & ~is_in_comma_thou
+        s = (
+            pl.when(is_eu_dot_comma).then(stripped.str.replace_all(r"\.", "").str.replace_all(",", "."))
+            .when(is_eu_multi_dot).then(stripped.str.replace_all(r"\.", ""))
+            .when(is_us_comma_thou | is_in_comma_thou).then(stripped.str.replace_all(",", ""))
+            .when(is_single_comma_dec).then(stripped.str.replace_all(",", "."))
+            .otherwise(stripped)
         )
-        s_eu = raw.str.replace_all(r"\.", "").str.replace_all(",", ".")
-        s_us = raw.str.replace_all(",", "")
-        s = pl.when(is_eu).then(s_eu).otherwise(s_us)
-        is_neg = s.str.contains(r"^\s*-")
-        val = s.str.extract(_CURRENCY_NUMBER_EXTRACT_RE, 1).cast(target, strict=False)
+        is_valid_num = s.str.contains(r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$")
+        is_trail_neg_eff = is_trail_neg | base.str.contains(r"-\s*%$")
+        is_neg = is_acct_neg | is_trail_neg_eff | s.str.starts_with("-")
+        val = pl.when(is_valid_num).then(s.cast(target, strict=False)).otherwise(None)
+        if target in (pl.Float32, pl.Float64):
+            val = pl.when(val.is_nan() | val.is_infinite()).then(None).otherwise(val)
         return pl.when(is_neg & (val > 0)).then(-val).otherwise(val)
     return expr.cast(target, strict=False)
 
@@ -152,17 +168,20 @@ def _try_parse_float(val: Any) -> Optional[float]:
     if isinstance(val, (int, float)):
         return float(val)
     if isinstance(val, str):
-        s = val.strip().replace(" ", "")
+        s = val.strip().replace(" ", "").replace("\u00a0", "")
         if not s:
             return None
         if re.match(r"^[+-]?\d{1,3}(?:\.\d{3})+,\d+$", s) or (
             re.match(r"^[+-]?\d+,\d{1,2}$", s) and "." not in s
         ):
             s = s.replace(".", "").replace(",", ".")
-        else:
+        elif re.match(r"^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$", s) or re.match(r"^[+-]?\d{1,2}(?:,\d{2})*,\d{3}(?:\.\d+)?$", s):
             s = s.replace(",", "")
+        if not re.fullmatch(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?", s):
+            return None
         try:
-            return float(s)
+            res = float(s)
+            return res if (res == res and abs(res) != float("inf")) else None
         except ValueError:
             return None
     return None
@@ -870,7 +889,8 @@ def compile_node(
         if fn == "mul":
             return le * rexp, warnings, {"dtype": pl.Int64 if both_int else pl.Float64}
         if fn == "pow":
-            return le.pow(rexp), warnings, {"dtype": pl.Float64}
+            pow_e = le.cast(pl.Float64).pow(rexp.cast(pl.Float64))
+            return pl.when(pow_e.is_infinite() | pow_e.is_nan()).then(None).otherwise(pow_e), warnings, {"dtype": pl.Float64}
         if fn in ("div", "floordiv", "mod"):
             zero_val = pl.lit(0, dtype=pl.Int64 if both_int else pl.Float64) if div_zero == "zero" else pl.lit(None)
             raw_res = (le / rexp) if fn == "div" else ((le // rexp) if fn == "floordiv" else (le % rexp))
@@ -1133,7 +1153,13 @@ def compile_node(
         def _extract_group_col(arg_node: dict) -> Optional[str]:
             if isinstance(arg_node, dict) and arg_node.get("op") == "column":
                 c = str(arg_node.get("name") or "")
-                return c if c in schema else None
+                if c not in schema:
+                    raise ValueError(f"Unknown partition/group column '{c}'.")
+                return c
+            if isinstance(arg_node, dict) and arg_node.get("op") in ("literal", "lit"):
+                raise ValueError(
+                    f"Partition/group column must be a column reference, not literal {arg_node.get('value')!r}."
+                )
             return None
 
         if fn == "ROW_NUMBER":
@@ -1165,7 +1191,7 @@ def compile_node(
         if fn in ("MOVING_AVG", "ROLLING_AVG", "ROLLING_MEAN", "MOVING_SUM", "ROLLING_SUM", "ROLLING_MIN", "ROLLING_MAX", "ROLLING_STD"):
             if len(raw_args) < 2 or raw_args[1].get("op") != "literal":
                 raise ValueError(f"{fn}(col, window[, group_col]) requires an integer window size as 2nd argument.")
-            win = max(1, int(raw_args[1].get("value", 3)))
+            win = min(100_000, max(1, int(raw_args[1].get("value", 3))))
             grp = _extract_group_col(raw_args[2]) if len(raw_args) >= 3 else None
             if fn in ("MOVING_AVG", "ROLLING_AVG", "ROLLING_MEAN"):
                 res = num0.rolling_mean(window_size=win, min_samples=1)
@@ -1184,7 +1210,7 @@ def compile_node(
             grp = None
             if len(raw_args) >= 2:
                 if raw_args[1].get("op") == "literal":
-                    offset = max(1, int(raw_args[1].get("value", 1)))
+                    offset = min(100_000, max(1, int(raw_args[1].get("value", 1))))
                     if len(raw_args) >= 3:
                         grp = _extract_group_col(raw_args[2])
                 else:
@@ -1242,28 +1268,73 @@ def compile_node(
             every = str(node["args"][1]["value"]) if len(args) > 1 else "1mo"
             return d0.dt.truncate(every), warnings, {}
         if fn == "DATE_ADD":
-            amt = int(node["args"][1]["value"])
+            amt_node = node["args"][1]
+
+            def _extract_int_literal(n: Any) -> int:
+                if not isinstance(n, dict):
+                    raise ValueError("DATE_ADD amount must be an integer literal.")
+                nop = str(n.get("op") or "").lower()
+                if nop in ("literal", "value", "lit"):
+                    v = n.get("value")
+                    if isinstance(v, bool) or not isinstance(v, (int, float)):
+                        raise ValueError("DATE_ADD amount must be an integer literal.")
+                    if isinstance(v, float) and not v.is_integer():
+                        raise ValueError("DATE_ADD amount must be an integer literal.")
+                    return int(v)
+                if nop in ("unary", "unaryarithmetic"):
+                    ufn = str(n.get("func") or "pos").lower()
+                    inner = n.get("operand") if "operand" in n else n.get("arg")
+                    if ufn in ("neg", "-"):
+                        return -_extract_int_literal(inner)
+                    if ufn in ("pos", "+"):
+                        return _extract_int_literal(inner)
+                raise ValueError("DATE_ADD amount must be an integer literal.")
+
+            raw_amt = _extract_int_literal(amt_node)
             unit = str(node["args"][2]["value"]).lower() if len(args) > 2 else "days"
-            offset = (
-                f"{amt}d" if unit.startswith("day")
-                else f"{amt}w" if unit.startswith("week")
-                else f"{amt}mo" if unit.startswith("month")
-                else f"{amt}y" if unit.startswith("year")
-                else f"{amt}h"
-            )
-            return d0.dt.offset_by(offset), warnings, {}
+            # SEC-07 / DC-11: Enforce unit-aware safe bounds so Polars dt.offset_by()
+            # can never overflow i32/year calendar limits and trigger a Rust PanicException.
+            if unit.startswith("year"):
+                lim, suffix = 1_000, "y"
+            elif unit.startswith("month"):
+                lim, suffix = 12_000, "mo"
+            elif unit.startswith("week"):
+                lim, suffix = 52_000, "w"
+            elif unit.startswith("day"):
+                lim, suffix = 365_000, "d"
+            elif unit.startswith("hour"):
+                lim, suffix = 365_000, "h"
+            else:
+                raise ValueError(
+                    f"Unsupported DATE_ADD unit {unit!r}. Use days, weeks, months, years, or hours."
+                )
+            if abs(raw_amt) > lim:
+                raise ValueError(
+                    f"DATE_ADD amount {raw_amt} exceeds safe range [-{lim}, {lim}] for unit '{unit}'."
+                )
+            return d0.dt.offset_by(f"{raw_amt}{suffix}"), warnings, {}
         if fn == "DATE_DIFF":
             d1 = _ensure_temporal_expr(args[1][0], args[1][2].get("dtype")) if len(args) > 1 else pl.lit(datetime.datetime.now())
             unit = str(node["args"][2]["value"]).lower() if len(args) > 2 else "days"
             delta_s = (d1 - d0).dt.total_seconds().cast(pl.Float64)
-            divisor = (
-                86400.0 if unit.startswith("day")
-                else 3600.0 if unit.startswith("hour")
-                else 60.0 if unit.startswith("min")
-                else 86400.0 * 30.4375 if unit.startswith("month")
-                else 86400.0 * 365.25 if unit.startswith("year")
-                else 86400.0
-            )
+            if unit in ("d", "day", "days"):
+                divisor = 86400.0
+            elif unit in ("w", "wk", "week", "weeks"):
+                divisor = 604800.0
+            elif unit in ("h", "hr", "hour", "hours"):
+                divisor = 3600.0
+            elif unit in ("m", "min", "mins", "minute", "minutes"):
+                divisor = 60.0
+            elif unit in ("s", "sec", "secs", "second", "seconds"):
+                divisor = 1.0
+            elif unit in ("mo", "month", "months"):
+                divisor = 86400.0 * 30.4375
+            elif unit in ("y", "yr", "year", "years"):
+                divisor = 86400.0 * 365.25
+            else:
+                raise ValueError(
+                    f"Unsupported DATE_DIFF unit {unit!r}. Use days, weeks, hours, minutes, seconds, months, or years."
+                )
             return (delta_s / divisor), warnings, {"dtype": pl.Float64}
         raise ValueError(f"Unsupported date function '{fn}'.")
 
@@ -1318,7 +1389,7 @@ def compile_node(
             r_e = pl.col(rank_target).rank(method=method, descending=desc)
             return (r_e.over(parts) if parts else r_e), warnings, {"dtype": pl.UInt32}
         if fn in ("lag", "lead", "diff_prev", "pct_change"):
-            offset = max(1, int(node.get("offset", 1)))
+            offset = min(100_000, max(1, int(node.get("offset", 1))))
             shift_n = -offset if fn == "lead" else offset
             if has_order:
                 perm = pl.col(order_col).arg_sort(descending=desc)

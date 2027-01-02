@@ -993,19 +993,26 @@ def build_correlation_chart(dataset: PolarsDataset, config: dict, *,
         return None
     corr_method = str(config.get("method") or "pearson").strip().lower()
     triangle = str(config.get("triangle") or "full").strip().lower()
-    if corr_method == "spearman":
-        expressions = [pl.col(name).cast(pl.Float64, strict=False)
-                       .fill_nan(None).rank(method="average").alias(f"__c{i}")
-                       for i, name in enumerate(columns)]
-    else:
-        expressions = [pl.col(name).cast(pl.Float64, strict=False)
-                       .fill_nan(None).alias(f"__c{i}")
-                       for i, name in enumerate(columns)]
+    expressions = [pl.col(name).cast(pl.Float64, strict=False)
+                   .fill_nan(None).alias(f"__c{i}")
+                   for i, name in enumerate(columns)]
     typed = dataset.frame.select(expressions)
-    correlation_expressions = [
-        pl.corr(pl.col(f"__c{i}"), pl.col(f"__c{j}")).alias(f"r{i}_{j}")
-        for i in range(len(columns)) for j in range(len(columns))
-    ]
+    if corr_method == "spearman":
+        # DC-06: Drop pairwise nulls BEFORE ranking each (i, j) pair so missing values in
+        # one column do not shift the ranks of the other column.
+        correlation_expressions = []
+        for i in range(len(columns)):
+            for j in range(len(columns)):
+                ci, cj = pl.col(f"__c{i}"), pl.col(f"__c{j}")
+                both = ci.is_not_null() & cj.is_not_null()
+                ri = pl.when(both).then(ci).otherwise(None).rank(method="average")
+                rj = pl.when(both).then(cj).otherwise(None).rank(method="average")
+                correlation_expressions.append(pl.corr(ri, rj).alias(f"r{i}_{j}"))
+    else:
+        correlation_expressions = [
+            pl.corr(pl.col(f"__c{i}"), pl.col(f"__c{j}")).alias(f"r{i}_{j}")
+            for i in range(len(columns)) for j in range(len(columns))
+        ]
     correlation_row = typed.select(correlation_expressions).collect().row(0)
     values = []
     value_index = 0
@@ -1790,11 +1797,16 @@ def _outlier_summary(dataset: PolarsDataset, column: str,
     out_rows = (dataset.frame.filter(outside)
                 .select(dataset.row_id, column).sort(dataset.row_id).collect())
     row_count = int(stats.get("row_count") or 0)
+    # DC-19: Divide outlier % by finite valid (non-null, finite) value count, not raw total rows.
+    valid_count = int(
+        dataset.frame.select(value.is_not_null().and_(value.is_finite()).sum()).collect().item() or 0
+    )
+    denom = valid_count if valid_count > 0 else row_count
     row_ids = [int(row[dataset.row_id]) for row in out_rows.to_dicts()]
     return {
         "q1": q1, "q3": q3, "iqr": iqr, "lo": lower, "hi": upper, "method": method_label,
         "out_count": len(row_ids),
-        "pct": round(len(row_ids) / row_count * 100, 2) if row_count else 0.0,
+        "pct": round(len(row_ids) / denom * 100, 2) if denom else 0.0,
         "row_ids": row_ids,
         "row_count": row_count,
         "row_id_min": int(stats["row_id_min"] or 0),
@@ -4123,10 +4135,18 @@ def build_time_series_chart(dataset: PolarsDataset, config: dict, *,
         else:
             # An unknown saved granularity should behave like raw dates rather
             # than silently grouping on a guessed unit.
-            raw_df = (base.filter(pl.col("__metric").is_not_null())
+            valid_lazy = base.filter(pl.col("__metric").is_not_null())
+            total_raw = int(valid_lazy.select(pl.len()).collect().item())
+            raw_df = (valid_lazy
                       .sort(["__date", dataset.row_id])
                       .select("__date", "__metric").limit(4000).collect())
             rows = list(raw_df.iter_rows())
+            if total_raw > len(rows):
+                _raw_sampling_info = {
+                    "downsampled": True,
+                    "original_points": int(total_raw),
+                    "displayed_points": int(len(rows)),
+                }
             values = [[_json_scalar(date), _json_scalar(value)] for date, value in rows]
             x_title = date_col
         if part not in {"year", "quarter", "month", "day", "hour",

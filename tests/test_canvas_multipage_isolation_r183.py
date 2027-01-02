@@ -163,6 +163,9 @@ class _Harness:
     def _sync_tab_accent(self) -> None:
         pass
 
+    def _sync_page_layout_mode_toggle(self) -> None:
+        pass
+
     def _sync_page_title_toggle(self) -> None:
         pass
 

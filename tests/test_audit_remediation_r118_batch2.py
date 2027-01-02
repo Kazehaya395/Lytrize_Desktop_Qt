@@ -85,6 +85,10 @@ class TestAuditRemediationR118Batch2(unittest.TestCase):
         class _FakeSeries:
             def __init__(self, vals):
                 self._vals = vals
+            def __len__(self):
+                return len(self._vals)
+            def gather_every(self, step):
+                return _FakeSeries(self._vals[::max(1, int(step))])
             def drop_nulls(self):
                 return _FakeSeries([v for v in self._vals if v is not None])
             def head(self, n):

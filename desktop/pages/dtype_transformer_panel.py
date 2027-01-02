@@ -496,7 +496,26 @@ class DtypeTransformerPanel(QWidget):
         self.btn_apply.setEnabled(False)
         self.btn_preview.setEnabled(False)
         self._pending_col, self._pending_target, self._pending_out = col, target, out_col
-        self._worker = TransformWorker(
+        prev = getattr(self, "_worker", None)
+        self._worker = None
+        if prev is not None:
+            try:
+                for sig in ("finished_ok", "failed"):
+                    if hasattr(prev, sig):
+                        try:
+                            getattr(prev, sig).disconnect()
+                        except Exception:
+                            pass
+                if prev.isRunning():
+                    from desktop.workers import retire_worker
+                    retire_worker(prev)
+                else:
+                    prev.deleteLater()
+            except RuntimeError:
+                pass
+        gen = int(getattr(self, "_apply_gen", 0)) + 1
+        self._apply_gen = gen
+        w = TransformWorker(
             lambda df, c, t, oc, rep: apply_dtype_conversion(
                 df, c, t, output_col=oc, allow_replace=rep
             ),
@@ -506,12 +525,48 @@ class DtypeTransformerPanel(QWidget):
             out_col,
             not create_new,
         )
-        self._worker.finished_ok.connect(self._on_apply_finished)
-        self._worker.failed.connect(self._on_worker_failed)
-        self._worker.start()
+        self._worker = w
+        t_key = getattr(self, "_active_table_key", None)
+        w.finished_ok.connect(lambda df_res, g=gen, tk=t_key: self._on_apply_finished(df_res, _gen=g, _table_key=tk))
+        w.failed.connect(lambda msg, g=gen: self._on_worker_failed(msg) if g == getattr(self, "_apply_gen", g) else None)
+        w.finished.connect(lambda wk=w: setattr(self, "_worker", None) if getattr(self, "_worker", None) is wk else None)
+        w.finished.connect(w.deleteLater)
+        w.start()
 
-    def _on_apply_finished(self, new_df: pl.DataFrame) -> None:
+    def cancel_workers(self) -> None:
+        """QT-03: Disconnect and retire any active dtype-conversion worker."""
+        self._apply_gen = int(getattr(self, "_apply_gen", 0)) + 1
+        prev = getattr(self, "_worker", None)
+        self._worker = None
+        if prev is None:
+            return
+        try:
+            try:
+                import shiboken6
+                if not shiboken6.isValid(prev):
+                    return
+            except Exception:
+                pass
+            for sig in ("finished_ok", "failed", "progress"):
+                if hasattr(prev, sig):
+                    try:
+                        getattr(prev, sig).disconnect()
+                    except Exception:
+                        pass
+            if prev.isRunning():
+                from desktop.workers import retire_worker
+                retire_worker(prev)
+            else:
+                prev.deleteLater()
+        except RuntimeError:
+            pass
+
+    def _on_apply_finished(self, new_df: pl.DataFrame, *, _gen: Optional[int] = None, _table_key: Optional[str] = None) -> None:
         """Handle successful dtype conversion."""
+        if _gen is not None and _gen != getattr(self, "_apply_gen", _gen):
+            return
+        if _table_key is not None and _table_key != getattr(self, "_active_table_key", _table_key):
+            return
         src_col = getattr(self, "_pending_col", "?")
         target = getattr(self, "_pending_target", "?")
         out_col = getattr(self, "_pending_out", src_col)

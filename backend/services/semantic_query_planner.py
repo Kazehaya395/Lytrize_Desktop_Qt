@@ -213,18 +213,30 @@ def _leaf_to_polars_agg(leaf: LeafAggregate, col_resolver, schema: Optional[Dict
     if is_numeric_col:
         num_base = base.cast(pl.Float64, strict=False).fill_nan(None)
     else:
+        # DC-05: Strict locale-aware numeric parser mirrored with filter_service & JS.
         raw_str = base.cast(pl.String, strict=False).str.strip_chars()
         is_acct_neg = raw_str.str.starts_with("(") & raw_str.str.ends_with(")")
-        is_eu = raw_str.str.contains(r"^[^0-9]*-?\d{1,3}(?:\.\d{3})+,\d+\D*$") | (
-            raw_str.str.contains(r"^[^0-9]*-?\d+,\d{1,2}\D*$") & ~raw_str.str.contains(r"\.")
+        is_trail_neg = raw_str.str.ends_with("-")
+        stripped = (
+            raw_str
+            .str.replace_all(r"^[(\s]+|[)\s%]+$", "")
+            .str.replace_all(r"-$", "")
+            .str.replace_all(r"(?i)^(USD|EUR|GBP|INR|JPY|CHF|AUD|CAD)\s*", "")
+            .str.replace_all(r"[$€£₹¥₩₽\s\u00a0\u202f]", "")
         )
-        eu_norm = raw_str.str.replace_all(r"\.", "").str.replace_all(",", ".")
-        norm_str = pl.when(is_eu).then(eu_norm).otherwise(raw_str)
-        cleaned = (
-            norm_str.str.replace_all(r"[^0-9.\-]", "")
-            .cast(pl.Float64, strict=False)
+        is_eu_dot_comma = stripped.str.contains(r"^-?\d{1,3}(?:\.\d{3})+,\d+$")
+        is_eu_multi_dot = stripped.str.contains(r"^-?\d{1,3}(?:\.\d{3}){2,}$")
+        is_us_comma_thou = stripped.str.contains(r"^-?\d{1,3}(?:,\d{3})+(?:\.\d+)?$")
+        is_single_comma_dec = stripped.str.contains(r"^-?\d+,\d+$") & ~is_us_comma_thou
+        norm_str = (
+            pl.when(is_eu_dot_comma).then(stripped.str.replace_all(r"\.", "").str.replace_all(",", "."))
+            .when(is_eu_multi_dot).then(stripped.str.replace_all(r"\.", ""))
+            .when(is_us_comma_thou).then(stripped.str.replace_all(",", ""))
+            .when(is_single_comma_dec).then(stripped.str.replace_all(",", "."))
+            .otherwise(stripped.str.replace_all(",", ""))
         )
-        parsed_str = pl.when(is_acct_neg).then(-cleaned.abs()).otherwise(cleaned)
+        cleaned = norm_str.str.replace_all(r"[^0-9.\-]", "").cast(pl.Float64, strict=False)
+        parsed_str = pl.when(is_acct_neg | is_trail_neg).then(-cleaned.abs()).otherwise(cleaned)
         num_base = (
             pl.when(base.cast(pl.Float64, strict=False).is_not_null())
             .then(base.cast(pl.Float64, strict=False))
@@ -242,9 +254,22 @@ def _leaf_to_polars_agg(leaf: LeafAggregate, col_resolver, schema: Optional[Dict
     if leaf.func == "max":
         return num_base.max().alias(leaf.alias)
     if leaf.func == "count":
-        return base.is_not_null().sum().cast(pl.Float64).alias(leaf.alias)
+        # DC-27 / DC-02: Exclude None, NaN and empty strings "" consistently across Python & JS.
+        if col_dtype is not None and hasattr(col_dtype, "is_float") and col_dtype.is_float():
+            valid_expr = base.is_not_null() & ~base.is_nan()
+        elif col_dtype in (pl.String, pl.Utf8, pl.Categorical) or isinstance(col_dtype, pl.Enum):
+            valid_expr = base.is_not_null() & (base.cast(pl.String, strict=False) != "")
+        else:
+            valid_expr = base.is_not_null()
+        return valid_expr.sum().cast(pl.Float64).alias(leaf.alias)
     if leaf.func == "n_unique":
-        return base.drop_nulls().n_unique().cast(pl.Float64).alias(leaf.alias)
+        if col_dtype is not None and hasattr(col_dtype, "is_float") and col_dtype.is_float():
+            clean_expr = base.fill_nan(None)
+        elif col_dtype in (pl.String, pl.Utf8, pl.Categorical) or isinstance(col_dtype, pl.Enum):
+            clean_expr = pl.when(base.cast(pl.String, strict=False) == "").then(None).otherwise(base)
+        else:
+            clean_expr = base
+        return clean_expr.drop_nulls().n_unique().cast(pl.Float64).alias(leaf.alias)
     raise ValueError(f"Unsupported aggregate function '{leaf.func}'.")
 
 

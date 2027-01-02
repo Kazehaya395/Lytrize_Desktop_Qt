@@ -959,7 +959,7 @@ class StoryCardDialog(QDialog):
             self,
             "Choose Card Background Image",
             str(Path.home()),
-            "Images (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.svg);;All Files (*)",
+            "Images (*.png *.jpg *.jpeg *.webp *.bmp *.gif);;All Files (*)",
         )
         if not fp:
             return

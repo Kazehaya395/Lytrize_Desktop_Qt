@@ -234,27 +234,53 @@ class PolarsDataset:
                 if dtype in (pl.Date, pl.Datetime, pl.Time) or dtype == pl.String:
                     date_expr = _parse_dates(result, column)
                     try:
-                        def _coerce_range_dt(val):
+                        def _coerce_range_dt(val, *, end_of_day: bool = False):
                             if val in (None, ""):
                                 return None
                             if isinstance(val, _dt.datetime):
                                 return val.replace(tzinfo=None)
                             if isinstance(val, _dt.date):
-                                return _dt.datetime.combine(val, _dt.time.min)
-                            return pl.Series([str(val)]).str.to_datetime(strict=False).item()
+                                return _dt.datetime.combine(val, _dt.time.max if end_of_day else _dt.time.min)
+                            raw_s = str(val).strip()
+                            parsed = pl.Series([raw_s]).str.to_datetime(strict=False).item()
+                            if parsed is None:
+                                try:
+                                    d_only = _dt.date.fromisoformat(raw_s[:10])
+                                    return _dt.datetime.combine(d_only, _dt.time.max if end_of_day else _dt.time.min)
+                                except Exception:
+                                    return None
+                            # DC-09: Expand date-only high bounds (e.g. "2024-01-31") to 23:59:59.999999
+                            if end_of_day and len(raw_s) <= 10 and parsed.hour == 0 and parsed.minute == 0 and parsed.second == 0:
+                                return parsed.replace(hour=23, minute=59, second=59, microsecond=999999)
+                            return parsed
 
-                        low = _coerce_range_dt(low)
-                        high = _coerce_range_dt(high)
+                        low = _coerce_range_dt(low, end_of_day=False)
+                        high = _coerce_range_dt(high, end_of_day=True)
                     except Exception:
                         continue
                     expr = date_expr
                 else:
-                    expr = expr.cast(pl.Float64, strict=False)
-                    try:
-                        low = float(low) if low not in (None, "") else None
-                        high = float(high) if high not in (None, "") else None
-                    except (TypeError, ValueError):
-                        continue
+                    col_dt = result.schema.get(column)
+                    is_int_dt = bool(col_dt is not None and hasattr(col_dt, "is_integer") and col_dt.is_integer())
+                    def _exact_int_bound(v):
+                        if v in (None, ""):
+                            return None
+                        if isinstance(v, int) and not isinstance(v, bool):
+                            return v
+                        if isinstance(v, str) and re.fullmatch(r"[+-]?\d+", v.strip()):
+                            return int(v.strip())
+                        return None
+                    lo_i = _exact_int_bound(low) if is_int_dt else None
+                    hi_i = _exact_int_bound(high) if is_int_dt else None
+                    if is_int_dt and (low in (None, "") or lo_i is not None) and (high in (None, "") or hi_i is not None):
+                        low, high = lo_i, hi_i
+                    else:
+                        expr = expr.cast(pl.Float64, strict=False)
+                        try:
+                            low = float(low) if low not in (None, "") else None
+                            high = float(high) if high not in (None, "") else None
+                        except (TypeError, ValueError):
+                            continue
                 predicate = pl.lit(True)
                 if low is not None:
                     predicate = predicate & (expr >= pl.lit(low))
@@ -648,11 +674,56 @@ def _strip_bom_column_names(lf: "pl.LazyFrame") -> "pl.LazyFrame":
     return lf.rename(rename_map) if rename_map else lf
 
 
+def _detect_leading_zero_columns(path: Path, separator: str = ",", max_rows: int = 5000) -> list[str]:
+    """DC-07: Detect CSV columns with genuine leading-zero code strings (e.g. '02134'), resisting single typos."""
+    import csv as _csv
+    lz_counts: dict[str, int] = {}
+    non_empty: dict[str, int] = {}
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace", newline="") as fh:
+            reader = _csv.reader(fh, delimiter=separator or ",")
+            header = next(reader, None)
+            if not header:
+                return []
+            clean_header = [h.lstrip("\ufeff") for h in header]
+            for idx, row in enumerate(reader):
+                if idx >= max_rows:
+                    break
+                for ci, val in enumerate(row):
+                    if ci >= len(clean_header):
+                        break
+                    s = val.strip()
+                    if not s:
+                        continue
+                    col_name = clean_header[ci]
+                    non_empty[col_name] = non_empty.get(col_name, 0) + 1
+                    if len(s) >= 2 and s[0] == "0" and s.isdigit():
+                        lz_counts[col_name] = lz_counts.get(col_name, 0) + 1
+    except Exception:
+        return []
+    out: list[str] = []
+    for col_name, cnt in lz_counts.items():
+        tot = non_empty.get(col_name, cnt)
+        # Preserve small tables (tot <= 10) with >=1 leading-zero code, or larger tables with >=2 matches / >=1%
+        if tot <= 10 or cnt >= 2 or (cnt / max(1, tot)) >= 0.05:
+            out.append(col_name)
+    return sorted(out)
+
+
 def scan_csv_resilient(path: str | Path, **kwargs) -> "pl.LazyFrame":
     """Scan a CSV lazily with automatic non-UTF-8 encoding detection and fallback."""
     _require_polars()
     orig_path = Path(path).expanduser().resolve()
     safe_path = ensure_utf8_csv(orig_path)
+    # DC-07: Preserve leading-zero ZIP/SKU columns as String unless caller overrode them.
+    sep = str(kwargs.get("separator") or ",")
+    lz_cols = _detect_leading_zero_columns(safe_path, separator=sep)
+    if lz_cols:
+        overrides = dict(kwargs.get("schema_overrides") or {})
+        for c in lz_cols:
+            overrides.setdefault(c, pl.String)
+        kwargs = dict(kwargs)
+        kwargs["schema_overrides"] = overrides
     try:
         lf = pl.scan_csv(safe_path, **kwargs)
         return _strip_bom_column_names(lf)
@@ -762,8 +833,13 @@ def compile_numeric_formula(frame: Any, formula: str):
             expr = pl.col(name).cast(pl.Float64, strict=False)
             return expr.fill_nan(None)
         if isinstance(node, ast.BinOp) and type(node.op) in _BIN_OPS:
-            return _BIN_OPS[type(node.op)](compile_node(node.left),
-                                           compile_node(node.right))
+            left_e = compile_node(node.left)
+            right_e = compile_node(node.right)
+            if isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)):
+                # DC-10: Normalize division-by-zero to null (matching JS) instead of +/-inf.
+                res = _BIN_OPS[type(node.op)](left_e, right_e)
+                return pl.when(right_e == 0).then(None).otherwise(res)
+            return _BIN_OPS[type(node.op)](left_e, right_e)
         if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY_OPS:
             return _UNARY_OPS[type(node.op)](compile_node(node.operand))
         raise PolarsEngineError(
@@ -834,14 +910,22 @@ def _parse_dates(dataset: PolarsDataset, column: str):
     if dtype == pl.String:
         raw = pl.col(column).str.strip_chars()
         dayfirst = False
+        iso_only = False
         try:
+            import re as _re
             from services.transform_service import _detect_dayfirst
             _head_s = dataset.frame.select(pl.col(column)).drop_nulls().head(128).collect().get_column(column)
             _tail_s = dataset.frame.select(pl.col(column)).drop_nulls().tail(128).collect().get_column(column)
             sample_s = pl.concat([_head_s, _tail_s])
-            dayfirst = bool(_detect_dayfirst(sample_s))
+            _vals = [str(v).strip() for v in sample_s.to_list() if v is not None and str(v).strip()]
+            if _vals and all(_re.match(r"^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?)?$", v) for v in _vals):
+                iso_only = True
+            else:
+                dayfirst = bool(_detect_dayfirst(sample_s))
         except Exception:
             dayfirst = False
+        if iso_only:
+            return raw.str.to_datetime(strict=False)
         if dayfirst:
             return pl.coalesce(
                 raw.str.to_datetime(strict=False),
@@ -856,8 +940,20 @@ def _parse_dates(dataset: PolarsDataset, column: str):
     if dtype == pl.Date:
         return pl.col(column).cast(pl.Datetime)
     try:
-        if dtype.is_numeric():
-            # Excel serial dates (1900 system epoch 1899-12-30; plausible range 1..80000 -> ~1900..2119)
+        _col_low = str(column or "").strip().lower()
+        _non_date_excl = (
+            "day_of_", "dayof", "days_", "_days", "lead_time", "cycle_time", "wait_time",
+            "run_time", "response_time", "holiday", "weekday", "age", "duration", "elapsed",
+        )
+        _looks_like_date_col = (
+            not any(ex in _col_low for ex in _non_date_excl)
+            and (
+                any(tok in _col_low for tok in ("date", "dob", "birth", "created", "updated", "timestamp", "_dt", "dt_"))
+                or _col_low in ("dt", "day", "time")
+            )
+        )
+        if dtype.is_numeric() and _looks_like_date_col:
+            # Excel serial dates (1900 system epoch 1899-12-30; modern range 20000..80000 -> ~1954..2119)
             sample_vals = (
                 dataset.frame.select(pl.col(column).cast(pl.Float64, strict=False))
                 .drop_nulls()
@@ -866,7 +962,8 @@ def _parse_dates(dataset: PolarsDataset, column: str):
                 .get_column(column)
                 .to_list()
             )
-            if sample_vals and all(1.0 <= float(v) <= 80000.0 for v in sample_vals):
+            min_serial = 1.0 if ("serial" in _col_low or "excel" in _col_low) else 20000.0
+            if sample_vals and all(min_serial <= float(v) <= 80000.0 for v in sample_vals):
                 import datetime as _dt
 
                 epoch = _dt.datetime(1899, 12, 30)
@@ -880,6 +977,8 @@ def _parse_dates(dataset: PolarsDataset, column: str):
                 )
     except Exception:
         pass
+    if dtype.is_numeric():
+        return pl.lit(None, dtype=pl.Datetime)
     return pl.col(column).cast(pl.Datetime, strict=False)
 
 
@@ -937,15 +1036,25 @@ def calc_polars_kpi(dataset: PolarsDataset, kpi_type: str, col: Optional[str] = 
             result = (fmt_num(dataset.scalar(aggregate)), label or f"{short} {name}", "", "", None)
         elif key in {"count_nonnull", "nunique", "missing"}:
             name = require(col)
+            # DC-02 canonical contract: None, float NaN and empty string "" are missing.
             missing_expr = pl.col(name).is_null()
+            is_str_col = schema[name] in (pl.String, pl.Utf8, pl.Categorical) or isinstance(schema[name], pl.Enum)
             if schema[name].is_float():
                 missing_expr = missing_expr | pl.col(name).is_nan()
+            elif is_str_col:
+                missing_expr = missing_expr | (pl.col(name).cast(pl.String, strict=False) == "")
             if key == "missing":
                 count = int(dataset.scalar(missing_expr.sum()) or 0)
                 result = (fmt_num(count), label or f"Missing {name}", "",
                           f" ({count / max(1, row_count) * 100:.1f}%)", None)
             elif key == "nunique":
-                count = int(dataset.scalar(pl.col(name).drop_nulls().n_unique()) or 0)
+                if schema[name].is_float():
+                    u_expr = pl.col(name).fill_nan(None)
+                elif is_str_col:
+                    u_expr = pl.when(pl.col(name).cast(pl.String, strict=False) == "").then(None).otherwise(pl.col(name))
+                else:
+                    u_expr = pl.col(name)
+                count = int(dataset.scalar(u_expr.drop_nulls().n_unique()) or 0)
                 result = (fmt_num(count), label or f"Unique {name}", "", "", None)
             else:
                 count = int(dataset.scalar((~missing_expr).sum()) or 0)
@@ -1017,10 +1126,11 @@ def calc_polars_kpi(dataset: PolarsDataset, kpi_type: str, col: Optional[str] = 
                 raise PolarsEngineError("Choose a baseline month in YYYY-MM format")
             dates = _parse_dates(dataset, date).alias("__date")
             def month_sum(y, m):
-                return dataset.frame.with_columns(dates).filter(
+                row_n, total = dataset.frame.with_columns(dates).filter(
                     (pl.col("__date").dt.year() == y) &
                     (pl.col("__date").dt.month() == m)
-                ).select(number_expr(metric).sum()).collect().item()
+                ).select(pl.len().alias("__n"), number_expr(metric).sum().alias("__s")).collect().row(0)
+                return None if int(row_n or 0) == 0 else total
             baseline_val, after_val = month_sum(year, month), month_sum(next_year, next_month)
             output_label = label or f"{baseline_period} vs {metric}"
             if baseline_val is None or after_val is None or baseline_val == 0:

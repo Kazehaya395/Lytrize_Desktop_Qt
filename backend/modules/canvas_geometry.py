@@ -354,6 +354,11 @@ def best_fit_slicer_size(
         est_px = max(lbl_len * 8.0, max_opt_len * 7.5 + 38.0, 120.0) + 32.0
         w_frac = max(0.13, min(0.28, round(est_px / ref_w, 4)))
         return w_frac, 78.0
+    if kind == "pills":
+        n_vis = max(2, min(len(opts) if opts else 4, 5))
+        est_px = max(lbl_len * 8.0, n_vis * (min(max_opt_len, 16) * 7.2 + 30.0), 220.0) + 28.0
+        w_frac = max(0.20, min(0.42, round(est_px / ref_w, 4)))
+        return w_frac, 84.0
     # list / checkbox / checklist / multiselect / multi
     est_px = max(lbl_len * 8.0, max_opt_len * 7.6 + 44.0, 130.0) + 32.0
     w_frac = max(0.14, min(0.28, round(est_px / ref_w, 4)))

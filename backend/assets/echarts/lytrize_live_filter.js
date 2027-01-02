@@ -29,25 +29,50 @@ function strVal(v) {
   return String(v);
 }
 function numVal(v) {
+  // DC-05: Strict shared locale-aware numeric parser mirrored with Python filter_service.
   if (v === null || v === undefined || v === "") return null;
   if (typeof v === "number") return isFinite(v) ? v : null;
   var s = String(v).trim();
   if (!s) return null;
   var neg = false;
-  if (s.charAt(0) === "(" && s.charAt(s.length - 1) === ")") {
+  if (s.charAt(0) === "(" && s.charAt(s.length - 1) === ")" && s.length > 2) {
     neg = true;
     s = s.slice(1, -1).trim();
   }
+  if (s.charAt(s.length - 1) === "-") {
+    neg = true;
+    s = s.slice(0, -1).trim();
+  }
   s = s.replace(/^(?:USD|EUR|GBP|INR|JPY|AUD|CAD|CHF|CNY|HKD|SGD|NZD|SEK|NOK|DKK|KRW|BRL|MXN|ZAR|AED|SAR|TRY|PLN|THB|IDR|MYR|PHP|VND|TWD|RUB|CZK|HUF|ILS|CLP|COP|PEN|PKR|BDT|LKR|NPR)\s+/i, "");
   s = s.replace(/\s+(?:USD|EUR|GBP|INR|JPY|AUD|CAD|CHF|CNY|HKD|SGD|NZD|SEK|NOK|DKK|KRW|BRL|MXN|ZAR|AED|SAR|TRY|PLN|THB|IDR|MYR|PHP|VND|TWD|RUB|CZK|HUF|ILS|CLP|COP|PEN|PKR|BDT|LKR|NPR)$/i, "");
-  s = s.replace(/%$/, "");
-  s = s.replace(/[\s$€£¥₹₩₽]+/g, "");
+  s = s.replace(/%$/, "").trim();
+  if (s.charAt(s.length - 1) === "-") {
+    neg = true;
+    s = s.slice(0, -1).trim();
+  }
+  if (s.charAt(0) === "-") { neg = true; s = s.slice(1).trim(); }
+  else if (s.charAt(0) === "+") { s = s.slice(1).trim(); }
+  s = s.replace(/^[$€£¥₹₩₽]+/, "").trim();
+  if (s.charAt(0) === "-") { neg = true; s = s.slice(1).trim(); }
+  else if (s.charAt(0) === "+") { s = s.slice(1).trim(); }
+  s = s.replace(/[\s\u00a0\u202f$€£¥₹₩₽]+/g, "");
   if (!s) return null;
-  // Detect European decimal format (e.g. "1.234,56" or "-12,50") before stripping grouping commas
-  if (/^[+-]?\d{1,3}(?:\.\d{3})+,\d+$/.test(s) || (/^[+-]?\d+,\d{1,2}$/.test(s) && s.indexOf(".") < 0)) {
+  var dotCnt = (s.match(/\./g) || []).length;
+  var comCnt = (s.match(/,/g) || []).length;
+  if (/^\d{1,3}(?:\.\d{3})+,\d+$/.test(s)) {
     s = s.replace(/\./g, "").replace(",", ".");
-  } else {
+  } else if (/^\d{1,3}(?:\.\d{3})+$/.test(s) && dotCnt >= 2) {
+    s = s.replace(/\./g, "");
+  } else if (/^\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(s)) {
     s = s.replace(/,/g, "");
+  } else if (comCnt === 1 && dotCnt === 0) {
+    s = s.replace(",", ".");
+  } else if (comCnt > 0 && dotCnt > 0) {
+    if (s.lastIndexOf(",") > s.lastIndexOf(".")) {
+      s = s.replace(/\./g, "").replace(",", ".");
+    } else {
+      s = s.replace(/,/g, "");
+    }
   }
   var n = Number(s);
   if (!isFinite(n)) return null;
@@ -68,7 +93,8 @@ function normStr(v) { return strVal(v).trim().toLowerCase(); }
  * use of a date-range slice; reset() is available to callers that swap the
  * payload out from under the engine. */
 var _dateCache = { reset: function () { _dateCache.store = {}; }, store: {} };
-function _parseDateUtcMs(raw) {
+function _parseDateUtcMs(raw, dayfirst) {
+  // DC-17: Always parse dates in UTC with optional dayfirst metadata for DD/MM/YYYY vs MM/DD/YYYY.
   if (raw === null || raw === undefined || raw === "") return NaN;
   if (typeof raw === "number") return isFinite(raw) ? raw : NaN;
   var s = typeof raw === "string" ? raw.trim() : String(raw).trim();
@@ -77,32 +103,62 @@ function _parseDateUtcMs(raw) {
   if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2})?(\.\d+)?$/.test(s)) {
     return Date.parse(s.replace(" ", "T") + "Z");
   }
-  return Date.parse(s);
+  var mSlash = /^(\d{1,2})[\/-](\d{1,2})[\/-](\d{4})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$/.exec(s);
+  if (mSlash) {
+    var a = parseInt(mSlash[1], 10), b = parseInt(mSlash[2], 10), yr = parseInt(mSlash[3], 10);
+    var hr = mSlash[4] ? parseInt(mSlash[4], 10) : 0;
+    var mn = mSlash[5] ? parseInt(mSlash[5], 10) : 0;
+    var sc = mSlash[6] ? parseInt(mSlash[6], 10) : 0;
+    var useDayFirst = Boolean(dayfirst) || (a > 12 && b <= 12);
+    var mo = useDayFirst ? b : a;
+    var dy = useDayFirst ? a : b;
+    if (mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31 && hr >= 0 && hr <= 23 && mn >= 0 && mn <= 59 && sc >= 0 && sc <= 59) {
+      var utcMs = Date.UTC(yr, mo - 1, dy, hr, mn, sc);
+      var chk = new Date(utcMs);
+      if (chk.getUTCFullYear() === yr && chk.getUTCMonth() === mo - 1 && chk.getUTCDate() === dy) {
+        return utcMs;
+      }
+    }
+    return NaN;
+  }
+  var tzAppended = /[Zz]|[+-]\d{2}:?\d{2}$/.test(s) ? s : (s + " UTC");
+  var tUtc = Date.parse(tzAppended);
+  return isFinite(tUtc) ? tUtc : NaN;
 }
-function parseDateColumn(cache, key, arr, n) {
+function parseDateColumn(cache, key, arr, n, dayfirst) {
   var store = cache.store || (cache.store = {});
+  var reqDf = dayfirst === undefined ? null : Boolean(dayfirst);
   var hit = store[key];
-  /* Reuse the parsed column when it is the SAME array of the same length.
-   * The payload's column arrays are stable for the life of a document, and a
-   * slicer drag re-filters the same column many times, so this turns every
-   * drag after the first into an array read instead of N Date.parse calls. */
-  if (hit && hit.arr === arr && hit.out.length === n) return hit.out;
+  if (hit && hit.arr === arr && hit.out.length === n && hit.dayfirstReq === reqDf) return hit.out;
+  var dfFlag = dayfirst;
+  if (dfFlag === undefined) {
+    var dmy = 0, mdy = 0, sampleN = Math.min(n, 600);
+    for (var si = 0; si < sampleN; si++) {
+      var idxRow = sampleN < n ? Math.floor(si * (n - 1) / (sampleN - 1)) : si;
+      var sv = arr[idxRow];
+      if (typeof sv !== "string") continue;
+      var sm = /^(\d{1,2})[\/-](\d{1,2})[\/-](\d{4})/.exec(sv.trim());
+      if (!sm) continue;
+      var p1 = parseInt(sm[1], 10), p2 = parseInt(sm[2], 10);
+      if (p1 > 12 && p2 <= 12) dmy++;
+      else if (p2 > 12 && p1 <= 12) mdy++;
+    }
+    dfFlag = dmy > mdy;
+  }
   var out = new Array(n);
   var lastKey = null, lastMs = NaN;
   for (var i = 0; i < n; i++) {
     var raw = arr[i];
     if (raw === null || raw === undefined || raw === "") { out[i] = NaN; continue; }
     var sraw = typeof raw === "string" ? raw : String(raw);
-    /* Date.parse is the expensive call; a datetime column is usually long
-     * runs of a repeated value (a date, or a handful of timestamps). */
     if (sraw === lastKey) { out[i] = lastMs; continue; }
     lastKey = sraw;
-    lastMs = _parseDateUtcMs(sraw);
+    lastMs = _parseDateUtcMs(sraw, dfFlag);
     out[i] = lastMs;
   }
   var storeKeys = Object.keys(store);
   if (storeKeys.length >= 16) delete store[storeKeys[0]];
-  store[key] = {arr: arr, out: out};
+  store[key] = {arr: arr, out: out, dayfirstReq: reqDf, dayfirst: Boolean(dfFlag)};
   return out;
 }
 function compileSearchMatcher(rawQuery) {
@@ -530,7 +586,8 @@ function filterIdx(payload, slicers, sel, uid, cache, page) {
     var col = payload.rows[c] || [];
     var v = sel && sel[s.uid] !== undefined ? sel[s.uid] : null;
     var cnt = parseInt((v && v.n !== undefined ? v.n : spec.n), 10);
-    if (!isFinite(cnt) || cnt < 1) return;
+    if (!isFinite(cnt)) return;
+    if (cnt <= 0) { res = []; return; }
     var asc = String((v && v.mode) || spec.mode || (spec.least ? "smallest" : "largest")).toLowerCase().indexOf("small") >= 0;
     res.sort(function (p, q) {
       var x = numVal(col[p]), y = numVal(col[q]);
@@ -735,7 +792,7 @@ function cascadingSlicerOptions(payload, slicers, selection, limit, cache) {
   list.forEach(function (s) {
     if (!s || !s.uid || !s.column) return;
     var widget = String(s.widget || "").toLowerCase();
-    if (widget !== "list" && widget !== "dropdown" && widget !== "search") return;
+    if (widget !== "list" && widget !== "dropdown" && widget !== "pills" && widget !== "search") return;
     var others = list.filter(function (x) {
       return x && x.uid !== s.uid;
     });
@@ -796,9 +853,9 @@ function dateBucket(raw, part) {
   if (raw === null || raw === undefined || raw === "") return null;
   var p = String(part || "None").trim().toLowerCase();
   var rawStr = strVal(raw).trim();
-  if (!p || p === "none") return {label: rawStr, order: isFinite(Date.parse(raw)) ? Date.parse(raw) : 0};
+  var rawTs = _parseDateUtcMs(raw);
+  if (!p || p === "none") return {label: rawStr, order: isFinite(rawTs) ? rawTs : 0};
   var mIso = rawStr.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T ](\d{1,2})(?::(\d{1,2})(?::(\d{1,2}))?)?)?/);
-  var rawTs = Date.parse(raw);
   var y, mo, da, hr, dw;
   if (mIso) {
     y = parseInt(mIso[1], 10);
@@ -949,7 +1006,7 @@ function rebuild(model, payload, idx, rootPayloadArg, idxByTableArg, nonDateIdxB
             }
           }
           var so0 = (payload && payload.sort_orders && evalDims && evalDims[0]) ? payload.sort_orders[evalDims[0]] : null;
-          mPairs0 = sortP(mPairs0, sort, topN, so0);
+          mPairs0 = sortP(mPairs0, sort, topN, so0, ct === "funnel" ? null : "sum");
           var s0m = (model.data.series || [])[0] || {};
           out.data.series = [{id: s0m.id || "main", name: s0m.name || mSpec0.name || "value", type: s0m.type || (ct === "funnel" ? "funnel" : "pie"), values: mPairs0}];
           return out;
@@ -1115,8 +1172,27 @@ function rebuild(model, payload, idx, rootPayloadArg, idxByTableArg, nonDateIdxB
           if (!laGroups[gk][xk]) laGroups[gk][xk] = [];
           laGroups[gk][xk].push(numVal(payload.rows[laMidx0][r]));
         });
-        laCats.sort();
-        if (topN > 0 && laCats.length > topN) laCats = laCats.slice(0, topN);
+        // DC-20: Rank topN categories by aggregate value (not alphabetical slice) and surface truncation metadata.
+        var _laOrigCats = laCats.length, _laOrigGrps = laGrpList.length;
+        if (topN > 0 && laCats.length > topN) {
+          var _catTotals = Object.create(null);
+          laCats.forEach(function (c) {
+            var merged = [];
+            laGrpList.forEach(function (gk) {
+              var arr = laGroups[gk][c];
+              if (arr && arr.length) { for (var ai = 0; ai < arr.length; ai++) merged.push(arr[ai]); }
+            });
+            var cv = merged.length ? calcList(merged, op) : null;
+            _catTotals[c] = (cv !== null && isFinite(cv)) ? cv : -Infinity;
+          });
+          laCats = laCats.slice().sort(function (a, b) { return (_catTotals[b] || 0) - (_catTotals[a] || 0); }).slice(0, topN);
+          out.display = Object.assign({}, out.display || {}, { truncated_categories: _laOrigCats });
+        } else {
+          laCats.sort();
+        }
+        if (_laOrigGrps > 12) {
+          out.display = Object.assign({}, out.display || {}, { truncated_groups: _laOrigGrps });
+        }
         laGrpList.slice(0, 12).forEach(function (gk, gi) {
           var og = (model.data.series || [])[gi] || {};
           laSer.push({
@@ -1141,8 +1217,16 @@ function rebuild(model, payload, idx, rootPayloadArg, idxByTableArg, nonDateIdxB
             laBuckets[xk][mi].push(numVal(payload.rows[mc][r]));
           });
         });
-        laCats.sort();
-        if (topN > 0 && laCats.length > topN) laCats = laCats.slice(0, topN);
+        var _laOrigCats2 = laCats.length;
+        if (topN > 0 && laCats.length > topN) {
+          laCats = laCats.slice().sort(function (a, b) {
+            var va = calcList(laBuckets[a][0], op), vb = calcList(laBuckets[b][0], op);
+            return (vb === null ? -Infinity : vb) - (va === null ? -Infinity : va);
+          }).slice(0, topN);
+          out.display = Object.assign({}, out.display || {}, { truncated_categories: _laOrigCats2 });
+        } else {
+          laCats.sort();
+        }
         laMets.forEach(function (m, mi) {
           var og = (model.data.series || [])[mi] || {};
           laSer.push({
@@ -1278,21 +1362,54 @@ function rebuild(model, payload, idx, rootPayloadArg, idxByTableArg, nonDateIdxB
       return out;
     }
     if (ct === "correlation") {
+      // DC-06: Support cfg.method (pearson / spearman with pairwise average ranks),
+      // cfg.triangle (full / lower / upper) and null on zero variance.
       var corrCols = (model.data.dimensions || allCols(cfg, ["x", "x_cols"])).filter(function (c) { return payload.columns.indexOf(c) >= 0; });
       if (corrCols.length < 2) return null;
       var cIdxs = corrCols.map(function (c) { return payload.columns.indexOf(c); });
+      var cMethod = String(cfg.method || "pearson").trim().toLowerCase();
+      var cTri = String(cfg.triangle || "full").trim().toLowerCase();
+      function _avgRanks(arr) {
+        var order = arr.map(function (v, i) { return { v: v, i: i }; }).sort(function (a, b) { return a.v - b.v; });
+        var outR = new Array(arr.length);
+        var k = 0;
+        while (k < order.length) {
+          var end = k;
+          while (end + 1 < order.length && order[end + 1].v === order[k].v) end++;
+          var avgR = (k + end) / 2 + 1;
+          for (var t = k; t <= end; t++) outR[order[t].i] = avgR;
+          k = end + 1;
+        }
+        return outR;
+      }
       var cPts = [];
       for (var r0 = 0; r0 < corrCols.length; r0++) {
         for (var c0 = 0; c0 < corrCols.length; c0++) {
-          if (r0 === c0) { cPts.push([corrCols[c0], corrCols[r0], 1]); continue; }
+          if ((cTri === "lower" && c0 > r0) || (cTri === "upper" && c0 < r0)) {
+            cPts.push([corrCols[c0], corrCols[r0], null]);
+            continue;
+          }
+          if (r0 === c0) {
+            var dVals = [], da = payload.rows[cIdxs[r0]] || [];
+            idx.forEach(function (ri2) { var dv = numVal(da[ri2]); if (dv !== null) dVals.push(dv); });
+            var dHasVar = false;
+            if (dVals.length >= 2) {
+              var d0 = dVals[0];
+              for (var di = 1; di < dVals.length; di++) { if (dVals[di] !== d0) { dHasVar = true; break; } }
+            }
+            cPts.push([corrCols[c0], corrCols[r0], dHasVar ? 1 : null]);
+            continue;
+          }
           var xs = [], ys = [], ax = payload.rows[cIdxs[r0]] || [], ay = payload.rows[cIdxs[c0]] || [];
           idx.forEach(function (ri2) { var vx = numVal(ax[ri2]), vy = numVal(ay[ri2]); if (vx !== null && vy !== null) { xs.push(vx); ys.push(vy); } });
           if (xs.length < 2) { cPts.push([corrCols[c0], corrCols[r0], null]); continue; }
-          var mx = xs.reduce(function (a, b) { return a + b; }, 0) / xs.length, my = ys.reduce(function (a, b) { return a + b; }, 0) / ys.length;
+          var ux = cMethod === "spearman" ? _avgRanks(xs) : xs;
+          var uy = cMethod === "spearman" ? _avgRanks(ys) : ys;
+          var mx = ux.reduce(function (a, b) { return a + b; }, 0) / ux.length, my = uy.reduce(function (a, b) { return a + b; }, 0) / uy.length;
           var num = 0, dx2 = 0, dy2 = 0;
-          for (var pi = 0; pi < xs.length; pi++) { var dx = xs[pi] - mx, dy = ys[pi] - my; num += dx * dy; dx2 += dx * dx; dy2 += dy * dy; }
+          for (var pi = 0; pi < ux.length; pi++) { var dx = ux[pi] - mx, dy = uy[pi] - my; num += dx * dy; dx2 += dx * dx; dy2 += dy * dy; }
           var den = Math.sqrt(dx2 * dy2);
-          cPts.push([corrCols[c0], corrCols[r0], den > 0 ? Number((num / den).toFixed(4)) : 0]);
+          cPts.push([corrCols[c0], corrCols[r0], den > 0 ? Number((num / den).toFixed(4)) : null]);
         }
       }
       out.data.series = [{id: "correlation", name: "Correlation", type: "heatmap", values: cPts}];
@@ -1523,6 +1640,7 @@ function rebuild(model, payload, idx, rootPayloadArg, idxByTableArg, nonDateIdxB
         return out;
       }
       var step = idx.length > 3500 ? Math.ceil(idx.length / 3500) : 1;
+      if (step > 1) { out.display = Object.assign({}, out.display || {}, { sampled_from: idx.length }); }
       var sGroups = Object.create(null), sRaw = [], szList = [];
       for (var ii = 0; ii < idx.length; ii += step) {
         var rr = idx[ii], vx2 = numVal(payload.rows[sxi][rr]), vy2 = numVal(payload.rows[syi][rr]);
@@ -1568,15 +1686,39 @@ function rebuild(model, payload, idx, rootPayloadArg, idxByTableArg, nonDateIdxB
       var oPairs = [];
       idx.forEach(function (r) { var nv2 = numVal(payload.rows[oci][r]); if (nv2 !== null) oPairs.push([r, nv2]); });
       if (!oPairs.length) { out.data.series = []; return out; }
+      // DC-19: Support iqr, zscore and mad outlier detection methods matching Python polars_chart_service.
       var sortedV = oPairs.map(function (p) { return p[1]; }).sort(function (a, b) { return a - b; });
       function qtile(arr, q) { var pos = (arr.length - 1) * q, b = Math.floor(pos), rest = pos - b; return arr[b + 1] !== undefined ? arr[b] + rest * (arr[b + 1] - arr[b]) : arr[b]; }
-      var q1 = qtile(sortedV, 0.25), q3 = qtile(sortedV, 0.75), iqr = q3 - q1, loB = q1 - mult * iqr, hiB = q3 + mult * iqr;
+      var oMethod = String(cfg.method || "iqr").trim().toLowerCase();
+      var loB, hiB;
+      if (oMethod === "zscore" || oMethod === "z-score") {
+        var oMean = sortedV.reduce(function (a, b) { return a + b; }, 0) / sortedV.length;
+        var oVar = sortedV.length > 1 ? sortedV.reduce(function (a, b) { return a + (b - oMean) * (b - oMean); }, 0) / (sortedV.length - 1) : 0;
+        var oStd = Math.sqrt(oVar);
+        loB = oMean - mult * oStd;
+        hiB = oMean + mult * oStd;
+      } else if (oMethod === "mad") {
+        var oMed = qtile(sortedV, 0.5);
+        var absDevs = sortedV.map(function (v) { return Math.abs(v - oMed); }).sort(function (a, b) { return a - b; });
+        var oMad = qtile(absDevs, 0.5);
+        var scaledMad = 1.4826 * oMad;
+        loB = oMed - mult * scaledMad;
+        hiB = oMed + mult * scaledMad;
+      } else {
+        var q1 = qtile(sortedV, 0.25), q3 = qtile(sortedV, 0.75), iqr = q3 - q1;
+        loB = q1 - mult * iqr;
+        hiB = q3 + mult * iqr;
+      }
       var normPts = [], outPts = [];
       oPairs.forEach(function (p) { if (p[1] < loB || p[1] > hiB) outPts.push(p); else normPts.push(p); });
       out.data.series = [
         {id: "normal", name: "Normal", type: "scatter", values: normPts},
         {id: "outliers", name: "Outliers", type: "scatter", values: outPts}
       ];
+      out.display = Object.assign({}, out.display || {}, {
+        outlier_count: outPts.length,
+        pct: oPairs.length ? Number(((outPts.length / oPairs.length) * 100).toFixed(2)) : 0
+      });
       return out;
     }
     if (ct === "map_plot") {
@@ -1646,7 +1788,7 @@ function rebuild(model, payload, idx, rootPayloadArg, idxByTableArg, nonDateIdxB
       });
       var fallbackCatPalette = ["#4361ee", "#f72585", "#06d6a0", "#ffbe0b", "#7209b7", "#fb5607", "#3a86ff", "#8338ec"];
       function _validCoord(lon, lat) {
-        return lon !== null && lat !== null && isFinite(lon) && isFinite(lat) && lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180;
+        return lon !== null && lat !== null && isFinite(lon) && isFinite(lat) && lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180 && !(lon === 0 && lat === 0);
       }
       function _scaleSize(vals, v, loPx, hiPx) {
         if (!vals.length || v === null || !isFinite(v)) return Math.max(loPx, 8);
@@ -1720,7 +1862,7 @@ function rebuild(model, payload, idx, rootPayloadArg, idxByTableArg, nonDateIdxB
             if (!lonLat || !_validCoord(lonLat[0], lonLat[1])) return;
             if (!locBk[lv]) locBk[lv] = {pt: lonLat, vals: [], cols: [], siz: [], dims: {}, ext: hVals.map(function () { return []; })};
             var b = locBk[lv];
-            b.vals.push(meti2 >= 0 ? (numVal(payload.rows[meti2][r]) || 0) : 1);
+            if (meti2 >= 0) { var mvLoc = numVal(payload.rows[meti2][r]); if (mvLoc !== null) b.vals.push(mvLoc); } else { b.vals.push(1); }
             if (coli >= 0) b.cols.push(isCatModel ? strVal(payload.rows[coli][r]) : numVal(payload.rows[coli][r]));
             if (sizi >= 0) { var sv2 = numVal(payload.rows[sizi][r]); if (sv2 !== null) b.siz.push(sv2); }
             hDimIdx.forEach(function (di, idxD) { if (b.dims[idxD] === undefined) { var dv = strVal(payload.rows[di][r]); if (dv) b.dims[idxD] = dv; } });
@@ -1766,6 +1908,7 @@ function rebuild(model, payload, idx, rootPayloadArg, idxByTableArg, nonDateIdxB
         }
         if (lati >= 0 && loni >= 0) {
           var mStep = idx.length > 3500 ? Math.ceil(idx.length / 3500) : 1;
+          if (mStep > 1) { out.display = Object.assign({}, out.display || {}, { sampled_from: idx.length }); }
           var rSizes = [], rNums = [], rRows = [];
           for (var mi3 = 0; mi3 < idx.length; mi3 += mStep) {
             var mr = idx[mi3], mlon = numVal(payload.rows[loni][mr]), mlat = numVal(payload.rows[lati][mr]);
@@ -2320,11 +2463,15 @@ function kNums(payload, idx, col) {
   return o;
 }
 function nnCount(payload, idx, col) {
+  // DC-02 canonical contract: null, undefined, "" and NaN are missing.
   if (!col) return idx.length;
   var c = payload.columns.indexOf(col);
   if (c < 0) return 0;
   var arr = payload.rows[c] || [], n = 0;
-  idx.forEach(function (r) { var v = arr[r]; if (v !== null && v !== undefined) n++; });
+  idx.forEach(function (r) {
+    var v = arr[r];
+    if (v !== null && v !== undefined && v !== "" && !(typeof v === "number" && isNaN(v))) n++;
+  });
   return n;
 }
 function fNum(v) {
@@ -2340,6 +2487,7 @@ function fNum(v) {
 function fPct(p) {
   /* Mirrors kpi_service.fmt_pct: signed one-decimal percent. */
   if (p === null || p === undefined || !isFinite(p)) return "--";
+  if (Math.abs(p) < 0.05) p = 0;
   return (p >= 0 ? "+" : "") + p.toFixed(1);
 }
 function kpiShare(recipe, payload, idx, col) {
@@ -2379,7 +2527,7 @@ function kpiTopBot(recipe, payload, idx, t) {
   var top = String(t).indexOf("top") >= 0;
   keys.sort(function (a, b) { return top ? totals[b] - totals[a] : totals[a] - totals[b]; });
   var best = keys[0];
-  return {value: best + ": " + fNum(totals[best]), delta: null};
+  return {value: best + ": " + fNum(totals[best]), delta: null, _winning_category: best};
 }
 function kpiPeriod(recipe, payload, idx, t, col) {
   /* Mirrors kpi_service._kpi_period_change: percentage change of the latest
@@ -2824,15 +2972,8 @@ function _semEvalPostNode(node, leafMap) {
   }
   return null;
 }
-function _semParseDateMs(val) {
-  if (val === null || val === undefined || val === "") return NaN;
-  var s = String(val).trim();
-  if (s.length >= 10 && /^\d{4}-\d{2}-\d{2}/.test(s)) {
-    var t = Date.parse(s.slice(0, 10) + "T00:00:00Z");
-    if (isFinite(t)) return t;
-  }
-  var d = Date.parse(s);
-  return isFinite(d) ? d : NaN;
+function _semParseDateMs(val, dayfirst) {
+  return _parseDateUtcMs(val, dayfirst);
 }
 function _semShiftMonthsUTC(ms, deltaMonths) {
   var d = new Date(ms);
@@ -3030,7 +3171,11 @@ function evalSemanticMetric(metricSpec, payload, idxByTable, allIdxByTable, dims
             if (!byDay[dk]) byDay[dk] = [];
             byDay[dk].push(rows[rdi]);
           }
-          var dKeys = Object.keys(byDay), dSum = 0, dCnt = 0;
+          // DC-18: Take the last N observed date buckets (sorted ascending) to match grouped rolling_avg semantics.
+          var dKeys = Object.keys(byDay).sort();
+          var winRA = Math.max(1, parseInt(lf.time_intel.periods || 30, 10));
+          if (dKeys.length > winRA) dKeys = dKeys.slice(dKeys.length - winRA);
+          var dSum = 0, dCnt = 0;
           for (var dki = 0; dki < dKeys.length; dki++) {
             var dv = _semComputeLeaf(lf, res.tbl, byDay[dKeys[dki]], res.name);
             if (dv !== null && dv !== undefined && isFinite(Number(dv))) { dSum += Number(dv); dCnt++; }
@@ -3196,6 +3341,68 @@ function kpiKeyOf(recipe) {
   if (raw === "std" || raw.indexOf("deviation") >= 0) return "std";
   return "sum";
 }
+function _evalPureArith(expr) {
+  // DC-10: Safe zero-eval recursive-descent numeric arithmetic parser (div-by-zero -> null).
+  var pos = 0, s = String(expr || "");
+  function skipWs() { while (pos < s.length && /\s/.test(s.charAt(pos))) pos++; }
+  function parseExpr() {
+    var left = parseTerm();
+    if (left === null) return null;
+    while (true) {
+      skipWs();
+      var ch = s.charAt(pos);
+      if (ch === "+" || ch === "-") {
+        pos++;
+        var right = parseTerm();
+        if (right === null) return null;
+        left = ch === "+" ? (left + right) : (left - right);
+      } else break;
+    }
+    return left;
+  }
+  function parseTerm() {
+    var left = parseFactor();
+    if (left === null) return null;
+    while (true) {
+      skipWs();
+      var ch = s.charAt(pos);
+      if (ch === "*" || ch === "/") {
+        pos++;
+        var right = parseFactor();
+        if (right === null) return null;
+        if (ch === "/") {
+          if (right === 0) return null;
+          left = left / right;
+        } else {
+          left = left * right;
+        }
+      } else break;
+    }
+    return left;
+  }
+  function parseFactor() {
+    skipWs();
+    var ch = s.charAt(pos);
+    if (ch === "+") { pos++; return parseFactor(); }
+    if (ch === "-") { pos++; var v = parseFactor(); return v === null ? null : -v; }
+    if (ch === "(") {
+      pos++;
+      var inner = parseExpr();
+      skipWs();
+      if (s.charAt(pos) !== ")") return null;
+      pos++;
+      return inner;
+    }
+    var m = /^\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/.exec(s.slice(pos));
+    if (!m) return null;
+    pos += m[0].length;
+    var n = Number(m[0]);
+    return isFinite(n) ? n : null;
+  }
+  var res = parseExpr();
+  skipWs();
+  return (pos === s.length && res !== null && isFinite(res)) ? res : null;
+}
 function kpiMain(recipe, payload, idx, rootPayloadArg, idxByTableArg, nonDateIdxByTableArg) {
   recipe = recipe || {};
   var t = kpiKeyOf(recipe);
@@ -3212,17 +3419,24 @@ function kpiMain(recipe, payload, idx, rootPayloadArg, idxByTableArg, nonDateIdx
   if (t === "count") return {value: fN(idx.length, 0), delta: null};
   if (t === "count_nonnull") return {value: fN(nnCount(payload, idx, col), 0), delta: null};
   if (t === "nunique") {
+    // DC-02: Exact-case distinct count excluding null, undefined, "" and NaN.
     var ci = payload.columns.indexOf(col);
     if (ci < 0) return emp;
-    var arr = payload.rows[ci] || [], seen = {};
-    idx.forEach(function (r) { var v = arr[r]; if (v !== null && v !== undefined && String(v) !== "") seen[normStr(v)] = true; });
+    var arr = payload.rows[ci] || [], seen = Object.create(null);
+    idx.forEach(function (r) {
+      var v = arr[r];
+      if (v !== null && v !== undefined && v !== "" && !(typeof v === "number" && isNaN(v))) seen[String(v)] = true;
+    });
     return {value: fN(Object.keys(seen).length, 0), delta: null};
   }
   if (t === "missing") {
     var cm = payload.columns.indexOf(col);
     if (cm < 0) return emp;
     var am = payload.rows[cm] || [], n = 0;
-    idx.forEach(function (r) { var v = am[r]; if (v === null || v === undefined || String(v) === "") n++; });
+    idx.forEach(function (r) {
+      var v = am[r];
+      if (v === null || v === undefined || v === "" || (typeof v === "number" && isNaN(v))) n++;
+    });
     var mpct = (n / Math.max(1, idx.length)) * 100;
     return {value: fN(n, 0), delta: null, suffix: " (" + mpct.toFixed(1) + "%)"};
   }
@@ -3230,8 +3444,9 @@ function kpiMain(recipe, payload, idx, rootPayloadArg, idxByTableArg, nonDateIdx
     var cd = payload.columns.indexOf(col);
     if (cd < 0) return emp;
     var ad = payload.rows[cd] || [], minT = Infinity, maxT = -Infinity, minRaw = "", maxRaw = "";
+    var dfHint = !!(payload && payload.date_dayfirst && payload.date_dayfirst[col]);
     idx.forEach(function (r) {
-      var x = Date.parse(ad[r]);
+      var x = _parseDateUtcMs(ad[r], dfHint);
       if (isFinite(x)) {
         if (x < minT) { minT = x; minRaw = String(ad[r]).slice(0, 10); }
         if (x > maxT) { maxT = x; maxRaw = String(ad[r]).slice(0, 10); }
@@ -3310,8 +3525,18 @@ function kpiMain(recipe, payload, idx, rootPayloadArg, idxByTableArg, nonDateIdx
     if (mm) {
       var fn = mm[1].toUpperCase();
       var tg = mm[2].trim().replace(/^[`"']|[`"']$/g, "");
+      if (fn === "COUNT") {
+        var cci = payload.columns.indexOf(tg);
+        var cCnt = 0;
+        if (cci >= 0) {
+          idx.forEach(function (ri) {
+            var rv = payload.rows[cci][ri];
+            if (rv !== null && rv !== undefined && String(rv).trim() !== "") cCnt++;
+          });
+        }
+        return {value: fN(cCnt, 0), delta: null};
+      }
       var li = kNums(payload, idx, tg);
-      if (fn === "COUNT") return {value: fN(li.length, 0), delta: null};
       if (!li.length) return emp;
       var s3 = li.reduce(function (a, b) { return a + b; }, 0);
       if (fn === "SUM") return {value: fN(s3), delta: null};
@@ -3319,9 +3544,44 @@ function kpiMain(recipe, payload, idx, rootPayloadArg, idxByTableArg, nonDateIdx
       if (fn === "MIN") return {value: fN(_arrMin(li)), delta: null};
       if (fn === "MAX") return {value: fN(_arrMax(li)), delta: null};
     }
+    // DC-10: Support arithmetic expressions over aggregates (e.g. SUM(a) / SUM(b)) with null on div-by-zero.
+    if (/\b(?:SUM|AVG|MEAN|MIN|MAX|COUNT)\s*\(/i.test(f)) {
+      var _aggOk = true;
+      var _exprStr = f.replace(/\b(SUM|AVG|MEAN|MIN|MAX|COUNT)\s*\(\s*([^)]+)\s*\)/gi, function (_, fnRaw, colRaw) {
+        var fnU = fnRaw.toUpperCase();
+        var tgC = colRaw.trim().replace(/^[`"']|[`"']$/g, "");
+        if (fnU === "COUNT") {
+          var cci2 = payload.columns.indexOf(tgC);
+          var cCnt2 = 0;
+          if (cci2 >= 0) {
+            idx.forEach(function (ri) {
+              var rv = payload.rows[cci2][ri];
+              if (rv !== null && rv !== undefined && String(rv).trim() !== "") cCnt2++;
+            });
+          }
+          return String(cCnt2);
+        }
+        var liC = kNums(payload, idx, tgC);
+        if (!liC.length) { _aggOk = false; return "NaN"; }
+        var sC = liC.reduce(function (a, b) { return a + b; }, 0);
+        if (fnU === "SUM") return String(sC);
+        if (fnU === "AVG" || fnU === "MEAN") return String(sC / liC.length);
+        if (fnU === "MIN") return String(_arrMin(liC));
+        if (fnU === "MAX") return String(_arrMax(liC));
+        _aggOk = false;
+        return "NaN";
+      });
+      if (_aggOk && /^[0-9eE.+\-*/()\s]+$/.test(_exprStr)) {
+        try {
+          var _evalRes = _evalPureArith(_exprStr);
+          if (_evalRes !== null && isFinite(_evalRes)) return {value: fN(_evalRes), delta: null};
+          return emp;
+        } catch (errA) {}
+      }
+    }
     try {
       var customVal = evalRowFormula(f, payload, idx);
-      if (customVal !== null) return {value: fN(customVal), delta: null};
+      if (customVal !== null && isFinite(customVal)) return {value: fN(customVal), delta: null};
     } catch (err) {}
     return {value: "n/a", delta: null};
   }
@@ -3369,9 +3629,16 @@ function kpiTrend(recipe, payload, idx, mainResult) {
   var winningCat = null;
   var isTopBot = (t === "top_cat" || t === "bottom_cat" || t.indexOf("top category") >= 0 || t.indexOf("bottom category") >= 0);
   if (isTopBot) {
-    var valTxt = mainResult && mainResult.value != null ? String(mainResult.value) : "";
-    if (gi < 0 || valTxt.indexOf(": ") < 0 || valTxt === "--") return null;
-    winningCat = valTxt.split(": ")[0];
+    // DC-23: Prefer raw _winning_category so category names containing ": " match accurately.
+    if (gi < 0) return null;
+    if (mainResult && mainResult._winning_category !== undefined && mainResult._winning_category !== null) {
+      winningCat = String(mainResult._winning_category);
+    } else {
+      var valTxt = mainResult && mainResult.value != null ? String(mainResult.value) : "";
+      var sepPos = valTxt.lastIndexOf(": ");
+      if (sepPos < 0 || valTxt === "--") return null;
+      winningCat = valTxt.slice(0, sepPos);
+    }
   }
   var isShare = (t === "share" || t.indexOf("share") >= 0 || t.indexOf("% of total") >= 0);
   var isVsMean = (t === "vs_mean" || t.indexOf("vs mean") >= 0 || t.indexOf("vs avg") >= 0 || t.indexOf("vs. mean") >= 0);
@@ -3383,8 +3650,9 @@ function kpiTrend(recipe, payload, idx, mainResult) {
   var groups = gi >= 0 ? (payload.rows[gi] || []) : null;
   var grouped = Object.create(null);
 
+  var dfHintT = !!(payload && payload.date_dayfirst && payload.date_dayfirst[dateCol]);
   idx.forEach(function (row) {
-    var time = Date.parse(dates[row]);
+    var time = _parseDateUtcMs(dates[row], dfHintT);
     if (!isFinite(time)) return;
     if (isTopBot && String(groups[row]) !== winningCat) return;
     var key = bucketKeyForTime(time, gran);

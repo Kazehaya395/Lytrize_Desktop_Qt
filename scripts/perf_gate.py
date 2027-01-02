@@ -94,6 +94,8 @@ def gate_board_history_gif_budget() -> GateResult:
 
         med_ms = statistics.median(record_times_ms)
         total_bytes = hist.total_bytes
+        pool_bytes = getattr(hist, "media_pool_bytes", 0)
+        snapshot_bytes = total_bytes - pool_bytes
         pool_len = len(hist._media_pool)
 
         cur: dict[str, Any] = dict(snap)
@@ -120,10 +122,12 @@ def gate_board_history_gif_budget() -> GateResult:
     details = {
         "median_record_ms": round(med_ms, 2),
         "total_tracked_bytes": total_bytes,
+        "snapshot_overhead_bytes": snapshot_bytes,
+        "media_pool_bytes": pool_bytes,
         "media_pool_entries": pool_len,
         "cache_cleaned": cleaned,
     }
-    if med_ms > 50.0 or total_bytes > 500_000 or pool_len != 1 or not cleaned:
+    if med_ms > 50.0 or snapshot_bytes > 500_000 or total_bytes > (len(gif_uri) + 500_000) or pool_len != 1 or not cleaned:
         return GateResult(
             "board_history_gif_budget",
             "FAIL",

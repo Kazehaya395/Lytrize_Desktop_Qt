@@ -323,11 +323,13 @@ class MSGraphBrowserDialog(QDialog):
     def _load_onedrive_folder(self, folder_id: str) -> None:
         """Load onedrive folder."""
         self._stop_list_worker()
+        self._list_gen = int(getattr(self, "_list_gen", 0)) + 1
+        _gen = self._list_gen
         self._set_loading(True, "Loading OneDrive files…")
         w = _GraphListWorker(self._provider, "onedrive_children", folder_id, parent=None)
-        w.items_loaded.connect(self._on_items_loaded)
+        w.items_loaded.connect(lambda items, g=_gen: self._on_items_loaded(items) if g == getattr(self, "_list_gen", 0) else None)
         w.consent_required.connect(self._on_consent_required)
-        w.failed.connect(self._on_list_failed)
+        w.failed.connect(lambda err, g=_gen: self._on_list_failed(err) if g == getattr(self, "_list_gen", 0) else None)
         self._list_worker = w
         w.start()
 
@@ -382,6 +384,8 @@ class MSGraphBrowserDialog(QDialog):
     def _load_sp_folder(self, folder_id: str) -> None:
         """Load sp folder."""
         self._stop_list_worker()
+        self._list_gen = int(getattr(self, "_list_gen", 0)) + 1
+        _gen = self._list_gen
         self._set_loading(True, "Loading SharePoint files…")
         w = _GraphListWorker(
             self._provider,
@@ -391,8 +395,8 @@ class MSGraphBrowserDialog(QDialog):
             site_id=self._active_site_id,
             parent=None,
         )
-        w.items_loaded.connect(self._on_items_loaded)
-        w.failed.connect(self._on_list_failed)
+        w.items_loaded.connect(lambda items, g=_gen: self._on_items_loaded(items) if g == getattr(self, "_list_gen", 0) else None)
+        w.failed.connect(lambda err, g=_gen: self._on_list_failed(err) if g == getattr(self, "_list_gen", 0) else None)
         self._list_worker = w
         w.start()
 
@@ -476,6 +480,7 @@ class MSGraphBrowserDialog(QDialog):
         if self._mode == "sharepoint" and self._active_site_id:
             it.site_id = self._active_site_id
         ref = self._provider.item_to_cloud_ref(it)
+        self._finish_worker("_dl_worker", cancel=True)
         self.btn_import.setEnabled(False)
         self._set_loading(True, f"Downloading {ref.name}…")
         w = _GraphDownloadWorker(self._provider, ref, parent=None)
@@ -497,6 +502,12 @@ class MSGraphBrowserDialog(QDialog):
         if w is None:
             return
         try:
+            for sig_name in ("items_loaded", "failed", "finished_ok", "progress_changed", "consent_required"):
+                if hasattr(w, sig_name):
+                    try:
+                        getattr(w, sig_name).disconnect()
+                    except Exception:
+                        pass
             if cancel and hasattr(w, "request_cancel"):
                 w.request_cancel()
             if w.isRunning():
@@ -522,6 +533,7 @@ class MSGraphBrowserDialog(QDialog):
         """Handle the download done event."""
         self._finish_worker("_dl_worker", cancel=False)
         self._finish_worker("_list_worker", cancel=False)
+        self._wait_retired_workers()
         self.selected_cloud_ref = ref
         self.local_cache_path = local_path
         self.accept()

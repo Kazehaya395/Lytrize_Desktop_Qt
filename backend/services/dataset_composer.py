@@ -361,10 +361,35 @@ def _align_join_keys(
     if ldt is None or rdt is None or ldt == rdt:
         return left, right
     if ldt.is_numeric() and rdt.is_numeric():
-        if ldt.is_float() or rdt.is_float():
+        if ldt.is_float() and rdt.is_float():
             return (
                 left.with_columns(pl.col(left_key).cast(pl.Float64)),
                 right.with_columns(pl.col(right_key).cast(pl.Float64)),
+            )
+        if ldt.is_float() or rdt.is_float():
+            # DC-26: Pairing Int64/UInt64 with Float64 via Float64 loses precision above 2^53;
+            # normalize both keys to trimmed canonical strings (mapping -0.0 -> "0" and integer floats >=1e16).
+            def _norm_key(col_name: str, dt: Any) -> pl.Expr:
+                if dt.is_float():
+                    nc = pl.col(col_name)
+                    return (
+                        pl.when(nc.is_finite() & (nc == nc.floor()) & (nc.abs() <= 9e18))
+                        .then(nc.cast(pl.Int64, strict=False).cast(pl.String))
+                        .otherwise(nc.cast(pl.String).str.strip_chars().str.replace(r"^(-?\d+)\.0+$", "$1"))
+                        .str.replace(r"^-0$", "0")
+                        .alias(col_name)
+                    )
+                return (
+                    pl.col(col_name)
+                    .cast(pl.String)
+                    .str.strip_chars()
+                    .str.replace(r"^(-?\d+)\.0+$", "$1")
+                    .str.replace(r"^-0$", "0")
+                    .alias(col_name)
+                )
+            return (
+                left.with_columns(_norm_key(left_key, ldt)),
+                right.with_columns(_norm_key(right_key, rdt)),
             )
         if pl.UInt64 in (ldt, rdt) and ldt != rdt:
             # Avoid UInt64 -> Int64 overflow when pairing unsigned 64-bit IDs with signed ints.
@@ -379,8 +404,26 @@ def _align_join_keys(
     l_expr = pl.col(left_key).cast(pl.String).str.strip_chars()
     r_expr = pl.col(right_key).cast(pl.String).str.strip_chars()
     if ldt.is_numeric() or rdt.is_numeric():
-        l_expr = l_expr.str.replace(r"^(-?\d+)\.0+$", "$1")
-        r_expr = r_expr.str.replace(r"^(-?\d+)\.0+$", "$1")
+        def _norm_mixed(col_name: str, dt: Any) -> pl.Expr:
+            if dt.is_float():
+                nc = pl.col(col_name)
+                return (
+                    pl.when(nc.is_finite() & (nc == nc.floor()) & (nc.abs() <= 9e18))
+                    .then(nc.cast(pl.Int64, strict=False).cast(pl.String))
+                    .otherwise(nc.cast(pl.String).str.strip_chars().str.replace(r"^(-?\d+)\.0+$", "$1"))
+                    .str.replace(r"^-0$", "0")
+                    .alias(col_name)
+                )
+            return (
+                pl.col(col_name)
+                .cast(pl.String)
+                .str.strip_chars()
+                .str.replace(r"^(-?\d+)\.0+$", "$1")
+                .str.replace(r"^-0$", "0")
+                .alias(col_name)
+            )
+        l_expr = _norm_mixed(left_key, ldt)
+        r_expr = _norm_mixed(right_key, rdt)
     return (
         left.with_columns(l_expr),
         right.with_columns(r_expr),
@@ -470,8 +513,22 @@ def compose_join(
             dim_sub = dim_sub.rename(rename_map)
 
         merged_lf, dim_sub = _align_join_keys(merged_lf, dim_sub, fact_key, dim_key)
+        _fanout_warn = ""
         if cfg.get("dedupe_dim"):
             dim_sub = dim_sub.unique(subset=[dim_key], keep="first", maintain_order=True)
+        else:
+            # DC-26: Detect duplicate dimension keys when dedupe_dim=False and log a fan-out warning.
+            try:
+                _dim_stats = dim_sub.select(
+                    pl.len().alias("_n"),
+                    pl.col(dim_key).n_unique().alias("_u"),
+                ).collect()
+                _dn = int(_dim_stats["_n"].item() or 0)
+                _du = int(_dim_stats["_u"].item() or 0)
+                if _dn > _du:
+                    _fanout_warn = f" (warning: {dim_name}.{dim_key} has {_dn - _du} duplicate key rows; 1:N fan-out possible with dedupe_dim=False)"
+            except Exception:
+                pass
 
         if how == "full" and fact_key == dim_key:
             merged_lf = merged_lf.join(
@@ -500,7 +557,7 @@ def compose_join(
             )
 
         added_n = len(cols_to_bring)
-        merge_log.append(f"✅ Joined {dim_name} ({how}, +{added_n} cols)")
+        merge_log.append(f"✅ Joined {dim_name} ({how}, +{added_n} cols){_fanout_warn}")
 
     if out_parquet is not None:
         out_path = Path(out_parquet).expanduser().resolve()

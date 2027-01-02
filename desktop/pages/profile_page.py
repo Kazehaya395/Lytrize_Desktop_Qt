@@ -619,18 +619,10 @@ class ProfilePage(QWidget):
 
         self.btn_backup = QPushButton("Export Backup")
         self.btn_backup.setToolTip(_backup_tip)
-        _ico_save = get_icon("vault.save")
-        if not _ico_save.isNull():
-            self.btn_backup.setIcon(_ico_save)
-            self.btn_backup.setIconSize(QSize(20, 20))
         self.btn_backup.setProperty("kind", "primary")
         btn_row.addWidget(self.btn_backup)
 
         self.btn_restore = QPushButton("Restore Backup")
-        _ico_open = get_icon("hub.session_open")
-        if not _ico_open.isNull():
-            self.btn_restore.setIcon(_ico_open)
-            self.btn_restore.setIconSize(QSize(20, 20))
         self.btn_restore.setProperty("kind", "ghost")
         btn_row.addWidget(self.btn_restore)
         btn_row.addStretch(1)
@@ -642,7 +634,7 @@ class ProfilePage(QWidget):
         _blueprint_tip = (
             "Share reusable ETL steps, model metadata, metrics, and dashboards with zero raw data rows. "
             "Export a lightweight Dashboard Blueprint (.lytrize-blueprint.json) containing Applied Steps, "
-            "column classifications, relationships, semantic metrics, chart recipes, and dashboard layout—"
+            "column classifications, relationships, semantic metrics, chart recipes and dashboard layout, "
             "then load a matching dataset in Data Studio and apply the Blueprint in one click."
         )
         blueprint_group = QGroupBox("")
@@ -671,9 +663,6 @@ class ProfilePage(QWidget):
 
         self.btn_export_blueprint = QPushButton("Export Blueprint (No Data)")
         self.btn_export_blueprint.setToolTip(_blueprint_tip)
-        if not _ico_save.isNull():
-            self.btn_export_blueprint.setIcon(_ico_save)
-            self.btn_export_blueprint.setIconSize(QSize(20, 20))
         self.btn_export_blueprint.setProperty("kind", "primary")
         bp_btn_row.addWidget(self.btn_export_blueprint)
 
@@ -681,9 +670,6 @@ class ProfilePage(QWidget):
         self.btn_import_blueprint.setToolTip(
             "Import a zero-data Dashboard Blueprint and run it on your currently loaded dataset."
         )
-        if not _ico_open.isNull():
-            self.btn_import_blueprint.setIcon(_ico_open)
-            self.btn_import_blueprint.setIconSize(QSize(20, 20))
         self.btn_import_blueprint.setProperty("kind", "ghost")
         bp_btn_row.addWidget(self.btn_import_blueprint)
         bp_btn_row.addStretch(1)

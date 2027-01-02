@@ -55,19 +55,21 @@ def shorten(value, unit="auto") -> str:
         return ""
     if f is None:
         return ""
-    if f != f:                                           # NaN
+    import math as _math
+    if not _math.isfinite(f):
         return ""
     scale = dict(_STEPS)[unit]
     mag = abs(f) / scale
     if mag >= 1e4:
-        for name, sc in _STEPS:
-            if name == unit:
-                break
-            if abs(f) / sc <= 9999:
-                unit, scale, mag = name, sc, abs(f) / sc
+        for name, sc in reversed(_STEPS):
+            if sc <= scale:
+                continue
+            cand = abs(f) / sc
+            if cand <= 9999 or name == "T":
+                unit, scale, mag = name, sc, cand
                 break
     if mag < 1.0:
-        for name, sc in reversed(_STEPS):
+        for name, sc in _STEPS:
             if abs(f) / sc >= 1.0:
                 unit, scale, mag = name, sc, abs(f) / sc
                 break
@@ -75,8 +77,20 @@ def shorten(value, unit="auto") -> str:
             return ""
     scaled = f / scale
     if mag >= 1000:
+        if round(abs(scaled), 0) >= 10000.0 and unit != "T":
+            idx_u = names.index(unit)
+            unit, scale = _STEPS[idx_u - 1]
+            scaled = f / scale
+            return f"{scaled:,.2f}{unit}"
         return f"{scaled:,.0f}{unit}"
     if mag >= 100:
+        if round(abs(scaled), 1) >= 1000.0 and unit != "T":
+            idx_u = names.index(unit)
+            unit, scale = _STEPS[idx_u - 1]
+            scaled = f / scale
+            return f"{scaled:,.2f}{unit}"
+        return f"{scaled:,.1f}{unit}"
+    if round(abs(scaled), 2) >= 100.0:
         return f"{scaled:,.1f}{unit}"
     return f"{scaled:,.2f}{unit}"
 

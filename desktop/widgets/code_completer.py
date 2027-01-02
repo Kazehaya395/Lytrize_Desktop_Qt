@@ -1073,7 +1073,7 @@ try:
                 self._accepting = False
             # If we just inserted a function like IF(), immediately show its calltip
             if comp.cursor_back > 0 and self._signature_docs:
-                QTimer.singleShot(10, lambda: self.trigger(force=False))
+                QTimer.singleShot(10, self, lambda: self.trigger(force=False))
 
         def eventFilter(self, obj: QObject, event: QEvent) -> bool:
             if obj is not self._editor:
@@ -1083,7 +1083,7 @@ try:
                 self.hide_popup()
                 return False
             if etype == QEvent.Type.FocusOut:
-                QTimer.singleShot(120, self._hide_if_unfocused)
+                QTimer.singleShot(120, self, self._hide_if_unfocused)
                 return False
             if etype == QEvent.Type.KeyPress:
                 key = event.key()

@@ -8,8 +8,9 @@ Normal chart use, Board Canvas preview and exported HTML reports do not contact 
 
 ## Included Boundary Coverage
 
-- **Countries:** Natural Earth Vector 1:50m, 242 country features.
-- **Admin-1 (States / Provinces):** Natural Earth Vector 1:10m, 4,589 published subdivisions (Douglas-Peucker simplified to ~0.005 degrees when built with `--admin1-simplify`, giving sub-kilometre fidelity).
+- **Countries (`countries-50m.geojson` & `countries-110m.geojson`):** Natural Earth Vector 1:50m (242 country features, primary choropleth detail) and 1:110m (lightweight overview/export fallback).
+- **Admin-1 States / Provinces (`admin1-10m.geojson` & `admin1-50m.geojson`):** Natural Earth Vector 1:10m (4,589 published subdivisions, Douglas-Peucker simplified to ~0.005 degrees when built with `--admin1-simplify` for sub-kilometre fidelity) plus 1:50m (compact regional fallback).
+- **City Gazetteer (`cities_gazetteer.json`):** Offline city name and coordinate lookup used by point/bubble/flow map layers when geocoding city names without network access.
   - The resolver matches `adm1_code`, unique ISO 3166-2 codes, country-qualified names, unique bare names and US state postal abbreviations.
   - Admin-1 map keys use the stable `adm1_code` because upstream ISO 3166-2 codes repeat across some shared city/province regions.
 - Country and Admin-1 boundaries are generalized for cartographic visualization; they are not legal, cadastral or survey boundaries.

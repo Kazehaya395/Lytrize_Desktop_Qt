@@ -16,13 +16,13 @@ Lytrize strictly separates its native **PySide6 (Qt 6)** UI shell from a zero-Qt
 │  │                CombineDialog, analysis_settings/, ReportExporter     │
 │  └─ session_bridge.py  Qt Signals + In-Memory State + Draft Auto-Save   │
 ├─────────────────────────────────────────────────────────────────────────┤
-│ backend/services/ (Core Engines: Strictly Zero Qt Dependency)           │
+│ backend/services/ (Core Engines: Headless, Guarded Optional Qt Only)   │
 │  ├─ polars_engine.py, data_engine.py (DuckDB), data_source.py (SQL/FS)  │
 │  ├─ relationship_model.py, derived_table_service.py, semantic_model.py  │
 │  ├─ metric_engine.py, semantic_query_planner.py, expression_engine.py   │
 │  ├─ polars_chart_service.py, polars_map_chart_service.py                │
 │  ├─ filter_service.py, slicer_service.py, kpi_service.py                │
-│  ├─ transform_service.py, pipeline_service.py, chart_display.py         │
+│  ├─ transform_service.py, pipeline_service.py, export_service.py        │
 │  ├─ export_service.py, session_bundle.py, session_refresh_service.py    │
 │  ├─ board_history.py, media_asset_store.py, page_state.py               │
 │  └─ cloud_connectors/ (Google Drive, OneDrive/SharePoint, DPAPI Store)  │
@@ -68,18 +68,18 @@ Lytrize strictly separates its native **PySide6 (Qt 6)** UI shell from a zero-Qt
 | `relationship_model.py` | Star/snowflake `RelationshipModel`, `ModelTable` (`is_derived`, `derivation_recipe`), `Relationship(from_table, from_col, to_table, to_col, cardinality, active)`, `deduplicate_lookups()`, lazy multi-hop `resolve_query_frame()`, `build_export_grain_tables()` and rename/delete propagation. |
 | `derived_table_service.py` | Derived Table engine: 7 modes (`summarize`, `distinct`, `filter_project`, `join`, `union`, `calendar`, read-only `sql`), 11 standard + 4 conditional aggregations (`count_if`, `pct_if`, `sum_if`, `avg_if`), 10 table-wide macros (`_expand_table_macros`), topological dependency sort and auto-refresh and `apply_derived_table()`. |
 | `semantic_model.py` | `MetricSpec` (including `folder`, `polarity` and `MetricFormat`) and `SemanticCatalog` portable JSON serialization. |
-| `metric_engine.py` | Safe recursive-descent **LyCalc · Measure** AST parser and DAG compiler (zero `eval()`): 27 `AGGREGATE_FUNCTIONS` aliases, `SCOPE_FUNCTIONS`, `TIME_INTEL_FUNCTIONS` (including `MOVING_AVG`, `MOVING_SUM`), `POST_AGG_FUNCTIONS` (including `IFERROR`), row-condition `IF(row_cond, agg_then[, agg_else])` rewriting, cycle detection and `LeafAggregate` deduplication. |
+| `metric_engine.py` | Safe recursive-descent **LyCalc · Measure** AST parser and DAG compiler (zero `eval()`): 27 `AGGREGATE_FUNCTIONS` aliases, `SCOPE_FUNCTIONS`, `TIME_INTEL_FUNCTIONS` (including `MOVING_AVG`, `MOVING_SUM`), `POST_AGG_FUNCTIONS` (14 entries; parser rewrites `IFERROR` -> `COALESCE`), row-condition `IF(row_cond, agg_then[, agg_else])` rewriting, cycle detection and `LeafAggregate` deduplication. |
 | `semantic_query_planner.py` | Multi-grain relationship-aware planner: groups `LeafAggregate`s by native grain, propagates slicers, joins pre-aggregated results (zero fan-out) and evaluates post-agg AST. |
 | `expression_engine.py` | Safe Polars AST compiler for **LyCalc · Row** Calculated Columns and Derived Table post-agg formulas: **69 whitelisted `ALLOWED_FORMULA_FUNCTIONS`** (including nested aggregates, rolling/window functions, `LAG`/`LEAD`, `RANK`/`DENSE_RANK`/`ROW_NUMBER`, `IFERROR`, `LEN`, 2-arg `IF`), `=`/`<>`/`&&`/`||`/infix `AND`/`OR`/`NOT`, quote-aware standalone `[Column Name]` and backtick rewriting in `formula_to_node()`, currency-safe `_to_numeric_expr()` and `RELATED()`. |
 | `polars_chart_service.py` & `polars_map_chart_service.py` | Builders for all 24 Visual Lab analysis types returning `ChartModel` JSON v1 (including Bubble, Lollipop, Pareto, Pace, Parliament/Waffle, `build_data_table_chart`, `fill_nan(None)` float hygiene, structured `has_other` dual-metric tail and Line Chart Top-N truncation disclosure), plus `apply_chart_model_display_options()`. All map/choropleth/GeoJSON/flow/route builders live in `polars_map_chart_service.py` (bottom helper import avoids circular imports). |
 | `analysis_service.py` & `kpi_service.py` | Visual Lab dispatch layer (`ANALYSIS_OPTIONS`, 21 modules / 24 chart types) and thread-safe KPI card / sparkline evaluation engine (`ContextVar` for `_CURRENT_UNIT`, `fill_nan(None)`). |
 | `filter_service.py` & `slicer_service.py` | Polars row-mask evaluation (`dtype.is_temporal()`, boolean coercion, null-safe `not_in`), 32-entry LRU `_DISTINCT_CACHE`, serialized slicer cache keys and bounded mask cache (`_MASK_CACHE_MAX_ENTRIES = 4`, `192 MiB`). |
 | `transform_service.py`, `pipeline_service.py`, `transformation_models.py` | Vectorized Polars cleaning/dtype ops (including Excel `Datetime` -> `time`/`timedelta64[ns]`), unified Preview/Apply `TransformationSpec` contract, `lytrize_recipe_v1` envelope (25 MB cap + legacy bare-list compat), `verify_steps_against_state()` and bounded checkpoints (`5` / `256 MiB`). |
-| `chart_display.py` & `export_service.py` | **36 curated `PALETTES`** (`backend/modules/charts.py`), `extract_tooltip_fields()`, clean display-name stripping, single-pass font embedding (`backend/assets/fonts/`) and HTML export orchestration. |
+| `modules/charts.py` & `export_service.py` | **36 curated `PALETTES`** (`backend/modules/charts.py`), `extract_tooltip_fields()`, clean display-name stripping, single-pass font embedding (`backend/assets/fonts/`) and HTML export orchestration. |
 | `session_service.py`, `session_bundle.py`, `session_refresh_service.py`, `blueprint_service.py` | Serialized `_snapshot_lock` + atomic `os.replace()` Parquet snapshots (cleaning up stale `.parquet.tmp`), `weakref`-backed `_LAST_SAVE`, atomic `os.fsync` zero-data Dashboard Blueprints and multi-table + topological derived-table refresh replay. |
 | `dataset_composer.py` & `desktop/widgets/combine_dialog.py` | Multi-source **Unify** engine (Local Files, Cloud Files and local/cloud Databases via `_DbTableFetchWorker` Parquet cache + redacted `db_sources` serialization): single-pass `df.group_by().len()` union counts, untruncated dimension lookups in preview joins, streaming `_coerce_df` and DuckDB out-of-core union. |
 | `board_history.py`, `media_asset_store.py`, `page_state.py` | Zero-allocation `BoardHistory` (`_estimate_bytes` ~386x faster at `0.21 ms`, `_copy_chart_model` ~18x faster, `_prune_media_pool()`), `MediaAssetStore` (128-entry / 128 MiB LRU serving `lytrize-asset://`) and per-page `PageState` (including `layout_mode`: `"tiling"` vs `"freeform"`). |
-| `cloud_connectors/` | `gdrive_provider.py`, `msgraph_provider.py` (`force_refresh=True` on 401 retry), `auth_store.py` (DPAPI with `.key.bak` fallback, `0o600`, safe fd lifecycle), `loopback_server.py`, `_credentials_fallback.py` (clean-checkout env fallback) and `sync_engine.py`. |
+| `cloud_connectors/` | `gdrive_provider.py`, `msgraph_provider.py` (`force_refresh=True` on 401 retry), `auth_store.py` (DPAPI with `.key.bak` fallback, `0o600`, safe fd lifecycle), `loopback_server.py`, `_credentials_fallback.py` (clean-checkout env fallback) and `sync_engine.py` (guarded optional-Qt import for `CloudAutoSyncController`; `backend/` remains 100% importable headless without `PySide6`, alongside optional Qt font helpers in `font_bundle.py`). |
 
 ### 2.3 Rendering, Persistence & Client JS (`backend/modules/` & `backend/assets/echarts/`)
 | File | Responsibility |
@@ -100,7 +100,7 @@ Lytrize strictly separates its native **PySide6 (Qt 6)** UI shell from a zero-Qt
 Board Canvas splits tiling cleanly between a deterministic Python layout solver and a responsive JS interactive manager:
 1. **Single-Source Geometry Solver (`canvas_geometry.py`):**
    - `tile_auto_layout(...)` computes normalized fractional `x`/`w` and pixel `y`/`h` coordinates using `TILE_GAP_PX = 8.0`, `TILE_GAP_FRAC = 0.008`, `PORTRAIT_REF_W = 790.0` (2-up chart rows) and `LANDSCAPE_REF_W = 1120.0` (3-up chart rows: `[3]`, `[3,1]`, `[3,2]`, `[3,3]`).
-   - `_pack_tiling_strip()` gives sparse KPIs and all 6 slicer widget types compact content-fit widths rather than stretching them across empty rows.
+   - `_pack_tiling_strip()` gives sparse KPIs and all 7 slicer widget types (`dropdown`, `list`, `pills`, `slider`, `date_range`, `search`, `top_n`) compact content-fit widths rather than stretching them across empty rows.
 2. **Live DOM Synchronization Across All 6 Patch Paths (`dashboard_page.py`):**
    - Whenever items are added, removed, duplicated or re-tiled (`_apply_tiling_layout`, `_sync_kpis_live`, `_sync_slicers_live_inner`, `_sync_stories_live`, `_try_reconcile_charts_live`, `_try_inject_charts`), `_push_live_geometry_map()` dispatches `window.__lytrizeApplyGeometryMap` so the live WebView DOM updates immediately without requiring a full HTML reload.
    - Toggling the page title card (`_on_toggle_page_show_title`) also triggers an automatic re-tile and pushes updated geometry.
@@ -110,7 +110,7 @@ Board Canvas splits tiling cleanly between a deterministic Python layout solver 
    - **Shared-Gutter & Row-Coupled Resizing:** Horizontal edge drags adjust adjacent tiles across their shared gutter; vertical edge drags keep sibling row heights coupled and shrink `#board` height cleanly when rows compact.
    - **Keyboard Control & Atomic Undo:** Arrow keys move tile focus; `Shift+Arrow` (or `Alt+Arrow`) swaps adjacent tiles. All multi-tile coordinate mutations commit as a single atomic `__batch__` payload to `_on_canvas_geometry`, so one `Ctrl+Z` reverts the whole rearrangement.
 4. **Reload Persistence (`report_canvas.py`):**
-   - `ReportCanvas.set_tiling(on)` caches the desired mode per page slot and replays `window.__lytrizeSetTilingMode` inside `_on_slot_load_finished` whenever a full HTML reload occurs (such as theme switch, title toggle or page swap), while `_on_preview_ready` keeps `_tiling` synchronized.
+   - `ReportCanvas.set_tiling(on)` caches the desired mode per page slot and replays `window.__lytrizeSetTilingMode` inside `_on_slot_load_finished` whenever a full HTML reload occurs (such as theme switch, title toggle or page swap), keeping `_tiling` synchronized across reloads.
 
 ### 3.2 Multi-Chart Time-Sliced rAF Painting & Zero-Allocation `BoardHistory`
 - **Viewport-First Time-Sliced `paint(result)` (`echarts_export.py`):** Instead of synchronously initializing 12+ ECharts canvases on one main-thread tick, `paint(result)` prioritizes charts within a `120 px` viewport buffer, paints `4+` charts per `12 ms` `requestAnimationFrame` budget and increments a monotonic `_lyPaintGen` counter so rapid slicer drags immediately cancel stale pending batches.
@@ -152,7 +152,7 @@ python -m desktop.app
 | `PageState` | `backend/services/page_state.py` | Per-page dashboard state including `layout_mode` (`"tiling"` default on new pages, copied on duplicate, `"freeform"` default on legacy `.lyt` sessions). |
 | `Relationship` | `backend/services/relationship_model.py` | Exact dataclass kwargs: `from_table`, `from_col`, `to_table`, `to_col`, `cardinality` (`"N:1"`, `"1:1"`, `"1:N"`, `"M:N"`), `active` (bool). *Do not pass `from_column` or `to_column`.* |
 | `ModelTable` (Derived) | `backend/services/relationship_model.py` | Carries `is_derived: bool = False` and `derivation_recipe: Optional[dict] = None` for session persistence, blueprints and topological refreshes. |
-| `MetricSpec` | `backend/services/semantic_model.py` | Carries `name`, `expression`, `folder`, `polarity` (`"higher_is_better"`, `"lower_is_better"`, `"neutral"`) and `MetricFormat`. |
+| `MetricSpec` | `backend/services/semantic_model.py` | Carries `name`, `expression`, `folder`, `polarity` (`"higher_better"`, `"lower_better"`, `"neutral"`) and `MetricFormat`. |
 | `TransformationSpec` | `backend/services/transformation_models.py` | Unified Preview/Apply contract executed through `transformation_runner.py`. |
 | `lytrize_recipe_v1` | `backend/services/pipeline_service.py` | Versioned JSON envelope for Applied Steps export/import (25 MB cap + legacy bare-list compat). |
 | SQLite Schema v2 | `backend/modules/database.py` | WAL mode, `PRAGMA foreign_keys=ON`, `CURRENT_SCHEMA_VERSION = 2` via `PRAGMA user_version` with downgrade guard. |
@@ -193,7 +193,7 @@ python -m desktop.app
 ### 8.2 Adding a New LyCalc Function or Derived-Table Macro
 - **LyCalc · Row Function (`expression_engine.py`):** Add to `ALLOWED_FORMULA_FUNCTIONS`, compile safely in `_compile_call()` using `_to_numeric_expr()`, register signature metadata for `SchemaCodeCompleter`, add unit tests and document in `FORMULA_AND_METRICS_GUIDE.md`.
 - **Derived-Table Macro (`derived_table_service.py`):** Add to `_TABLE_MACRO_RE` and expand into bare alphanumeric temp column names (e.g., `__ly_macro_0`) inside `_expand_table_macros()`.
-- **LyCalc · Measure Function (`metric_engine.py`):** Add to `AGGREGATE_FUNCTIONS` / `TIME_INTEL_FUNCTIONS` / `POST_AGG_FUNCTIONS`, add to `MetricsPanel._INSERT_FUNCTIONS`, wire into `semantic_query_planner.py` and mirror in `lytrize_live_filter.js`.
+- **LyCalc · Measure Function (`metric_engine.py`):** Add to `AGGREGATE_FUNCTIONS` / `TIME_INTEL_FUNCTIONS` / `POST_AGG_FUNCTIONS` (14 entries; `IFERROR` is rewritten to `COALESCE` at parse time), add to `MetricsPanel._INSERT_FUNCTIONS`, wire into `semantic_query_planner.py` and mirror in `lytrize_live_filter.js`.
 
 ### 8.3 Writing a Custom Database Connector Plugin
 See `docs/WRITING_DATABASE_PLUGINS.md`. Implement `SqlSource` in `plugins/` (or `$LYTRIZE_PLUGINS_DIR` with `LYTRIZE_ALLOW_CUSTOM_PLUGINS=1`), implement `list_tables()` so the GUI Table Explorer can browse schemas/tables, enforce read-only connections, use `build_safe_where(filters)`, redact credentials via `_redact()` and keep POSIX permissions owner-only.
@@ -203,7 +203,7 @@ Define min/default dimensions and tiling strip sizing in `canvas_geometry.py`, a
 
 ## 9. Verification, CI & Regression Testing
 
-Automated via `.github/workflows/ci.yml` (Python 3.11 + Node.js 18). Run locally after every change:
+Run locally via `uv run python -m unittest discover -s tests` (Python 3.11+ and Node.js 18+). Run locally after every change:
 
 ```bash
 # 1. Python bytecode compilation across the entire repository
@@ -217,7 +217,7 @@ node --check backend/assets/echarts/lytrize_map_3d.js
 node --check docs/website/assets/js/layout.js
 node --check docs/website/assets/js/site-config.js
 
-# 3. Full headless unittest suite (673 tests across 84 test modules in tests/)
+# 3. Full headless unittest suite (all test modules in tests/)
 python3 -m unittest discover -s tests -v
 
 # 4. Targeted contract & audit suites
@@ -235,7 +235,7 @@ All three installer pipelines bundle `connectorx` (via prebuilt binary wheels `-
 | Target | Command / Spec | Output Artifact |
 | :--- | :--- | :--- |
 | **Windows Installer (.exe)** | `build_exe.ps1 -MakeInstaller` (`Lytrize.spec` + `Lytrize.iss`) | `dist/Lytrize-Setup-2.0.0.exe` |
-| **Debian / Ubuntu (.deb)** | `bash build_deb.sh` (stages into `/opt/lytrize/venv`) | `build/lytrize_desktop_2.0.0_amd64.deb` |
+| **Debian / Ubuntu (.deb)** | `bash build_deb.sh` (stages into `/opt/lytrize/venv`) | `build/lytrize-desktop_2.0.0_amd64.deb` |
 | **Fedora / RHEL (.rpm)** | `bash build_rpm.sh` (`rpm_packaging/lytrize.spec`) | `build/lytrize_desktop-2.0.0-1.x86_64.rpm` |
 
 Always verify `tests/test_packaging_and_contracts.py` passes before cutting a release build.
@@ -245,7 +245,7 @@ Always verify `tests/test_packaging_and_contracts.py` passes before cutting a re
 | Symptom / Failure | Root Cause & Exact Fix |
 | :--- | :--- |
 | Visual Lab settings panel renders blank after adding a settings module | An import error in `analysis_settings/<name>.py` (e.g., importing `NONE_SENTINEL` from `.base` instead of `.statistical`) breaks `_REGISTRY`. Subclass `AnalysisSettingsBase` with `_pending`, `_mark_dirty(emit=True)`, `collect_values()` and `prefill()`. |
-| Tiling mode silently reverts to Freeform after a full HTML reload | `ReportCanvas._on_slot_load_finished` must replay `window.__lytrizeSetTilingMode(bool)` from its cached per-slot flag, and `_on_preview_ready` must sync `_tiling`. |
+| Tiling mode silently reverts to Freeform after a full HTML reload | `ReportCanvas._on_slot_load_finished` must replay `window.__lytrizeSetTilingMode(bool)` from its cached per-slot flag. |
 | Live-patched KPI/slicer/chart cards stay at stale coordinates in Tiling mode | Always call `_push_live_geometry_map()` after updating tile geometry in Python so `window.__lytrizeApplyGeometryMap` updates live DOM nodes immediately. |
 | `NameError: DataFrameTableModel` in dialogs | The preview model class is `DataFrameModel`, not `DataFrameTableModel`. |
 | `Relationship.__init__() got an unexpected keyword argument 'from_column'` | Use exact dataclass kwargs: `Relationship(from_table=..., from_col=..., to_table=..., to_col=..., cardinality="N:1", active=True)`. |

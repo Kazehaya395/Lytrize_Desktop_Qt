@@ -331,7 +331,7 @@ class MSGraphProvider(CloudProvider):
             if any(tok in joined for tok in ("aadsts65001", "aadsts90094", "consent_required", "admin approval")):
                 tenant = str((accounts[0].get("realm") if accounts else "") or "organizations")
                 consent_url = (
-                    f"https://login.microsoftonline.com/{tenant}/adminconsent"
+                    f"https://login.microsoftonline.com/{urllib.parse.quote(tenant, safe='')}/adminconsent"
                     f"?client_id={urllib.parse.quote(self._client_id, safe='')}"
                 )
                 raise CloudConsentRequiredError(

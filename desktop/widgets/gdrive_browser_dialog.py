@@ -256,6 +256,12 @@ class GDriveBrowserDialog(QDialog):
         if w is None:
             return
         try:
+            for sig_name in ("items_loaded", "failed", "picked", "cancelled", "progress_changed", "finished_ok"):
+                if hasattr(w, sig_name):
+                    try:
+                        getattr(w, sig_name).disconnect()
+                    except Exception:
+                        pass
             if cancel and hasattr(w, "request_cancel"):
                 w.request_cancel()
             if w.isRunning():
@@ -284,10 +290,12 @@ class GDriveBrowserDialog(QDialog):
     def _load_folder(self, folder_id: Optional[str]) -> None:
         """Load folder."""
         self._finish_worker("_list_worker", cancel=False)
+        gen = int(getattr(self, "_list_gen", 0)) + 1
+        self._list_gen = gen
         self._set_loading(True, "Loading authorized Google Drive files…")
         w = _GDriveListWorker(self._provider, folder_id=folder_id)
-        w.items_loaded.connect(self._on_items_loaded)
-        w.failed.connect(self._on_list_failed)
+        w.items_loaded.connect(lambda items, g=gen: self._on_items_loaded(items) if g == getattr(self, "_list_gen", -1) else None)
+        w.failed.connect(lambda msg, g=gen: self._on_list_failed(msg) if g == getattr(self, "_list_gen", -1) else None)
         self._list_worker = w
         w.start()
 
@@ -465,6 +473,14 @@ class GDriveBrowserDialog(QDialog):
             retire_worker(_w)
         if hasattr(self, "_retiring_workers"):
             self._retiring_workers.clear()
+
+    def accept(self) -> None:
+        """Cleanly finish workers and hand off retiring threads before accepting."""
+        self._finish_worker("_dl_worker", cancel=False)
+        self._finish_worker("_pick_worker", cancel=False)
+        self._finish_worker("_list_worker", cancel=False)
+        self._wait_retiring_workers()
+        super().accept()
 
     def reject(self) -> None:
         """Cancel and close the dialog."""

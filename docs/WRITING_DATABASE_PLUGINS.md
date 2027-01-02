@@ -18,7 +18,7 @@ One connector = one `.py` file. Drop it into a plugin directory, restart Lytrize
 - Only top-level `*.py` files are scanned; subdirectories and files starting with `_` (such as `__init__.py`) are ignored.
 - Each file defines **exactly one** module-level `CONNECTOR` attribute of type `services.connector_plugins.ConnectorSpec`.
 - Re-registering an existing `kind` (for example, `kind="postgres"` or `kind="duckdb"`) cleanly overrides the bundled connector.
-- **POSIX permission checks:** On Linux, Lytrize refuses to load plugin files or directories that are world-writable (`0o002`) or owned by another non-root user.
+- **POSIX permission checks:** On Linux, Lytrize refuses to load external plugin files or directories that are symlinks, group-writable (`0o020` / `S_IWGRP`), world-writable (`0o002` / `S_IWOTH`) or owned by another non-root user (override via `LYTRIZE_ALLOW_WORLD_WRITABLE_PLUGINS=1` when intentionally testing on shared mounts; bundled plugins on NTFS/exFAT `0o777` mounts log a warning and still load).
 
 ---
 
@@ -137,14 +137,17 @@ class DuckDBSource(SqlSource):
         return True
 
     def aggregate_frame(self, group_col: str, agg: str,
-                        metric_col: str = "", where: Optional[str] = None):
+                        metric_col: str = "", where: Optional[str] = None,
+                        filters: Optional[list[tuple[str, str, Any]]] = None):
         import duckdb
 
         db_path = self._resolve_path()
-        sql = self.aggregate_query(group_col, agg, metric_col=metric_col, where=where)
+        sql = self.aggregate_query(
+            group_col, agg, metric_col=metric_col, where=where, filters=filters
+        )
         con = duckdb.connect(str(db_path), read_only=True)
         try:
-            return con.execute(sql).pl()
+            return con.sql(sql).pl()
         finally:
             con.close()
 
@@ -217,12 +220,12 @@ CONNECTOR = ConnectorSpec(
 python3 -m py_compile ~/.lytrize/plugins/myengine.py
 
 # Headless plugin discovery, validation, redaction and Table Explorer tests
-python3 -m unittest tests/test_r155_database_explorer_and_postgres.py -v
+python3 -m unittest tests/test_database_table_explorer_r155.py -v
 ```
 
 ---
 
-## 8. Future Cloud Warehouse Hooks (Dormant in v2.0.0)
+## 8. Future Cloud Warehouse Hooks (Active in v2.0.0 via isolated `addon_manager.py` driver add-ons (`databricks`, `snowflake`, `bigquery`))
 
 `ConnectorSpec`, `SqlSource` and `semantic_query_planner.py` include backward-compatible extension points so future versions can add cloud data warehouse connectors (Snowflake, BigQuery, Redshift, ClickHouse, Trino) as drop-in plugins without refactoring core code:
 

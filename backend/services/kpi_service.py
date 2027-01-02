@@ -142,6 +142,9 @@ def _shorten(f: float, unit: str) -> str:
       - too LARGE a unit (73,937,969 in "B" -> "0.07B", or a loss rendering as
         "-0.00B") is demoted, since a rounded "0.00" is not a number any more.
     """
+    import math as _math
+    if f is None or not _math.isfinite(f):
+        return ""
     want = str(unit or "auto").strip().upper()
     if want == "AUTO" or not want:
         return ""
@@ -171,8 +174,20 @@ def _shorten(f: float, unit: str) -> str:
     # 2 decimals below 100 (73.94M), 1 below 1000 (734.0M), none above -- enough
     # to keep the leading digits, never a wall of decimals.
     if a >= 1000:
+        if round(abs(scaled), 0) >= 10000.0 and want != "T":
+            idx_u = order.index(want)
+            want, scale = _UNIT_STEPS[idx_u - 1]
+            scaled = f / scale
+            return f"{scaled:,.2f}{want}"
         return f"{scaled:,.0f}{want}"
     if a >= 100:
+        if round(abs(scaled), 1) >= 1000.0 and want != "T":
+            idx_u = order.index(want)
+            want, scale = _UNIT_STEPS[idx_u - 1]
+            scaled = f / scale
+            return f"{scaled:,.2f}{want}"
+        return f"{scaled:,.1f}{want}"
+    if round(abs(scaled), 2) >= 100.0:
         return f"{scaled:,.1f}{want}"
     return f"{scaled:,.2f}{want}"
 
@@ -227,6 +242,8 @@ def fmt_pct(p) -> str:
         return "--"
     if math.isnan(f) or math.isinf(f):
         return "--"
+    if abs(f) < 0.05:
+        f = 0.0
     return f"{'+' if f >= 0 else ''}{f:.1f}"
 
 
@@ -446,10 +463,14 @@ def _kpi_count(df: pl.DataFrame) -> Any:
 
 
 def _kpi_count_nonnull(df: pl.DataFrame, col: str) -> Any:
-    # 2b: .count() counts non-null values directly; .drop_nulls().len()
-    # materialises a filtered copy of the column first.
-    """Perform kpi count nonnull."""
-    return df.select(pl.col(col).count()).item()
+    """DC-02: Count non-missing values (excluding None, float NaN and empty string '')."""
+    dt = df[col].dtype
+    expr = pl.col(col).is_not_null()
+    if dt.is_float():
+        expr = expr & ~pl.col(col).is_nan()
+    elif dt in (pl.String, pl.Utf8, pl.Categorical) or isinstance(dt, pl.Enum):
+        expr = expr & (pl.col(col).cast(pl.String, strict=False) != "")
+    return df.select(expr.sum()).item() or 0
 
 
 def _kpi_min(df: pl.DataFrame, col: str) -> Any:
@@ -468,16 +489,25 @@ def _kpi_std(df: pl.DataFrame, col: str) -> Any:
 
 
 def _kpi_nunique(df: pl.DataFrame, col: str) -> Any:
-    """Perform kpi nunique."""
+    """DC-02: Count distinct non-missing values (excluding None, NaN and '')."""
+    dt = df[col].dtype
     expr = pl.col(col)
-    if df[col].dtype.is_float():
+    if dt.is_float():
         expr = expr.fill_nan(None)
+    elif dt in (pl.String, pl.Utf8, pl.Categorical) or isinstance(dt, pl.Enum):
+        expr = pl.when(expr.cast(pl.String, strict=False) == "").then(None).otherwise(expr)
     return df.select(expr.drop_nulls().n_unique()).item()
 
 
 def _kpi_missing(df: pl.DataFrame, col: str) -> Any:
-    """Perform kpi missing."""
-    return df.select(pl.col(col).null_count()).item()
+    """DC-02: Count missing values (None, float NaN and empty string '')."""
+    dt = df[col].dtype
+    expr = pl.col(col).is_null()
+    if dt.is_float():
+        expr = expr | pl.col(col).is_nan()
+    elif dt in (pl.String, pl.Utf8, pl.Categorical) or isinstance(dt, pl.Enum):
+        expr = expr | (pl.col(col).cast(pl.String, strict=False) == "")
+    return df.select(expr.sum()).item() or 0
 
 
 def _kpi_date_range(df: pl.DataFrame, col: str) -> Any:
@@ -555,6 +585,7 @@ def _kpi_extreme_cat(df: pl.DataFrame, group_col: str, metric_col: str,
     if result.height == 0:
         return "--"
     category, total = result.row(0)
+    _LAST_WINNING_CATEGORY.set(str(category) if category is not None else None)
     return f"{category}: {fmt_num(total)}"
 
 
@@ -618,28 +649,36 @@ def _kpi_period_change(df: pl.DataFrame, filter_col: str, col: str, *,
         return None
 
 
-def _detect_column_dayfirst(frame: Any, column: str, sample_size: int = 200) -> bool:
-    """Infer column-level DD/MM vs MM/DD slash order so day<=12 rows are never swapped."""
+def _detect_column_dayfirst(frame: Any, column: str, sample_size: int = 600, dayfirst: Optional[bool] = None) -> bool:
+    """DC-21: Infer column-level DD/MM vs MM/DD slash order using a strided full-column sample."""
+    if dayfirst is not None:
+        return bool(dayfirst)
     if frame is None or not column:
         return False
     try:
         if isinstance(frame, pl.LazyFrame):
-            s = frame.select(pl.col(column)).drop_nulls().head(sample_size).collect().to_series()
+            col_df = frame.select(pl.col(column)).drop_nulls().head(sample_size).collect()
+            s = col_df.to_series()
         else:
-            s = frame[column].drop_nulls().head(sample_size)
+            s = frame[column].drop_nulls()
+            if len(s) > sample_size:
+                step = max(1, len(s) // sample_size)
+                s = s.gather_every(step).head(sample_size)
         vals = [str(v).strip() for v in s.to_list() if v is not None]
     except Exception:
         return False
+    dmy_votes = 0
+    mdy_votes = 0
     for raw in vals:
         m = re.match(r"^(\d{1,2})/(\d{1,2})/(\d{2,4})(?:[\sT].*)?$", raw)
         if not m:
             continue
         first, second = int(m.group(1)), int(m.group(2))
         if first > 12 and 1 <= second <= 12:
-            return True
-        if second > 12 and 1 <= first <= 12:
-            return False
-    return False
+            dmy_votes += 1
+        elif second > 12 and 1 <= first <= 12:
+            mdy_votes += 1
+    return dmy_votes > mdy_votes
 
 
 def _date_expr(df: pl.DataFrame, column: str) -> pl.Expr:
@@ -851,10 +890,15 @@ def _attach_trend(result: dict, data, kpi_type: str, kwargs: dict) -> dict:
     # Scope the trend series to the KPI's actual semantics so two different
     # KPIs on the same metric column never render identical misleading curves.
     if key in {"top_cat", "bottom_cat"}:
-        val_text = str(result.get("value") or "")
-        if not group_col or group_col not in schema or ": " not in val_text or val_text == "--":
+        # DC-23: Prefer raw winning category key (safe when category names contain ': ')
+        winning_cat = result.get("_winning_category")
+        if winning_cat is None:
+            val_text = str(result.get("value") or "")
+            if not group_col or group_col not in schema or ": " not in val_text or val_text == "--":
+                return result
+            winning_cat = val_text.rsplit(": ", 1)[0]
+        if not group_col or group_col not in schema or winning_cat in (None, "--"):
             return result
-        winning_cat = val_text.split(": ", 1)[0]
         scoped = scoped.filter(pl.col(group_col).cast(pl.Utf8) == str(winning_cat))
 
     bucket_col = pl.col("__trend_date").dt.truncate(interval).alias("__period")
@@ -947,8 +991,12 @@ def _attach_trend(result: dict, data, kpi_type: str, kwargs: dict) -> dict:
                 except Exception:
                     log.debug("Semantic trend failed for %r", _expr_text, exc_info=True)
                     return result
-            from services.polars_engine import compile_numeric_formula
-            agg_expr = compile_numeric_formula(scoped, str(kwargs.get("formula") or "")).sum().alias("__value")
+            if key == "metric":
+                if not trend:
+                    return result
+            else:
+                from services.polars_engine import compile_numeric_formula
+                agg_expr = compile_numeric_formula(scoped, str(kwargs.get("formula") or "")).sum().alias("__value")
         elif key == "mean":
             agg_expr = metric_expr.mean().alias("__value")
         elif key == "median":
@@ -1122,19 +1170,26 @@ def calc_kpi(df, kpi_type: str, **kwargs) -> dict:
     }
 
     _unit_tok = _CURRENT_UNIT.set(str(kwargs.get("unit") or "auto"))
+    _win_tok = _LAST_WINNING_CATEGORY.set(None)
+    _win_cat: Optional[str] = None
     try:
         value, out_label, prefix, suffix, change_pct = _evaluate(
             df, key, col, group_col, metric_col, filter_col, filter_val,
             label, formula, baseline_period)
+        if key in ("top_cat", "bottom_cat"):
+            _win_cat = _LAST_WINNING_CATEGORY.get()
     except Exception as exc:              # noqa: BLE001 - a KPI never breaks the page
         log.debug("KPI %r failed", kpi_type, exc_info=True)
         value = "Err: %s" % (str(exc)[:60] or exc.__class__.__name__)
     finally:
         _CURRENT_UNIT.reset(_unit_tok)
+        _LAST_WINNING_CATEGORY.reset(_win_tok)
 
     result = {"icon": spec["icon"], "label": out_label, "value": value,
             "prefix": prefix, "suffix": suffix, "change_pct": change_pct,
             "_recipe": recipe}
+    if key in ("top_cat", "bottom_cat") and _win_cat is not None:
+        result["_winning_category"] = _win_cat
     try:
         return _attach_trend(result, df, kpi_type, kwargs)
     except Exception:
@@ -1242,6 +1297,7 @@ def _calc_semantic_kpi(df, kpi_type: str, spec: dict, kwargs: dict) -> dict:
 
 
 _CURRENT_UNIT: ContextVar[str] = ContextVar("kpi_current_unit", default="auto")
+_LAST_WINNING_CATEGORY: ContextVar[Optional[str]] = ContextVar("kpi_last_winning_cat", default=None)
 
 
 def _evaluate(df: pl.DataFrame, key: str, col, group_col, metric_col,
@@ -1263,18 +1319,15 @@ def _evaluate(df: pl.DataFrame, key: str, col, group_col, metric_col,
         return fmt_num(df.height), label or "Total Records", "", "", None
     if key == "count_nonnull":
         name = _require(col)
-        n = df.select(pl.col(name).count()).item()
+        n = _kpi_count_nonnull(df, name)
         return fmt_num(n), label or f"Count {name}", "", "", None
     if key == "nunique":
         name = _require(col)
-        n = df.select(pl.col(name).drop_nulls().n_unique()).item()
+        n = _kpi_nunique(df, name)
         return fmt_num(n), label or f"Unique {name}", "", "", None
     if key == "missing":
         name = _require(col)
-        expr = pl.col(name).is_null()
-        if df[name].dtype.is_float():
-            expr = expr | pl.col(name).is_nan()
-        n = df.select(expr.sum()).item() or 0
+        n = _kpi_missing(df, name)
         pct = n / max(1, df.height) * 100
         return (fmt_num(n), label or f"Missing {name}",
                 "", f" ({pct:.1f}%)", None)
@@ -1399,9 +1452,14 @@ def _kpi_month_pair(df: pl.DataFrame, filter_col, col, baseline_period):
             return None, None
 
         def _sum(y, m):
-            return frame.filter((pl.col("__date").dt.year() == y)
-                                & (pl.col("__date").dt.month() == m)) \
-                .select(_numeric_expr(col, frame).sum()).item()
+            sub = frame.filter((pl.col("__date").dt.year() == y)
+                               & (pl.col("__date").dt.month() == m))
+            if sub.height == 0:
+                return None
+            num_e = _numeric_expr(col, sub)
+            if not (sub.select(num_e.count()).item() or 0):
+                return None
+            return sub.select(num_e.sum()).item()
 
         return _sum(year, month), _sum(next_year, next_month)
     except Exception as exc:

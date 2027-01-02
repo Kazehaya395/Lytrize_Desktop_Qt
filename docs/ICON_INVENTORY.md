@@ -1,6 +1,6 @@
 # Lytrize UI Icon Inventory
 
-Lytrize uses a bundled **PNG icon pack** (**82 PNG files on disk**, **83 registered logical keys** across **80 unique PNG paths** in `icon_registry.py`) stored under `backend/assets/Icons/` and loaded through `desktop/widgets/icon_registry.py`.
+Lytrize uses a bundled **PNG icon pack** (**84 PNG files on disk**, **85 registered logical keys** across **82 unique PNG paths** in `icon_registry.py`) stored under `backend/assets/Icons/` and loaded through `desktop/widgets/icon_registry.py`.
 
 `icon_registry.py` automatically trims excess outer transparent padding around each high-resolution PNG (preserving a centered square aspect ratio with a ~2% visual margin), scales smoothly for HiDPI displays (`devicePixelRatio = 2.0`) and caches `QIcon` / `QPixmap` instances in memory.
 
@@ -17,7 +17,7 @@ Lytrize uses a bundled **PNG icon pack** (**82 PNG files on disk**, **83 registe
 
 ---
 
-## Complete Icon Inventory (83 Registered Keys)
+## Complete Icon Inventory (85 Registered Keys)
 
 ### 1. Sidebar, Main Workspaces & Global Actions (`Lytrize main pages left bar/`, 8 keys)
 | Logical Key | File Path (under `backend/assets/Icons/`) | Used For |
@@ -116,7 +116,7 @@ Lytrize uses a bundled **PNG icon pack** (**82 PNG files on disk**, **83 registe
 | `canvas.story_visual_cards` | `Board Canvas/Story Visual Cards.png` | Story Visual Cards |
 | `canvas.quick_themes` | `Board Canvas/Quick Themes.png` | Quick Themes |
 | `canvas.canvas_colours` | `Board Canvas/Canvas Colours.png` | Canvas Colours |
-| `canvas.background_image` | `Board Canvas/Background Image.png` | Background Image |
+| `canvas.background_image` | `Board Canvas/Background Image.png` | Canvas Image |
 | `canvas.card_backgrounds` | `Board Canvas/Card Backgrounds.png` | Card Backgrounds |
 | `canvas.tidy_layout` | `Board Canvas/Tidy Layout.png` | Tidy / Auto-Align Layout |
 | `canvas.preview` | `Board Canvas/Preview.png` | Live Canvas Preview |
@@ -129,3 +129,10 @@ Lytrize uses a bundled **PNG icon pack** (**82 PNG files on disk**, **83 registe
 | :--- | :--- | :--- |
 | `vault.session_packages` | `Vault & Sync/Session Packages.png` | Session Packages (`.lybackup`) |
 | `vault.data_location` | `Vault & Sync/Data Location.png` | Local Database Location |
+
+## Additional Registered Icons
+
+| Key | Usage |
+|---|---|
+| `analysis.pace_chart` | Registered SVG icon in `desktop/widgets/icon_registry.py` |
+| `analysis.waffle_chart` | Registered SVG icon in `desktop/widgets/icon_registry.py` |

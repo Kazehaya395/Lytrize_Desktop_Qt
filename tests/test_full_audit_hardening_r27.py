@@ -2165,9 +2165,9 @@ class TestCorrectnessAndHygieneR54(unittest.TestCase):
         self.assertIn("lit_dt = pl.Float64", src)
         self.assertIn("ldt is not None", src)
         self.assertIn("and rdt is not None", src)
-        # C-H3: currency number extractor handles ISO codes like EUR without stray 'e'/'E' corruption
+        # C-H3 / DC-05: currency number extractor handles ISO codes like EUR and validates full numeric strings
         self.assertIn("_CURRENCY_NUMBER_EXTRACT_RE", src)
-        self.assertIn("str.extract(_CURRENCY_NUMBER_EXTRACT_RE, 1)", src)
+        self.assertIn("is_valid_num", src)
         # C-H2 & C-M4: ordered windows sort via arg_sort/gather before cum_sum/shift and restore order; pct_change uses abs()
         self.assertIn("perm = pl.col(order_col).arg_sort(descending=desc)", src)
         self.assertIn(".gather(perm.arg_sort())", src)

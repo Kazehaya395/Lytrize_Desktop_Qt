@@ -1401,7 +1401,13 @@ class RelationshipModel:
                 else:
                     def _norm_str_key(c: str, fam: str):
                         if fam == "numeric":
-                            return pl.col(c).cast(pl.String).str.strip_chars().str.replace(r"\.0+$", "")
+                            num_c = pl.col(c)
+                            as_int_str = (
+                                pl.when(num_c.is_finite() & (num_c == num_c.floor()) & (num_c.abs() <= 9e18))
+                                .then(num_c.cast(pl.Int64, strict=False).cast(pl.String))
+                                .otherwise(num_c.cast(pl.String).str.strip_chars().str.replace(r"\.0+$", ""))
+                            )
+                            return as_int_str.str.replace(r"^-0$", "0")
                         return pl.col(c).cast(pl.String).str.strip_chars()
                     l_expr = _norm_str_key(left_col, lfam)
                     r_expr = _norm_str_key(right_col, rfam)
@@ -1424,9 +1430,19 @@ class RelationshipModel:
                         l_expr = pl.col(left_col).cast(pl.Datetime("us"))
                         r_expr = pl.col(right_col).cast(pl.Datetime("us"))
                 elif lfam == "numeric":
-                    # Precision-safe normalized string key avoids Float64 rounding on Int64 > 2^53
-                    l_expr = pl.col(left_col).cast(pl.String).str.strip_chars().str.replace(r"\.0+$", "")
-                    r_expr = pl.col(right_col).cast(pl.String).str.strip_chars().str.replace(r"\.0+$", "")
+                    # Precision-safe normalized string key avoids Float64 rounding on Int64 > 2^53, -0.0 and >=1e16 sci-notation
+                    def _norm_num_key(c: str, dt: Any):
+                        if dt in (pl.Float32, pl.Float64):
+                            nc = pl.col(c)
+                            return (
+                                pl.when(nc.is_finite() & (nc == nc.floor()) & (nc.abs() <= 9e18))
+                                .then(nc.cast(pl.Int64, strict=False).cast(pl.String))
+                                .otherwise(nc.cast(pl.String).str.strip_chars().str.replace(r"\.0+$", ""))
+                                .str.replace(r"^-0$", "0")
+                            )
+                        return pl.col(c).cast(pl.String).str.strip_chars().str.replace(r"\.0+$", "").str.replace(r"^-0$", "0")
+                    l_expr = _norm_num_key(left_col, left_dtype)
+                    r_expr = _norm_num_key(right_col, right_dtype)
 
             if l_expr is not None and r_expr is not None:
                 return (
@@ -1595,8 +1611,27 @@ class RelationshipModel:
                                         _low_c in ("id", "year", "month", "day", "quarter", "zip", "zipcode", "postal", "postal_code", "code", "tier", "rank", "index", "key")
                                         or _low_c.endswith(("_id", "_code", "_key", "_zip", "_postal", "_year", "_num", "_number", "_tier", "_rank", "_idx"))
                                     )
+                                    _is_non_additive = (
+                                        _low_c in ("price", "unit_price", "rate", "ratio", "pct", "percent", "percentage", "margin", "discount", "tax_rate", "avg", "mean", "score", "rating", "age", "temperature", "lat", "lon", "latitude", "longitude")
+                                        or _low_c.endswith(("_price", "_rate", "_ratio", "_pct", "_percent", "_avg", "_mean", "_margin", "_discount", "_score", "_rating"))
+                                    )
+                                    # DC-01: Check if base_table also has duplicate join keys (M:N fan-out risk).
+                                    _base_non_unique = False
+                                    try:
+                                        _base_df = self.get_frame(base_table)
+                                        if _base_df is not None and src_key in _base_df.columns and _base_df.height > 0:
+                                            _base_non_unique = int(_base_df[src_key].n_unique()) < _base_df.height
+                                    except Exception:
+                                        _base_non_unique = False
                                     if _is_id_attr:
                                         agg_exprs.append(pl.col(c).drop_nulls().first().alias(c))
+                                    elif _is_non_additive or _base_non_unique:
+                                        # DC-01: Never silently sum() non-additive columns or fan out summed values across M:N duplicate keys.
+                                        if _base_non_unique:
+                                            self.last_dedup_warnings.append(
+                                                f"M:N join detected between '{base_table}' and '{dst_tbl}' on '{dst_key}'; using mean() for '{c}' to avoid double-counting fan-out"
+                                            )
+                                        agg_exprs.append(pl.col(c).mean().alias(c))
                                     elif (base_meta is not None and base_meta.role == "dim") or (dst_meta is not None and dst_meta.role == "fact"):
                                         agg_exprs.append(pl.col(c).sum().alias(c))
                                     else:

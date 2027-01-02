@@ -128,8 +128,11 @@ class CloudAutoSyncController(QObject):
     auth_required = Signal(str)            # Pause & inform user to reconnect
 
     def __init__(self, parent=None) -> None:
-        """Initialize the instance and its state."""
-        super().__init__(parent)
+        """Initialize the instance and its state (headless-safe when PySide6 is absent)."""
+        if _HAS_QT:
+            super().__init__(parent)
+        else:
+            super().__init__()
         self._cloud_ref: Any = None
         self._row_count: int = 0
         self._interval_sec: int = 0        # 0 = Off
@@ -137,9 +140,10 @@ class CloudAutoSyncController(QObject):
         self._consecutive_failures: int = 0
         self._probe_worker: Optional[_MetadataProbeWorker] = None
 
-        self._timer = QTimer(self)
-        self._timer.setSingleShot(True)
-        self._timer.timeout.connect(self._on_tick)
+        self._timer = QTimer(self) if (_HAS_QT and QTimer is not None) else None
+        if self._timer is not None:
+            self._timer.setSingleShot(True)
+            self._timer.timeout.connect(self._on_tick)
 
     @property
     def interval_seconds(self) -> int:
@@ -190,11 +194,18 @@ class CloudAutoSyncController(QObject):
 
     def _cleanup_probe(self) -> None:
         """Perform cleanup probe."""
+        self._probe_gen = int(getattr(self, "_probe_gen", 0)) + 1
         w = self._probe_worker
         self._probe_worker = None
         if w is None:
             return
         try:
+            for sig_name in ("unchanged", "changed", "rate_limited", "offline", "auth_error", "failed"):
+                if hasattr(w, sig_name):
+                    try:
+                        getattr(w, sig_name).disconnect()
+                    except Exception:
+                        pass
             if hasattr(w, "request_cancel"):
                 w.request_cancel()
             if w.isRunning():
@@ -240,18 +251,22 @@ class CloudAutoSyncController(QObject):
             self._schedule_next(self._interval_sec)
             return
 
+        gen = int(getattr(self, "_probe_gen", 0)) + 1
+        self._probe_gen = gen
         w = _MetadataProbeWorker(self._cloud_ref)
-        w.unchanged.connect(self._on_probe_unchanged)
-        w.changed.connect(self._on_probe_changed)
-        w.rate_limited.connect(self._on_probe_rate_limited)
-        w.offline.connect(self._on_probe_offline)
-        w.auth_error.connect(self._on_probe_auth_error)
-        w.failed.connect(self._on_probe_failed)
+        w.unchanged.connect(lambda ref, g=gen: self._on_probe_unchanged(ref) if g == getattr(self, "_probe_gen", -1) and self._cloud_ref is not None else None)
+        w.changed.connect(lambda ref, probe, g=gen: self._on_probe_changed(ref, probe) if g == getattr(self, "_probe_gen", -1) and self._cloud_ref is not None else None)
+        w.rate_limited.connect(lambda ra, msg, g=gen: self._on_probe_rate_limited(ra, msg) if g == getattr(self, "_probe_gen", -1) and self._cloud_ref is not None else None)
+        w.offline.connect(lambda msg, g=gen: self._on_probe_offline(msg) if g == getattr(self, "_probe_gen", -1) and self._cloud_ref is not None else None)
+        w.auth_error.connect(lambda msg, g=gen: self._on_probe_auth_error(msg) if g == getattr(self, "_probe_gen", -1) and self._cloud_ref is not None else None)
+        w.failed.connect(lambda msg, g=gen: self._on_probe_failed(msg) if g == getattr(self, "_probe_gen", -1) and self._cloud_ref is not None else None)
         self._probe_worker = w
         w.start()
 
     def _on_probe_unchanged(self, _ref) -> None:
         """Handle the probe unchanged event."""
+        if self._cloud_ref is None:
+            return
         from datetime import datetime
 
         self._cleanup_probe()
@@ -261,6 +276,8 @@ class CloudAutoSyncController(QObject):
 
     def _on_probe_changed(self, ref, probe) -> None:
         """Handle the probe changed event."""
+        if self._cloud_ref is None:
+            return
         self._cleanup_probe()
         self._consecutive_failures = 0
         size_bytes = int(getattr(probe, "size_bytes", 0) or getattr(ref, "size_bytes", 0) or 0)
@@ -276,6 +293,8 @@ class CloudAutoSyncController(QObject):
 
     def _on_probe_rate_limited(self, retry_after: float, _msg: str) -> None:
         """Handle the probe rate limited event."""
+        if self._cloud_ref is None:
+            return
         self._cleanup_probe()
         self._consecutive_failures += 1
         delay = compute_backoff_seconds(
@@ -286,6 +305,8 @@ class CloudAutoSyncController(QObject):
 
     def _on_probe_offline(self, _msg: str) -> None:
         """Handle the probe offline event."""
+        if self._cloud_ref is None:
+            return
         self._cleanup_probe()
         self._consecutive_failures += 1
         delay = compute_backoff_seconds(self._interval_sec, self._consecutive_failures)
@@ -294,6 +315,8 @@ class CloudAutoSyncController(QObject):
 
     def _on_probe_auth_error(self, msg: str) -> None:
         """Handle the probe auth error event."""
+        if self._cloud_ref is None:
+            return
         self._cleanup_probe()
         self._timer.stop()
         self._interval_sec = 0

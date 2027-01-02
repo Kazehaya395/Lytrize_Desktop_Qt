@@ -1712,7 +1712,17 @@ class MetricsPanel(QWidget):
                     sig.disconnect()
                 except Exception:
                     pass
-        if w.isRunning():
+        try:
+            import shiboken6 as _shb
+            if not _shb.isValid(w):
+                return
+        except Exception:
+            pass
+        try:
+            running = w.isRunning()
+        except RuntimeError:
+            return
+        if running:
             retire_worker(w)
         else:
             try:

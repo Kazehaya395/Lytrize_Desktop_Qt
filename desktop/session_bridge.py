@@ -638,8 +638,24 @@ class SessionBridge(QObject):
             return df
         try:
             import polars as _pl
+            def _collect_safe(lf):
+                # QT-10: Warn if an uncollected LazyFrame reaches the Qt UI thread
+                # and prefer streaming collection to avoid UI-thread memory spikes.
+                try:
+                    from PySide6.QtCore import QThread
+                    from PySide6.QtWidgets import QApplication
+                    _app = QApplication.instance()
+                    if _app is not None and QThread.currentThread() == _app.thread():
+                        log.warning("set_df: uncollected LazyFrame passed on Qt UI thread; callers should materialize in a worker")
+                except Exception:
+                    pass
+                try:
+                    return lf.collect(engine="streaming")
+                except Exception:
+                    return lf.collect()
+
             if isinstance(df, _pl.LazyFrame):
-                return df.collect()
+                return _collect_safe(df)
             # A PolarsDataset wrapper is not a frame; unwrap it first. Its
             # `.frame` is normally a LazyFrame (collect() it), but it may
             # already be eager -- requiring collect() sent that case on to
@@ -649,9 +665,9 @@ class SessionBridge(QObject):
             if isinstance(inner, _pl.DataFrame):
                 return inner
             if inner is not None and hasattr(inner, "collect"):
-                return inner.collect()
+                return _collect_safe(inner)
             if hasattr(df, "collect"):
-                return df.collect()
+                return _collect_safe(df)
             return _pl.from_pandas(df, include_index=False)
         except Exception as exc:
             log.warning("set_df: could not coerce %s to Polars: %s",

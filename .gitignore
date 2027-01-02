@@ -41,8 +41,8 @@ htmlcov/
 log-journal/
 CHANGELOG.md
 docs/website/
-extra(Do Not read⁄touch this folder)/
 docs/experimental_lyra/
+extra(Do Not read⁄touch this folder)/
 
 # IDEs, editors & OS temporary files
 .vscode/

@@ -73,6 +73,7 @@ def _to_datetime(value: Any):
 WIDGET_KINDS = {
     "list":     "in",        # checkbox list
     "dropdown": "in",        # single/multi select combo
+    "pills":    "in",        # horizontal toggle pill buttons
     "slider":   "range",     # continuous, numeric/date
     # A temporal column gets BOTH controls, and they are different tools:
     # `slider` is a draggable two-handle range over epochs (fast, coarse),
@@ -88,8 +89,8 @@ WIDGET_KINDS = {
 # bounds and a checkbox list over a continuous measure is unusable, so the
 # dialog offers only the workable ones instead of letting the user build a
 # slicer that cannot function.
-_WIDGETS_FOR_DIMENSION = ("list", "dropdown", "search")
-_WIDGETS_FOR_MEASURE = ("list", "dropdown", "slider", "search", "top_n")
+_WIDGETS_FOR_DIMENSION = ("list", "dropdown", "pills", "search")
+_WIDGETS_FOR_MEASURE = ("list", "dropdown", "pills", "slider", "search", "top_n")
 
 
 def new_uid() -> str:
@@ -308,6 +309,14 @@ def make_slicer(column: str, *, widget_kind: str = "list",
         spec["n"] = int(n or 10)
         spec["least"] = bool(least)
 
+    _lbl_raw = "" if label is None else str(label)
+    if _lbl_raw == "":
+        _lbl_final = str(column)
+    elif _lbl_raw.strip() == "":
+        _lbl_final = " "
+    else:
+        _lbl_final = _lbl_raw.strip()
+
     return {
         "uid":    new_uid(),
         "column": column,
@@ -316,7 +325,7 @@ def make_slicer(column: str, *, widget_kind: str = "list",
         "scope":  scope,
         "target": target_str,
         "targets": clean_targets,
-        "label":  label or str(column),
+        "label":  _lbl_final,
         "affect_kpis": bool(affect_kpis),
         "spec":   spec,
     }
@@ -546,9 +555,9 @@ def apply_selection(slicer: dict, role: str, raw: Any) -> dict:
     role = str(role or "").strip().lower()
 
     if role == "values" or (role == "value" and kind in ("in", "not_in")):
-        picked = raw if isinstance(raw, list) else [raw]
-        spec["values"] = [v for v in (str(p).strip() if p is not None else ""
-                                      for p in picked) if v]
+        # DC-28: Preserve explicit empty strings and raw whitespace values without stripping.
+        picked = raw if isinstance(raw, list) else ([raw] if raw is not None else [])
+        spec["values"] = [str(p) for p in picked if p is not None]
     elif role == "value" and kind == "search":
         text = str(raw or "").strip()
         spec["value"] = text or None

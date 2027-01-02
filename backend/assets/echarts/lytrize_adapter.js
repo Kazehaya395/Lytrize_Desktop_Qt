@@ -422,6 +422,11 @@
     var effectiveHeaderPx = isTight ? Math.min(headerPx, 14) :
       (isCompact ? Math.min(headerPx, 16) : headerPx);
     var subtitleText = String(display.subtitle || "").trim();
+    var _ps = display.point_sampling;
+    if (_ps && _ps.downsampled && _ps.original_points && _ps.displayed_points) {
+      var _psNote = "Showing " + Number(_ps.displayed_points).toLocaleString("en-US") + " of " + Number(_ps.original_points).toLocaleString("en-US") + " points (downsampled)";
+      subtitleText = subtitleText ? (subtitleText + " \u00b7 " + _psNote) : _psNote;
+    }
     var titleBand = titleText ? Math.max(isCompact ? 26 : 34, effectiveHeaderPx + (isCompact ? 10 : 16) + (subtitleText ? 16 : 0)) : 8;
     var legendPos = String(legend.position || "top center").toLowerCase().replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
     var legendTitle = String(legend.title || "");

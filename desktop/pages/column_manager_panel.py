@@ -1330,7 +1330,8 @@ class ColumnManagerPanel(QWidget):
         if calc_df is None or col not in calc_df.columns:
             return
         vals = (
-            calc_df.select(pl.col(col).drop_nulls().unique().sort())
+            calc_df.head(50_000)
+            .select(pl.col(col).drop_nulls().unique().sort())
             .head(25)
             .to_series()
             .to_list()
@@ -2090,7 +2091,7 @@ class ColumnManagerPanel(QWidget):
         self._last_added_spec_dict = spec.to_dict()
         self._last_added_calc_type = calc_type
         self._set_processing(True)
-        self._worker = TransformWorker(
+        w = TransformWorker(
             self._compute_add_column,
             calc_type,
             spec.output.name,
@@ -2100,10 +2101,63 @@ class ColumnManagerPanel(QWidget):
             _m_ctx if calc_snap is None else None,
             _t_ctx if calc_snap is None else "",
         )
-        self._worker.finished_ok.connect(self._on_add_finished)
-        self._worker.failed.connect(self._on_worker_failed)
-        self._worker.progress.connect(self.progress.setValue)
-        self._worker.start()
+        self._start_transform_worker(w, self._on_add_finished)
+
+    def cancel_workers(self) -> None:
+        """QT-02: Disconnect and retire any active background transform worker."""
+        prev = getattr(self, "_worker", None)
+        self._worker = None
+        if prev is None:
+            return
+        try:
+            try:
+                import shiboken6
+                if not shiboken6.isValid(prev):
+                    return
+            except Exception:
+                pass
+            for sig in ("finished_ok", "failed", "progress"):
+                if hasattr(prev, sig):
+                    try:
+                        getattr(prev, sig).disconnect()
+                    except Exception:
+                        pass
+            if prev.isRunning():
+                from desktop.workers import retire_worker
+                retire_worker(prev)
+            else:
+                prev.deleteLater()
+        except RuntimeError:
+            pass
+
+    def _start_transform_worker(self, worker: TransformWorker, on_ok) -> None:
+        """Retire any prior worker cleanly and start *worker* with automatic deleteLater."""
+        self.cancel_workers()
+        if False:
+            try:
+                for sig in ("finished_ok", "failed", "progress"):
+                    if hasattr(prev, sig):
+                        try:
+                            getattr(prev, sig).disconnect()
+                        except Exception:
+                            pass
+                if prev.isRunning():
+                    from desktop.workers import retire_worker
+                    retire_worker(prev)
+                else:
+                    prev.deleteLater()
+            except RuntimeError:
+                pass
+        self._worker = worker
+        worker.finished_ok.connect(on_ok)
+        worker.failed.connect(self._on_worker_failed)
+        worker.progress.connect(self.progress.setValue)
+        def _clear_ref(w=worker):
+            if getattr(self, "_worker", None) is w:
+                self._worker = None
+        worker.finished.connect(_clear_ref)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
 
     def _compute_add_column(self, calc_type: str, new_col_name: str,
                             spec: Optional[dict] = None,
@@ -2264,11 +2318,10 @@ class ColumnManagerPanel(QWidget):
 
         self._last_removed_cols = list(selected)
         self._set_processing(True)
-        self._worker = TransformWorker(self._compute_remove_column, selected)
-        self._worker.finished_ok.connect(self._on_remove_finished)
-        self._worker.failed.connect(self._on_worker_failed)
-        self._worker.progress.connect(self.progress.setValue)
-        self._worker.start()
+        self._start_transform_worker(
+            TransformWorker(self._compute_remove_column, selected),
+            self._on_remove_finished,
+        )
 
     def _compute_remove_column(self, selected: list[str]) -> pl.DataFrame:
         """Remove selected columns (runs in worker thread)."""
@@ -2375,11 +2428,10 @@ class ColumnManagerPanel(QWidget):
 
         self._last_rename_pair = (old_name, new_name)
         self._set_processing(True)
-        self._worker = TransformWorker(rename_column, self._df, old_name, new_name)
-        self._worker.finished_ok.connect(self._on_rename_finished)
-        self._worker.failed.connect(self._on_worker_failed)
-        self._worker.progress.connect(self.progress.setValue)
-        self._worker.start()
+        self._start_transform_worker(
+            TransformWorker(rename_column, self._df, old_name, new_name),
+            self._on_rename_finished,
+        )
 
     def _formula_value_catalog(self) -> tuple[dict[str, list[str]], list[str]]:
         """Lazily cache top distinct string values and boolean column names for autocomplete."""

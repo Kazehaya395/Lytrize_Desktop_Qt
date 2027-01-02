@@ -21,12 +21,15 @@ from typing import Any, Optional
 _log = logging.getLogger(__name__)
 
 _FORBIDDEN_DUCKDB_FN_RE = re.compile(
-    r"\b(?:read_csv|read_csv_auto|read_parquet|read_json|read_json_auto|"
-    r"read_ndjson|read_ndjson_auto|read_text|read_blob|read_xlsx|st_read|"
+    r"\b(?:read_csv|read_csv_auto|read_csv_objects|read_parquet|read_json|read_json_auto|"
+    r"read_json_objects|read_ndjson|read_ndjson_auto|read_text|read_blob|read_excel|read_xlsx|"
+    r"read_ipc|read_avro|st_read|scan_csv|scan_csv_auto|scan_parquet|scan_ndjson|scan_ipc|"
     r"parquet_scan|parquet_metadata|parquet_schema|iceberg_scan|delta_scan|"
-    r"sqlite_scan|postgres_scan|mysql_scan|glob|sniff_csv|install|load)\b",
+    r"sqlite_scan|postgres_scan|mysql_scan|glob|sniff_csv|"
+    r"duckdb_settings|duckdb_secrets|duckdb_files|duckdb_extensions)\s*\(",
     re.IGNORECASE,
 )
+_FORBIDDEN_DUCKDB_KW_RE = re.compile(r"\b(?:install|load|attach|copy)\b", re.IGNORECASE)
 _SQL_MASK_RE = re.compile(
     r"'(?:''|[^'])*'" r'|"(?:""|[^"])*"' r'|--[^\n]*|/\*.*?\*/',
     re.DOTALL,
@@ -34,11 +37,27 @@ _SQL_MASK_RE = re.compile(
 
 
 def _validate_duckdb_query(sql: str) -> None:
-    stripped = _SQL_MASK_RE.sub(
-        lambda m: "''" if m.group(0).startswith(("'", '"')) else " ",
-        str(sql or ""),
-    )
-    if _FORBIDDEN_DUCKDB_FN_RE.search(stripped):
+    def _mask(m: re.Match) -> str:
+        tok = m.group(0)
+        if tok.startswith("'"):
+            return "''"
+        if tok.startswith('"'):
+            return " " + tok[1:-1].replace('""', '"') + " "
+        return " "
+
+    raw_sql = str(sql or "")
+    if "$$" in raw_sql or re.search(r"\bU&\s*\"", raw_sql, re.IGNORECASE):
+        raise DataSourceError("DuckDB read-only query cannot use dollar-quoted or Unicode-escaped syntax.")
+    unquoted_only = _SQL_MASK_RE.sub(lambda m: "''" if m.group(0).startswith(("'", '"')) else " ", raw_sql)
+    if _FORBIDDEN_DUCKDB_KW_RE.search(unquoted_only):
+        raise DataSourceError(
+            "DuckDB read-only query cannot invoke file-reading or extension-loading statements."
+        )
+    stripped = _SQL_MASK_RE.sub(_mask, raw_sql)
+    stripped = re.sub(r"`([^`]*)`", r" \1 ", stripped)
+    collapsed = _SQL_MASK_RE.sub(_mask, re.sub(r"/\*.*?\*/", "", raw_sql, flags=re.DOTALL))
+    collapsed = re.sub(r"`([^`]*)`", r" \1 ", collapsed)
+    if _FORBIDDEN_DUCKDB_FN_RE.search(stripped) or _FORBIDDEN_DUCKDB_FN_RE.search(collapsed):
         raise DataSourceError(
             "DuckDB read-only query cannot invoke file-reading or extension-loading functions."
         )
@@ -47,6 +66,10 @@ def _validate_duckdb_query(sql: str) -> None:
 def _harden_duckdb_con(con) -> None:
     try:
         con.execute("SET enable_external_access = false")
+        try:
+            con.execute("SET lock_configuration = true")
+        except Exception:
+            pass
     except Exception as exc:
         raise DataSourceError(
             f"Failed to enforce DuckDB external-access lockdown: {exc}"

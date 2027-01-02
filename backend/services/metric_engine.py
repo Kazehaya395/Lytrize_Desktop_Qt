@@ -738,6 +738,8 @@ def compile_metric(
     metric_id: str = "",
     metric_name: str = "",
     _stack: Optional[Tuple[str, ...]] = None,
+    _memo: Optional[Dict[str, CompiledMetric]] = None,
+    _budget: Optional[List[int]] = None,
 ) -> CompiledMetric:
     """Parse, validate, and compile a Metric formula into leaf aggregates + post-agg AST."""
     if isinstance(formula_or_spec, MetricSpec):
@@ -764,6 +766,8 @@ def compile_metric(
     ref_tables: Set[str] = set()
     ref_metrics: List[str] = []
     call_stack = _stack or ((metric_name.lower(),) if metric_name else ())
+    memo = _memo if _memo is not None else {}
+    budget = _budget if _budget is not None else [256]
 
     date_table_hint: Optional[Tuple[str, str]] = None
     if hasattr(model_or_columns, "get_date_table") and callable(model_or_columns.get_date_table):
@@ -855,14 +859,25 @@ def compile_metric(
                         raise MetricSyntaxError(f"Circular metric dependency detected: {cycle}")
                     if sub_metric.name not in ref_metrics:
                         ref_metrics.append(sub_metric.name)
-                    sub_compiled = compile_metric(
-                        sub_metric,
-                        schema_src,
-                        catalog=catalog,
-                        default_table=resolved_default,
-                        table_aliases=table_aliases,
-                        _stack=call_stack + (key,),
-                    )
+                    if key in memo:
+                        sub_compiled = memo[key]
+                    else:
+                        if budget[0] <= 0:
+                            raise MetricSyntaxError(
+                                "Metric expansion budget exceeded (too many nested metric references)."
+                            )
+                        budget[0] -= 1
+                        sub_compiled = compile_metric(
+                            sub_metric,
+                            schema_src,
+                            catalog=catalog,
+                            default_table=resolved_default,
+                            table_aliases=table_aliases,
+                            _stack=call_stack + (key,),
+                            _memo=memo,
+                            _budget=budget,
+                        )
+                        memo[key] = sub_compiled
                     # Re-alias sub-metric leaves cleanly into current metric
                     remap: Dict[str, str] = {}
                     for sla in sub_compiled.leaf_aggs:
@@ -886,6 +901,33 @@ def compile_metric(
                     for rm in sub_compiled.referenced_metrics:
                         if rm not in ref_metrics:
                             ref_metrics.append(rm)
+                    # SEC-07: Enforce expanded post_ast node budget so diamond DAGs
+                    # (M_n = [M_{n-1}] + [M_{n-1}]) cannot blow up O(2^N) even with memoization.
+                    def _ast_size(n: Any, cap: int = 2048) -> int:
+                        stack = [n]
+                        cnt = 0
+                        while stack:
+                            cur = stack.pop()
+                            if not isinstance(cur, dict):
+                                continue
+                            cnt += 1
+                            if cnt > cap:
+                                return cnt
+                            for k in ("left", "right", "operand", "arg"):
+                                if k in cur:
+                                    stack.append(cur[k])
+                            if isinstance(cur.get("args"), list):
+                                stack.extend(cur["args"])
+                        return cnt
+                    if _ast_size(sub_compiled.post_ast, 1024) > 1024:
+                        raise MetricSyntaxError(
+                            "Metric expansion budget exceeded (expanded expression AST too large)."
+                        )
+                    budget[0] -= max(1, _ast_size(sub_compiled.post_ast, 1024) // 4)
+                    if budget[0] <= 0:
+                        raise MetricSyntaxError(
+                            "Metric expansion budget exceeded (diamond or deeply nested metric references)."
+                        )
                     return _remap_leaf_aliases(sub_compiled.post_ast, remap)
             raise MetricSyntaxError(
                 f"Metric '[{bname}]' not found. Define it in Metrics first, "
@@ -1041,7 +1083,7 @@ def compile_metric(
                     if len(args) == 3:
                         if args[2].get("op") != "lit" or not isinstance(args[2].get("value"), (int, float)):
                             raise MetricSyntaxError(f"Third argument to {fn}() must be a positive integer period count.")
-                        periods = max(1, int(args[2]["value"]))
+                        periods = min(100_000, max(1, int(args[2]["value"])))
                     ti_spec: Dict[str, Any] = {
                         "kind": ti_kind,
                         "date_table": dt_tbl,

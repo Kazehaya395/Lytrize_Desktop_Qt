@@ -126,8 +126,14 @@ class TestAuditR156S1AndS2StabilityPackaging(unittest.TestCase):
         ast.fix_missing_locations(mod)
         exec(compile(mod, "csv_sanitizer_r156", "exec"), ns)
 
+        try:
+            import polars as _pl
+            _utf8_dtype = _pl.Utf8
+        except Exception:
+            _utf8_dtype = "Utf8"
+
         class _BrokenPolarsDF:
-            schema = {"a": "Utf8"}
+            schema = {"a": _utf8_dtype}
             def write_csv(self, *_args, **_kwargs):
                 pass
             def with_columns(self, *_args, **_kwargs):

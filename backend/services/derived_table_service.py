@@ -55,19 +55,21 @@ ALL_AGG_OPS = STANDARD_AGG_OPS | CONDITIONAL_AGG_OPS
 
 _FORBIDDEN_SQL_RE = re.compile(
     r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE|COPY|"
-    r"ATTACH|DETACH|PRAGMA|MERGE|GRANT|REVOKE|EXECUTE|EXEC|CALL|VACUUM)\b"
+    r"ATTACH|DETACH|PRAGMA|MERGE|GRANT|REVOKE|EXECUTE|EXEC|CALL|VACUUM|INSTALL|LOAD)\b"
     r"|\bREPLACE\s+INTO\b",
     re.IGNORECASE,
 )
 
 _FORBIDDEN_SQL_FILE_FN_RE = re.compile(
-    r"\b(READ_CSV_AUTO|READ_CSV|READ_PARQUET|READ_NDJSON_AUTO|READ_NDJSON|"
-    r"READ_JSON_AUTO|READ_JSON|READ_IPC|READ_AVRO|READ_EXCEL|READ_XLSX|READ_TEXT|READ_BLOB|"
+    r"\b(READ_CSV_AUTO|READ_CSV_OBJECTS|READ_CSV|READ_PARQUET|READ_NDJSON_AUTO|READ_NDJSON|"
+    r"READ_JSON_AUTO|READ_JSON_OBJECTS|READ_JSON|READ_IPC|READ_AVRO|READ_EXCEL|READ_XLSX|READ_TEXT|READ_BLOB|"
     r"ST_READ|PARQUET_SCAN|PARQUET_METADATA|PARQUET_SCHEMA|ICEBERG_SCAN|DELTA_SCAN|"
     r"SQLITE_SCAN|POSTGRES_SCAN|MYSQL_SCAN|SNIFF_CSV|"
-    r"SCAN_CSV_AUTO|SCAN_CSV|SCAN_PARQUET|SCAN_NDJSON|SCAN_IPC|GLOB|INSTALL|LOAD)\b",
+    r"SCAN_CSV_AUTO|SCAN_CSV|SCAN_PARQUET|SCAN_NDJSON|SCAN_IPC|GLOB|"
+    r"DUCKDB_SETTINGS|DUCKDB_SECRETS|DUCKDB_FILES|DUCKDB_EXTENSIONS|DUCKDB_TABLES|DUCKDB_DATABASES)\s*\(",
     re.IGNORECASE,
 )
+_FORBIDDEN_SQL_FILE_FROM_RE = re.compile(r"\b(?:FROM|JOIN)\s*'[^']*'", re.IGNORECASE)
 
 _SQL_STRING_OR_COMMENT_RE = re.compile(
     r"'(?:''|[^'])*'"
@@ -150,6 +152,14 @@ def validate_readonly_sql(sql_text: str) -> str:
             return "''"
         return " "
 
+    def _mask_for_file_fn_scan(m: re.Match) -> str:
+        tok = m.group(0)
+        if tok.startswith("'"):
+            return "''"
+        if tok.startswith('"'):
+            return " " + tok[1:-1].replace('""', '"') + " "
+        return " "
+
     sanitized = _SQL_STRING_OR_COMMENT_RE.sub(_mask_token, body).strip()
     if ";" in sanitized:
         raise ValueError("Only a single read-only SELECT statement is allowed (no embedded ';').")
@@ -159,11 +169,26 @@ def validate_readonly_sql(sql_text: str) -> str:
     if m:
         kw = (m.group(1) or m.group(0)).strip().upper()
         raise ValueError(f"Disallowed SQL keyword '{kw}' in read-only query.")
-    fm = _FORBIDDEN_SQL_FILE_FN_RE.search(sanitized)
-    if fm:
-        raise ValueError(
-            f"External file-reading function '{fm.group(1).upper()}()' is disallowed in read-only SQL mode."
-        )
+    # SEC-01: Reject dollar-quoted strings ($$...$$) and Unicode-escaped identifiers (U&"...")
+    if "$$" in sanitized or re.search(r"\bU&\s*\"", body, re.IGNORECASE):
+        raise ValueError("Dollar-quoted strings and Unicode-escaped identifiers are disallowed in read-only SQL mode.")
+    # Reject direct file-path table references like SELECT * FROM '/etc/hosts'
+    no_comments = re.sub(r"--[^\n]*|/\*.*?\*/", " ", body, flags=re.DOTALL)
+    if _FORBIDDEN_SQL_FILE_FROM_RE.search(no_comments):
+        raise ValueError("Direct file-path FROM/JOIN references are disallowed in read-only SQL mode.")
+    # Unquote double-quoted (normalizing doubled quotes "") and backtick-quoted identifiers,
+    # checking both comment-spaced and comment-collapsed forms so read/*c*/_csv(...) cannot bypass.
+    fn_scan = _SQL_STRING_OR_COMMENT_RE.sub(_mask_for_file_fn_scan, body)
+    fn_scan = re.sub(r"`([^`]*)`", r" \1 ", fn_scan)
+    fn_scan_collapsed = re.sub(r"/\*.*?\*/", "", body, flags=re.DOTALL)
+    fn_scan_collapsed = _SQL_STRING_OR_COMMENT_RE.sub(_mask_for_file_fn_scan, fn_scan_collapsed)
+    fn_scan_collapsed = re.sub(r"`([^`]*)`", r" \1 ", fn_scan_collapsed)
+    for candidate in (fn_scan, fn_scan_collapsed):
+        fm = _FORBIDDEN_SQL_FILE_FN_RE.search(candidate)
+        if fm:
+            raise ValueError(
+                f"External file-reading function '{fm.group(1).upper()}()' is disallowed in read-only SQL mode."
+            )
     return body
 
 
@@ -1046,7 +1071,7 @@ def _exec_sql_duckdb_fallback(
                 con.register(tbl_name, frame)
             except Exception:
                 con.register(tbl_name, _coerce_df(frame))
-        rel = con.execute(normalized_sql)
+        rel = con.sql(normalized_sql) if hasattr(con, "sql") else con.execute(normalized_sql)
         return _coerce_df(rel.pl())
 
 

@@ -115,13 +115,25 @@ def _with_row_id(lazy) -> Any:
 
 
 def _redact(text: str) -> str:
-    """Strip any ``user:password@`` userinfo or credential query params from a URI."""
+    """Strip userinfo, credential query/fragment params, PEM blocks and JSON secrets."""
     out = re.sub(r"(://[^:/@\s]+):[^@/\s]+@", r"\1:***@", str(text or ""))
     out = re.sub(
-        r"([?&][A-Za-z0-9_-]*(?:password|passwd|pwd|secret|token|api_?key)=)[^&#\s]*",
+        r"([?&#][A-Za-z0-9_-]*(?:password|passwd|pwd|secret|token|api_?key|credentials_?path|keyfile|pat|client_secret)=)[^&#\s]*",
         r"\1***",
         out,
         flags=re.IGNORECASE,
+    )
+    out = re.sub(
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+        "***PRIVATE_KEY***",
+        out,
+        flags=re.IGNORECASE,
+    )
+    out = re.sub(
+        r'("(?:private_key|private_key_id|client_secret|access_token|refresh_token|password|api_key|token|secret)"\s*:\s*")((?:\\.|[^"\\])*)(")',
+        r"\1***\3",
+        out,
+        flags=re.IGNORECASE | re.DOTALL,
     )
     return out
 

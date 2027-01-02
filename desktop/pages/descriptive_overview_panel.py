@@ -242,7 +242,7 @@ class DescriptiveOverviewPanel(QWidget):
                 df = getattr(self.bridge, "df", None)
         if df is not None and hasattr(df, "collect") and not hasattr(df, "height"):
             try:
-                df = df.collect()
+                df = df.limit(50_000).collect() if hasattr(df, "limit") else df.collect()
             except Exception:
                 pass
         return df

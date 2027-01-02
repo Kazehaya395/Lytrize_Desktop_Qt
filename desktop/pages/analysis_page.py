@@ -530,27 +530,7 @@ class AnalysisPage(QWidget):
             )
 
     def _on_theme_changed(self, _mode: str) -> None:
-        self._apply_splitter_theme(_mode)
-        """Re-apply the per-widget token styles on a dark<->light switch.
-
-        Section/hint labels inside the chart-settings form are styled with
-        widget-level setStyleSheet() (group_label_style/label_style), which
-        freezes the colours captured at build time -- the global QSS
-        re-polish does NOT reach them. Without this, toggling to light mode
-        left the settings text painted in the old dark palette (near-white
-        on white = the "transparent/unreadable tiles" report). restyle_tree
-        re-resolves those roles against the current mode; colour swatches
-        are re-tinted the same way.
-        """
-        try:
-            from desktop.widgets.analysis_settings.base import restyle_tree
-            restyle_tree(self.config_panel)
-        except Exception:
-            log.debug("theme restyle of settings panel failed", exc_info=True)
-        # The charts themselves have to follow the mode too: their canvas is
-        # painted by the figure/plot page, not by the app's QSS, so each open
-        # view re-themes and repaints in place (Plotly.react -- no reload, no
-        # flash, no regeneration needed).
+        """Sync bridge chart theme_mode immediately; defer heavy widget restyle if hidden."""
         norm_mode = str(_mode or "").strip().lower()
         if norm_mode not in ("light", "dark"):
             try:
@@ -558,6 +538,33 @@ class AnalysisPage(QWidget):
                 norm_mode = str(current_mode() or "dark").lower()
             except Exception:
                 norm_mode = "dark"
+        # Keep stored SessionBridge chart models aligned with the active app
+        # theme immediately (pure dict update, <0.1 ms) so Board Canvas and
+        # exports never inherit a stale dark/light theme_mode.
+        try:
+            stored_charts = self.bridge.get("charts", []) or []
+            for entry in stored_charts:
+                if isinstance(entry, (list, tuple)) and len(entry) >= 3 and isinstance(entry[2], dict):
+                    disp = dict(entry[2].get("display") or {})
+                    if disp.get("theme_mode") != norm_mode:
+                        disp["theme_mode"] = norm_mode
+                        entry[2]["display"] = disp
+        except Exception:
+            log.debug("bridge chart theme_mode sync skipped", exc_info=True)
+        if not self.isVisible():
+            self._pending_theme_mode = norm_mode
+            return
+        self._apply_theme_change_now(norm_mode)
+
+    def _apply_theme_change_now(self, norm_mode: str) -> None:
+        """Apply settings tree and chart plot theme updates when Visual Lab is visible."""
+        self._pending_theme_mode = None
+        self._apply_splitter_theme(norm_mode)
+        try:
+            from desktop.widgets.analysis_settings.base import restyle_tree
+            restyle_tree(self.config_panel)
+        except Exception:
+            log.debug("theme restyle of settings panel failed", exc_info=True)
         for card in self._chart_cards.values():
             try:
                 cm = getattr(card, "_chart_model", None)
@@ -569,21 +576,6 @@ class AnalysisPage(QWidget):
                     card.plot_view.apply_theme()
             except Exception:
                 log.debug("chart theme repaint failed", exc_info=True)
-        # Keep stored SessionBridge chart models aligned with the active app
-        # theme so Board Canvas and exports do not inherit a stale dark/light
-        # theme_mode after the user toggles the app theme in Visual Lab.
-        try:
-            stored_charts = self.bridge.get("charts", []) or []
-            for entry in stored_charts:
-                if isinstance(entry, (list, tuple)) and len(entry) >= 3 and isinstance(entry[2], dict):
-                    disp = dict(entry[2].get("display") or {})
-                    if disp.get("theme_mode") != norm_mode:
-                        disp["theme_mode"] = norm_mode
-                        entry[2]["display"] = disp
-        except Exception:
-            log.debug("bridge chart theme_mode sync skipped", exc_info=True)
-        # Descriptive Statistics lives in descriptive_container_layout rather
-        # than _chart_cards, so re-theme its table view explicitly too.
         desc_lay = getattr(self, "descriptive_container_layout", None)
         if desc_lay is not None:
             for idx in range(desc_lay.count()):
@@ -1809,6 +1801,9 @@ class AnalysisPage(QWidget):
     def showEvent(self, event) -> None:  # noqa: N802
         """Handle widget show initialization."""
         super().showEvent(event)
+        pending_mode = getattr(self, "_pending_theme_mode", None)
+        if pending_mode is not None:
+            self._apply_theme_change_now(pending_mode)
         if getattr(self, "_needs_df_refresh", False):
             self._needs_df_refresh = False
             self._on_df_changed(self.bridge.df)

@@ -66,7 +66,7 @@ class MatrixTableSettings(MatrixHeatmapSettings):
             "_rfh_spin", "_tfs_spin", "_thfs_spin", "_sw_tfc",
             "_sw_thc", "_sw_tsec", "_sw_tsoc",
             "_cb_style_mode", "_cb_show_values_as", "_sw_heat",
-            "_cb_row_totals", "_cb_col_totals",
+            "_cb_row_totals", "_cb_col_totals", "_le_hdr_labels",
         ):
             if not hasattr(self, attr):
                 setattr(self, attr, None)
@@ -306,15 +306,18 @@ class MatrixTableSettings(MatrixHeatmapSettings):
                     pass
         le_hl = getattr(self, "_le_hdr_labels", None)
         if le_hl is not None:
-            raw_hl = opts.get("table_header_labels")
-            txt_hl = (
-                ", ".join(f"{k}={v}" for k, v in raw_hl.items())
-                if isinstance(raw_hl, dict)
-                else str(raw_hl or "")
-            )
-            le_hl.blockSignals(True)
-            le_hl.setText(txt_hl)
-            le_hl.blockSignals(False)
+            try:
+                raw_hl = opts.get("table_header_labels")
+                txt_hl = (
+                    ", ".join(f"{k}={v}" for k, v in raw_hl.items())
+                    if isinstance(raw_hl, dict)
+                    else str(raw_hl or "")
+                )
+                le_hl.blockSignals(True)
+                le_hl.setText(txt_hl)
+                le_hl.blockSignals(False)
+            except Exception:
+                pass
 
     def collect_layout(self):
         """Collect all table & Pivot Matrix styling controls."""

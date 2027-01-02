@@ -47,6 +47,7 @@ from modules.canvas_geometry import (  # noqa: E402,F401
     SLICER_DEFAULT_W,
     SLICER_MIN_H,
     STORY_MIN_H,
+    STORY_MIN_W,
     TILE_GAP_FRAC,
     TILE_GAP_PX,
     TITLE_MIN_H,

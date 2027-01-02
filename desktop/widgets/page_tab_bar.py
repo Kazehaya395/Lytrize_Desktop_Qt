@@ -627,7 +627,8 @@ class _PageTabBar(QFrame):
                 btn_style[k] = val
         for k in ("ex_tab_image", "ex_tab_image_name"):
             if k in pt:
-                btn_style[k] = "" if pt.get(k) is None else str(pt.get(k))
+                val = "" if pt.get(k) is None else str(pt.get(k))
+                btn_style[k] = val
         return btn_accent, btn_style
 
     def set_page_themes(self, page_themes: dict | None) -> None:
@@ -654,6 +655,8 @@ class _PageTabBar(QFrame):
         if tab_style is not None:
             self._tab_style = dict(tab_style)
             self._load_bg_media(self._tab_style.get("ex_tab_image", ""))
+        if not self._active_pid and self._pages:
+            self._active_pid = str(self._pages[0].get("id") or "")
         if page_themes is not None:
             self._page_themes = {
                 str(pid): dict(blob)

@@ -29,6 +29,7 @@ log = logging.getLogger(__name__)
 _DB_CRED_LOCK = threading.RLock()
 _SENSITIVE_FIELD_KEYS = frozenset({
     "password", "token", "access_token", "secret", "private_key", "passphrase", "uri",
+    "credentials_path", "keyfile", "api_key", "pat", "client_secret",
 })
 
 
@@ -53,17 +54,74 @@ def _key_path() -> pathlib.Path:
     return _db_dir() / ".key"
 
 
+def _dpapi_protect(data: bytes) -> Optional[bytes]:
+    """Wrap *data* with Windows DPAPI CryptProtectData when running on Windows."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class DATA_BLOB(ctypes.Structure):
+            _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+        in_buf = ctypes.create_string_buffer(data, len(data))
+        in_blob = DATA_BLOB(len(data), in_buf)
+        out_blob = DATA_BLOB()
+        if not ctypes.windll.crypt32.CryptProtectData(
+            ctypes.byref(in_blob), None, None, None, None, 0x01, ctypes.byref(out_blob)
+        ):
+            return None
+        try:
+            return b"DPAPI:" + ctypes.string_at(out_blob.pbData, out_blob.cbData)
+        finally:
+            ctypes.windll.kernel32.LocalFree(out_blob.pbData)
+    except Exception:
+        return None
+
+
+def _dpapi_unprotect(blob: bytes) -> Optional[bytes]:
+    if os.name != "nt" or not blob.startswith(b"DPAPI:"):
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class DATA_BLOB(ctypes.Structure):
+            _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+        raw = blob[6:]
+        in_buf = ctypes.create_string_buffer(raw, len(raw))
+        in_blob = DATA_BLOB(len(raw), in_buf)
+        out_blob = DATA_BLOB()
+        if not ctypes.windll.crypt32.CryptUnprotectData(
+            ctypes.byref(in_blob), None, None, None, None, 0x01, ctypes.byref(out_blob)
+        ):
+            return None
+        try:
+            return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+        finally:
+            ctypes.windll.kernel32.LocalFree(out_blob.pbData)
+    except Exception:
+        return None
+
+
 def _load_or_create_key() -> bytes:
     kp = _key_path()
     if kp.is_file():
         raw = kp.read_bytes()
+        if raw.startswith(b"DPAPI:"):
+            unwrapped = _dpapi_unprotect(raw)
+            if unwrapped and len(unwrapped) == 32:
+                return unwrapped
         if len(raw) == 32:
             return raw
     key = secrets.token_bytes(32)
+    stored = _dpapi_protect(key) or key
     tmp_fd, tmp_name = tempfile.mkstemp(dir=str(kp.parent), prefix=".key.")
     try:
         with os.fdopen(tmp_fd, "wb") as fh:
-            fh.write(key)
+            fh.write(stored)
         if os.name == "posix":
             try:
                 os.chmod(tmp_name, 0o600)
@@ -99,10 +157,12 @@ def _encrypt(plaintext: bytes, key: bytes) -> bytes:
                    "c": base64.b64encode(ct).decode("ascii")}
         return json.dumps(payload, separators=(",", ":")).encode("utf-8")
     except Exception:
-        stream = _keystream(key, nonce, len(plaintext))
+        enc_key = hmac.new(key, b"lytrize-db-creds-enc-v2", hashlib.sha256).digest()
+        mac_key = hmac.new(key, b"lytrize-db-creds-mac-v2", hashlib.sha256).digest()
+        stream = _keystream(enc_key, nonce, len(plaintext))
         ct = bytes(a ^ b for a, b in zip(plaintext, stream))
-        mac = hmac.new(key, b"lytrize-db-creds-v1" + nonce + ct, hashlib.sha256).digest()
-        payload = {"v": 1, "alg": "sha256ctr-hmac", "n": base64.b64encode(nonce).decode("ascii"),
+        mac = hmac.new(mac_key, b"lytrize-db-creds-v2" + nonce + ct, hashlib.sha256).digest()
+        payload = {"v": 2, "alg": "sha256ctr-hmac-v2", "n": base64.b64encode(nonce).decode("ascii"),
                    "c": base64.b64encode(ct).decode("ascii"), "m": base64.b64encode(mac).decode("ascii")}
         return json.dumps(payload, separators=(",", ":")).encode("utf-8")
 
@@ -116,6 +176,15 @@ def _decrypt(blob: bytes, key: bytes) -> bytes:
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
         return AESGCM(key).decrypt(nonce, ct, b"lytrize-db-creds-v1")
+    if alg == "sha256ctr-hmac-v2":
+        enc_key = hmac.new(key, b"lytrize-db-creds-enc-v2", hashlib.sha256).digest()
+        mac_key = hmac.new(key, b"lytrize-db-creds-mac-v2", hashlib.sha256).digest()
+        expected = hmac.new(mac_key, b"lytrize-db-creds-v2" + nonce + ct, hashlib.sha256).digest()
+        got = base64.b64decode(payload["m"])
+        if not hmac.compare_digest(expected, got):
+            raise ValueError("Database credential store integrity check failed.")
+        stream = _keystream(enc_key, nonce, len(ct))
+        return bytes(a ^ b for a, b in zip(ct, stream))
     if alg == "sha256ctr-hmac":
         expected = hmac.new(key, b"lytrize-db-creds-v1" + nonce + ct, hashlib.sha256).digest()
         got = base64.b64decode(payload["m"])
@@ -205,11 +274,18 @@ def list_profiles(kind: Optional[str] = None) -> list[dict[str, Any]]:
         rec_kind = str(rec.get("kind", "")).lower()
         if want_kind and rec_kind != want_kind:
             continue
+        def _redact_obj(obj: Any) -> Any:
+            if isinstance(obj, dict):
+                return {
+                    k: ("***" if str(k).lower() in _SENSITIVE_FIELD_KEYS and v else _redact_obj(v))
+                    for k, v in obj.items()
+                }
+            if isinstance(obj, list):
+                return [_redact_obj(v) for v in obj]
+            return obj
+
         fields = rec.get("fields") or {}
-        safe_fields = {
-            k: ("***" if k.lower() in _SENSITIVE_FIELD_KEYS and v else v)
-            for k, v in fields.items()
-        }
+        safe_fields = _redact_obj(fields)
         out.append({"name": name, "kind": rec_kind, "fields": safe_fields})
     return out
 

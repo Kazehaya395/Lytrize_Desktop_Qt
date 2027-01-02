@@ -161,6 +161,25 @@ def _safe_page_slug(name: str, index: int) -> str:
     return cleaned[:40] if cleaned else f"page{index + 1}"
 
 
+
+def _harden_export_webview(view) -> None:
+    """SEC-10: Disable remote URL access and block external navigations on export webviews."""
+    try:
+        from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
+
+        class _HardenedExportPage(QWebEnginePage):
+            def acceptNavigationRequest(self, url, nav_type, is_main_frame):
+                scheme = str(url.scheme() or "").lower()
+                return scheme in ("file", "data", "about", "lytrize-asset")
+
+        page = _HardenedExportPage(view)
+        view.setPage(page)
+        settings = view.settings()
+        settings.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, False)
+    except Exception:
+        log.debug("Could not apply hardened export webview settings", exc_info=True)
+
+
 class OffscreenPdfExporter:
     """Renders a standalone dashboard HTML document to a multi-page PDF.
 
@@ -212,6 +231,7 @@ class OffscreenPdfExporter:
         self._html_path = html_path
 
         view = QWebEngineView()
+        _harden_export_webview(view)
         view.setAttribute(Qt.WA_DontShowOnScreen, True)
         view.resize(self._render_width, 900)
         view.show()
@@ -392,6 +412,7 @@ class OffscreenPngExporter:
         self._html_path = html_path
 
         view = QWebEngineView()
+        _harden_export_webview(view)
         view.setAttribute(Qt.WA_DontShowOnScreen, True)
         view.resize(self._render_width, 800)
         view.show()

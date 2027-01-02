@@ -127,12 +127,85 @@ def downsample_chart_model(
     }
     shared_indices: list[int] | None = None
     if len(lengths) == 1 and next(iter(lengths)) > max_points:
+        n_shared = next(iter(lengths))
         first_vals = series[0]["values"]
-        if first_vals and isinstance(first_vals[0], (list, tuple)) and len(first_vals[0]) >= 2:
-            y_seq = [p[1] for p in first_vals]
-        else:
-            y_seq = first_vals
-        shared_indices = lttb_indices(y_seq, max_points)
+        y_seq0 = [p[1] for p in first_vals] if (first_vals and isinstance(first_vals[0], (list, tuple)) and len(first_vals[0]) >= 2) else first_vals
+        base_indices = list(lttb_indices(y_seq0, max_points))
+        if len(series) > 1 and len(base_indices) >= 4:
+            # DC-12: Preserve exact max_points length (never collapsing multi-series charts)
+            # while guaranteeing global min/max extrema of every additional series[1..k] are retained.
+            import bisect
+            chosen = set(base_indices)
+            protected = {0, n_shared - 1}
+            # Protect series[0]'s global extrema as well
+            min0_i, max0_i, min0_v, max0_v = None, None, None, None
+            for i in base_indices:
+                v = y_seq0[i]
+                if v is None or isinstance(v, bool):
+                    continue
+                try:
+                    fv = float(v)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(fv):
+                    continue
+                if min0_v is None or fv < min0_v:
+                    min0_v, min0_i = fv, i
+                if max0_v is None or fv > max0_v:
+                    max0_v, max0_i = fv, i
+            if min0_i is not None:
+                protected.add(min0_i)
+            if max0_i is not None:
+                protected.add(max0_i)
+
+            extra_extrema: list[int] = []
+            for s_item in series[1:]:
+                s_vals = s_item.get("values") if isinstance(s_item, dict) else None
+                if not isinstance(s_vals, list) or len(s_vals) != n_shared:
+                    continue
+                is_pair = bool(s_vals and isinstance(s_vals[0], (list, tuple)) and len(s_vals[0]) >= 2)
+                min_i, max_i, min_v, max_v = None, None, None, None
+                for i in range(1, n_shared - 1):
+                    v = s_vals[i][1] if is_pair else s_vals[i]
+                    if v is None or isinstance(v, bool):
+                        continue
+                    try:
+                        fv = float(v)
+                    except (TypeError, ValueError):
+                        continue
+                    if not math.isfinite(fv):
+                        continue
+                    if min_v is None or fv < min_v:
+                        min_v, min_i = fv, i
+                    if max_v is None or fv > max_v:
+                        max_v, max_i = fv, i
+                if min_i is not None:
+                    extra_extrema.append(min_i)
+                if max_i is not None:
+                    extra_extrema.append(max_i)
+
+            # Swap each missing extremum into the nearest non-protected slot so len == max_points
+            for ext_i in extra_extrema:
+                if ext_i in chosen:
+                    protected.add(ext_i)
+                    continue
+                pos = bisect.bisect_left(base_indices, ext_i)
+                victim_pos = None
+                for delta in range(0, len(base_indices)):
+                    for cand in (pos - delta, pos + delta):
+                        if 0 < cand < len(base_indices) - 1 and base_indices[cand] not in protected:
+                            victim_pos = cand
+                            break
+                    if victim_pos is not None:
+                        break
+                if victim_pos is None:
+                    break
+                chosen.discard(base_indices[victim_pos])
+                base_indices[victim_pos] = ext_i
+                chosen.add(ext_i)
+                protected.add(ext_i)
+            base_indices.sort()
+        shared_indices = base_indices
 
     new_series = []
     for s in series:

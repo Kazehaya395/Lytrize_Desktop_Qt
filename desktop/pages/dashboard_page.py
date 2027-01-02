@@ -17,6 +17,7 @@ import math
 import re
 import time
 import uuid
+import warnings
 from pathlib import Path
 from services.board_history import BoardHistory, capture_board_snapshot, is_geometry_only_delta
 from typing import Any, Optional
@@ -1243,7 +1244,7 @@ class DashboardPage(QWidget):
         colour from its own palette.
         """
         section = CollapsibleSection(
-            "Background Image", expanded=False, icon="canvas.background_image"
+            "Canvas Image", expanded=False, icon="canvas.background_image"
         )
         pick = QWidget()
         pick_row = QHBoxLayout(pick)
@@ -1635,7 +1636,7 @@ class DashboardPage(QWidget):
         uri = self._image_to_data_uri(path)
         if not uri:
             QMessageBox.warning(
-                self, "Background Image",
+                self, "Canvas Image",
                 "That file could not be used.\n\n"
                 f"Images up to {self._MAX_BG_IMAGE_BYTES // (1024 * 1024)} MB "
                 "are embedded into the report so the exported file keeps the "
@@ -2253,8 +2254,13 @@ class DashboardPage(QWidget):
             return
         self.bridge.set("ex_tab_image", uri)
         self.bridge.set("ex_tab_image_name", str(path))
+        self._sync_active_page_theme_keys({
+            "ex_tab_image": uri,
+            "ex_tab_image_name": str(path),
+        })
         self._refresh_tab_image_label()
         self._sync_tab_accent()
+        self._schedule_draft_save()
 
     def _on_clear_tab_image(self) -> None:
         """Clear the page tab background image."""
@@ -2262,8 +2268,32 @@ class DashboardPage(QWidget):
             return
         self.bridge.set("ex_tab_image", "")
         self.bridge.set("ex_tab_image_name", "")
+        self._sync_active_page_theme_keys({
+            "ex_tab_image": "",
+            "ex_tab_image_name": "",
+        })
         self._refresh_tab_image_label()
         self._sync_tab_accent()
+        self._schedule_draft_save()
+
+    def _sync_active_page_theme_keys(self, updates: dict) -> None:
+        """Mirror active-page tab theme changes immediately into bridge page_themes."""
+        state = self._page_state()
+        active_pid = str(state.get("active") or self.bridge.get("active_page") or page_state.DEFAULT_PAGE_ID)
+        raw = self.bridge.get("page_themes") or {}
+        pt_map: dict[str, dict] = {
+            str(pid): (dict(blob) if str(pid) == active_pid else blob)
+            for pid, blob in (raw.items() if isinstance(raw, dict) else ())
+            if isinstance(blob, dict)
+        }
+        live_theme = page_state.extract_theme_from_bridge(self.bridge.get)
+        merged = dict(pt_map.get(active_pid) or {})
+        if live_theme:
+            merged.update(live_theme)
+        for k, v in (updates or {}).items():
+            merged[k] = v
+        pt_map[active_pid] = merged
+        self.bridge.set("page_themes", pt_map)
 
     def _on_tab_resized(self, width: int, height: int) -> None:
         """Persist manual drag-resize dimensions from the desktop page tab strip."""
@@ -2281,6 +2311,7 @@ class DashboardPage(QWidget):
         finally:
             self._syncing_widgets = prev
         self._sync_tab_accent()
+        self._schedule_draft_save()
 
     def _sync_tab_bar_placement(self, preview: Optional[bool] = None) -> None:
         """Move and align the desktop page tab strip to match ex_tab_position
@@ -2642,14 +2673,15 @@ class DashboardPage(QWidget):
         self._schedule_regen(continuous=True)
 
     def _on_theme_changed(self, mode: str) -> None:
-        """Handle a dark<->light switch.
+        """Handle a dark<->light switch (deferred when Board Canvas is hidden)."""
+        if not self.isVisible():
+            self._pending_theme_mode = str(mode or "")
+            return
+        self._apply_theme_change_now(mode)
 
-        An UNSTYLED board follows the app theme: the export defaults resolve
-        against the current mode, so switching re-paints the canvas and card
-        chrome to the matching light/dark palette. Keys the user set
-        explicitly are stored on the bridge and are re-applied unchanged, so
-        a deliberate colour scheme survives the switch exactly as chosen.
-        """
+    def _apply_theme_change_now(self, mode: str) -> None:
+        """Apply dark<->light theme updates to the visible Board Canvas."""
+        self._pending_theme_mode = None
         try:
             self._apply_live_style(_LIVE_STYLE_KEYS - _LIVE_STYLE_IMAGE_KEYS)
         except Exception:
@@ -3349,6 +3381,11 @@ class DashboardPage(QWidget):
                 "step": 86400000,
             })
 
+        import threading
+        bounds_lock = getattr(self, "_slicer_bounds_lock", None)
+        if bounds_lock is None:
+            bounds_lock = threading.Lock()
+            self._slicer_bounds_lock = bounds_lock
         bounds_cache = getattr(self, "_slicer_bounds_cache", None)
         if bounds_cache is None:
             bounds_cache = {}
@@ -3370,45 +3407,58 @@ class DashboardPage(QWidget):
                     col = item.get("column")
                     if dataset is not None and col in dataset.schema:
                         cache_key = (ds_rev, col)
-                        cached_spec = bounds_cache.get(cache_key) if ds_rev is not None else None
+                        with bounds_lock:
+                            cached_spec = bounds_cache.get(cache_key) if ds_rev is not None else None
                         if cached_spec is not None:
                             spec.update(cached_spec)
                         else:
+                            # QT-09: Avoid blocking the live Qt UI thread on uncollected LazyFrame scans.
+                            _on_ui = False
+                            try:
+                                _app = QApplication.instance()
+                                _on_ui = (_app is not None and QThread.currentThread() == _app.thread()
+                                          and isinstance(getattr(dataset, "frame", None), pl.LazyFrame))
+                            except Exception:
+                                _on_ui = False
                             resolved_update: dict = {}
-                            dtype = dataset.schema.get(col)
-                            if dtype is not None and (dtype.is_temporal() if hasattr(dtype, "is_temporal") else dtype in (pl.Date, pl.Datetime)):
-                                _b_lf = dataset.frame.select(
-                                    pl.col(col).min().alias("__ly_lo"),
-                                    pl.col(col).max().alias("__ly_hi"),
-                                )
-                                try:
-                                    low, high = _b_lf.collect(engine="streaming").row(0)
-                                except Exception:
-                                    low, high = _b_lf.collect().row(0)
-                                _set_dt_bounds(resolved_update, low, high)
-                            elif dtype is not None and dtype.is_numeric():
-                                _b_lf = dataset.frame.select(
-                                    pl.col(col).min().alias("__ly_lo"),
-                                    pl.col(col).max().alias("__ly_hi"),
-                                )
-                                try:
-                                    low, high = _b_lf.collect(engine="streaming").row(0)
-                                except Exception:
-                                    low, high = _b_lf.collect().row(0)
-                                resolved_update.update({"min": low, "max": high,
-                                                        "step": 1 if dtype.is_integer() else 0.01,
-                                                        "bounds_kind": "numeric"})
-                            elif dtype in (pl.Utf8, pl.String):
-                                from services.filter_service import numeric_bounds
-                                b = numeric_bounds(dataset, col)
-                                if b.get("kind") == "datetime":
-                                    _set_dt_bounds(resolved_update, b.get("min"), b.get("max"))
+                            if _on_ui:
+                                self._schedule_async_slicer_bounds(dataset, ds_rev, col, bounds_cache)
+                            else:
+                                dtype = dataset.schema.get(col)
+                                if dtype is not None and (dtype.is_temporal() if hasattr(dtype, "is_temporal") else dtype in (pl.Date, pl.Datetime)):
+                                    _b_lf = dataset.frame.select(
+                                        pl.col(col).min().alias("__ly_lo"),
+                                        pl.col(col).max().alias("__ly_hi"),
+                                    )
+                                    try:
+                                        low, high = _b_lf.collect(engine="streaming").row(0)
+                                    except Exception:
+                                        low, high = _b_lf.collect().row(0)
+                                    _set_dt_bounds(resolved_update, low, high)
+                                elif dtype is not None and dtype.is_numeric():
+                                    _b_lf = dataset.frame.select(
+                                        pl.col(col).min().alias("__ly_lo"),
+                                        pl.col(col).max().alias("__ly_hi"),
+                                    )
+                                    try:
+                                        low, high = _b_lf.collect(engine="streaming").row(0)
+                                    except Exception:
+                                        low, high = _b_lf.collect().row(0)
+                                    resolved_update.update({"min": low, "max": high,
+                                                            "step": 1 if dtype.is_integer() else 0.01,
+                                                            "bounds_kind": "numeric"})
+                                elif dtype in (pl.Utf8, pl.String):
+                                    from services.filter_service import numeric_bounds
+                                    b = numeric_bounds(dataset, col)
+                                    if b.get("kind") == "datetime":
+                                        _set_dt_bounds(resolved_update, b.get("min"), b.get("max"))
                             if resolved_update:
                                 spec.update(resolved_update)
                                 if ds_rev is not None:
-                                    if len(bounds_cache) >= 64:
-                                        bounds_cache.clear()
-                                    bounds_cache[cache_key] = dict(resolved_update)
+                                    with bounds_lock:
+                                        if len(bounds_cache) >= 64:
+                                            bounds_cache.clear()
+                                        bounds_cache[cache_key] = dict(resolved_update)
                     elif not _df_is_empty(df_fallback) and col in list(df_fallback.columns):
                         from services.filter_service import numeric_bounds
                         b = numeric_bounds(df_fallback, col)
@@ -3420,19 +3470,37 @@ class DashboardPage(QWidget):
                     else:
                         m_fr, m_col = _find_model_frame_for_col(str(col or ""))
                         if m_fr is not None:
-                            m_schema = getattr(m_fr, "schema", {}) or {}
+                            _m_is_lazy = isinstance(m_fr, pl.LazyFrame)
+                            _m_on_ui = False
+                            if _m_is_lazy:
+                                try:
+                                    from PySide6.QtCore import QThread
+                                    from PySide6.QtWidgets import QApplication
+                                    _app = QApplication.instance()
+                                    _m_on_ui = bool(_app is not None and QThread.currentThread() == _app.thread())
+                                except Exception:
+                                    _m_on_ui = False
+                            m_schema = (m_fr.collect_schema() if _m_is_lazy else getattr(m_fr, "schema", {})) or {}
                             dtype = m_schema.get(m_col)
-                            if dtype is not None and (dtype.is_temporal() if hasattr(dtype, "is_temporal") else dtype in (pl.Date, pl.Datetime)):
-                                low, high = m_fr.select(
+                            if _m_is_lazy and _m_on_ui:
+                                # QT-09: Never collect a LazyFrame synchronously on the Qt UI thread.
+                                class _LazyModelProxy:
+                                    frame = m_fr
+                                    schema = m_schema
+                                self._schedule_async_slicer_bounds(_LazyModelProxy(), f"model:{id(m_fr)}", m_col, bounds_cache)
+                            elif dtype is not None and (dtype.is_temporal() if hasattr(dtype, "is_temporal") else dtype in (pl.Date, pl.Datetime)):
+                                _q = m_fr.select(
                                     pl.col(m_col).min().alias("__ly_lo"),
                                     pl.col(m_col).max().alias("__ly_hi"),
-                                ).row(0)
+                                )
+                                low, high = (_q.collect(engine="streaming") if _m_is_lazy else _q).row(0)
                                 _set_dt_bounds(spec, low, high)
                             elif dtype is not None and dtype.is_numeric():
-                                low, high = m_fr.select(
+                                _q = m_fr.select(
                                     pl.col(m_col).min().alias("__ly_lo"),
                                     pl.col(m_col).max().alias("__ly_hi"),
-                                ).row(0)
+                                )
+                                low, high = (_q.collect(engine="streaming") if _m_is_lazy else _q).row(0)
                                 spec.update({"min": low, "max": high,
                                              "step": 1 if dtype.is_integer() else 0.01,
                                              "bounds_kind": "numeric"})
@@ -3469,7 +3537,7 @@ class DashboardPage(QWidget):
             for pid, blob in (raw.items() if isinstance(raw, dict) else ())
             if isinstance(blob, dict)
         }
-        active_pid = str(self.bridge.get("active_page") or page_state.DEFAULT_PAGE_ID)
+        active_pid = str(self._page_state().get("active") or self.bridge.get("active_page") or page_state.DEFAULT_PAGE_ID)
         live_theme = page_state.extract_theme_from_bridge(self.bridge.get)
         if live_theme:
             out[active_pid] = live_theme
@@ -4066,7 +4134,6 @@ class DashboardPage(QWidget):
             except Exception:
                 log.debug("tab accent sync after page delete failed", exc_info=True)
             self._sync_page_title_toggle()
-            self._sync_page_layout_mode_toggle()
         self._sync_page_layout_mode_toggle()
         try:
             charts = self._active_page_charts()
@@ -4268,15 +4335,29 @@ class DashboardPage(QWidget):
         if isinstance(cached_n, int) and cached_n >= 0:
             n = cached_n
         else:
-            try:
-                import polars as pl
-                n = int(dataset.frame.select(pl.len()).collect(engine="streaming").item())
-            except Exception:
+            import polars as pl
+            _frame = getattr(dataset, "frame", None)
+            if isinstance(_frame, pl.DataFrame):
+                n = int(_frame.height)
+            else:
+                _on_ui = False
                 try:
-                    import polars as pl
-                    n = int(dataset.frame.select(pl.len()).collect().item())
+                    _app = QApplication.instance()
+                    _on_ui = (_app is not None and QThread.currentThread() == _app.thread()
+                              and isinstance(_frame, pl.LazyFrame))
                 except Exception:
-                    n = 0
+                    _on_ui = False
+                if _on_ui:
+                    # QT-09: Compute row count off the UI thread and populate cache asynchronously.
+                    self._schedule_async_row_count(dataset, rev)
+                    return int(self._row_count_cache[1]) if getattr(self, "_row_count_cache", None) else 0
+                try:
+                    n = int(_frame.select(pl.len()).collect(engine="streaming").item())
+                except Exception:
+                    try:
+                        n = int(_frame.select(pl.len()).collect().item())
+                    except Exception:
+                        n = 0
         try:
             if getattr(dataset, "_row_count", None) is None:
                 setattr(dataset, "_row_count", n)
@@ -4284,6 +4365,87 @@ class DashboardPage(QWidget):
             pass
         self._row_count_cache = (rev, n)
         return n
+
+    def _schedule_async_slicer_bounds(self, dataset, ds_rev, col: str, bounds_cache: dict) -> None:
+        """QT-09: Precompute slicer min/max bounds off the Qt UI thread."""
+        import threading
+        bounds_lock = getattr(self, "_slicer_bounds_lock", None)
+        if bounds_lock is None:
+            bounds_lock = threading.Lock()
+            self._slicer_bounds_lock = bounds_lock
+        pending = getattr(self, "_pending_bounds_keys", None)
+        if pending is None:
+            pending = set()
+            self._pending_bounds_keys = pending
+        key = (ds_rev, col)
+        with bounds_lock:
+            if key in pending:
+                return
+            pending.add(key)
+
+        def _bg():
+            try:
+                import polars as pl
+                resolved: dict = {}
+                dtype = dataset.schema.get(col)
+                if dtype is not None and (dtype.is_temporal() if hasattr(dtype, "is_temporal") else dtype in (pl.Date, pl.Datetime)):
+                    _b_lf = dataset.frame.select(pl.col(col).min().alias("__ly_lo"), pl.col(col).max().alias("__ly_hi"))
+                    try:
+                        low, high = _b_lf.collect(engine="streaming").row(0)
+                    except Exception:
+                        low, high = _b_lf.collect().row(0)
+                    if low is not None and high is not None:
+                        resolved.update({"min": str(low), "max": str(high), "bounds_kind": "datetime"})
+                elif dtype is not None and dtype.is_numeric():
+                    _b_lf = dataset.frame.select(pl.col(col).min().alias("__ly_lo"), pl.col(col).max().alias("__ly_hi"))
+                    try:
+                        low, high = _b_lf.collect(engine="streaming").row(0)
+                    except Exception:
+                        low, high = _b_lf.collect().row(0)
+                    resolved.update({"min": low, "max": high, "step": 1 if dtype.is_integer() else 0.01, "bounds_kind": "numeric"})
+                elif dtype in (pl.Utf8, pl.String):
+                    from services.filter_service import numeric_bounds
+                    b = numeric_bounds(dataset, col)
+                    if b.get("kind") == "datetime" and b.get("min") is not None and b.get("max") is not None:
+                        resolved.update({"min": str(b.get("min")), "max": str(b.get("max")), "bounds_kind": "datetime"})
+                if resolved and ds_rev is not None:
+                    with bounds_lock:
+                        if len(bounds_cache) >= 64:
+                            bounds_cache.clear()
+                        bounds_cache[key] = resolved
+            except Exception:
+                pass
+            finally:
+                pending.discard(key)
+
+        threading.Thread(target=_bg, name=f"ly-bounds-{col}", daemon=True).start()
+
+    def _schedule_async_row_count(self, dataset, rev) -> None:
+        """QT-09: Precompute dataset row count off the Qt UI thread."""
+        import threading
+        if getattr(self, "_pending_row_count_rev", None) == rev:
+            return
+        self._pending_row_count_rev = rev
+
+        def _bg():
+            try:
+                import polars as pl
+                try:
+                    n = int(dataset.frame.select(pl.len()).collect(engine="streaming").item())
+                except Exception:
+                    n = int(dataset.frame.select(pl.len()).collect().item())
+                try:
+                    setattr(dataset, "_row_count", n)
+                except Exception:
+                    pass
+                self._row_count_cache = (rev, n)
+            except Exception:
+                pass
+            finally:
+                if getattr(self, "_pending_row_count_rev", None) == rev:
+                    self._pending_row_count_rev = None
+
+        threading.Thread(target=_bg, name="ly-row-count", daemon=True).start()
 
     def cancel_workers(self) -> None:
         """Retire all active background QThreads owned by DashboardPage before teardown."""
@@ -4306,7 +4468,7 @@ class DashboardPage(QWidget):
                     retire_worker(w)
                 except Exception:
                     pass
-        for list_attr in ("_payload_col_workers", "_retiring_cloud_workers"):
+        for list_attr in ("_payload_col_workers", "_retiring_cloud_workers", "_retiring_workers"):
             ws = list(getattr(self, list_attr, None) or [])
             if hasattr(self, list_attr):
                 setattr(self, list_attr, [])
@@ -4504,26 +4666,51 @@ class DashboardPage(QWidget):
         except RuntimeError:
             return False
 
-    @staticmethod
-    def _cancel_worker(worker) -> None:
-        """Ask *worker* to stop and detach stale callbacks, if still running."""
+    def _cancel_worker(self, worker) -> None:
+        """Ask *worker* to stop, detach stale callbacks, and retain it until finished."""
         if worker is None:
             return
         try:
-            for sig_name in ("ready", "failed"):
-                sig = getattr(worker, sig_name, None)
-                if sig is not None:
-                    try:
-                        sig.disconnect()
-                    except (TypeError, RuntimeError):
-                        pass
             try:
                 import shiboken6 as _shb
                 if not _shb.isValid(worker):
                     return
             except Exception:
                 pass
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                for sig_name in ("ready", "failed", "finished_ok", "columns_ready", "progress"):
+                    sig = getattr(worker, sig_name, None)
+                    if sig is not None:
+                        try:
+                            sig.disconnect()
+                        except (TypeError, RuntimeError):
+                            pass
             if worker.isRunning():
+                # Keep a strong Python reference until QThread finishes so overwriting
+                # self._pushdown_worker / _inputs_worker / _preview_worker never lets
+                # CPython destroy a running QThread (Qt fatal abort).
+                retiring = getattr(self, "_retiring_workers", None)
+                if retiring is None:
+                    retiring = []
+                    self._retiring_workers = retiring
+                if worker not in retiring:
+                    retiring.append(worker)
+                    def _drop_w(tw=worker) -> None:
+                        try:
+                            retiring.remove(tw)
+                        except ValueError:
+                            pass
+                        try:
+                            tw.deleteLater()
+                        except RuntimeError:
+                            pass
+                    try:
+                        worker.finished.connect(_drop_w)
+                    except (TypeError, RuntimeError):
+                        pass
+                    if not worker.isRunning():
+                        _drop_w()
                 worker.requestInterruption()
         except RuntimeError:
             pass
@@ -5858,6 +6045,13 @@ class DashboardPage(QWidget):
             parent=None,
         )
         worker.ready.connect(self._on_pushdown_ready)
+        worker.failed.connect(
+            lambda tok, err: log.warning("SlicerPushdownWorker failed (token=%s): %s", tok, err)
+        )
+        worker.finished.connect(
+            lambda w=worker: setattr(self, "_pushdown_worker", None)
+            if getattr(self, "_pushdown_worker", None) is w else None
+        )
         worker.finished.connect(worker.deleteLater)
         self._pushdown_worker = worker
         worker.start()
@@ -6578,7 +6772,7 @@ class DashboardPage(QWidget):
             slicer = dict(source or {})
             spec = dict(slicer.get("spec") or {})
             widget = str(slicer.get("widget") or "").lower()
-            if widget in ("list", "dropdown", "search") and not spec.get("options"):
+            if widget in ("list", "dropdown", "pills", "search") and not spec.get("options"):
                 col_name = slicer.get("column")
                 try:
                     if dataset is not None and col_name in dataset.schema:
@@ -7517,7 +7711,7 @@ class DashboardPage(QWidget):
         for i, s in enumerate(slicers or []):
             if not isinstance(s, dict):
                 continue
-            if str(s.get("widget") or "").lower() not in ("list", "dropdown"):
+            if str(s.get("widget") or "").lower() not in ("list", "dropdown", "pills"):
                 continue
             try:
                 vals = None
@@ -8482,6 +8676,9 @@ class DashboardPage(QWidget):
     def showEvent(self, event) -> None:  # noqa: N802
         """Handle widget show initialization."""
         super().showEvent(event)
+        pending_mode = getattr(self, "_pending_theme_mode", None)
+        if pending_mode is not None:
+            self._apply_theme_change_now(pending_mode)
         if getattr(self, "_needs_refresh", False):
             self._needs_refresh = False
             self._refresh_charts()

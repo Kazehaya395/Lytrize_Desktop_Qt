@@ -13,7 +13,9 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import logging
+import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -43,7 +45,7 @@ ADDON_CATALOG: dict[str, AddonSpec] = {
         addon_id="snowflake",
         display_name="Snowflake Connector",
         summary="Official Apache-2.0 Snowflake Python driver with Arrow streaming.",
-        pip_packages=("snowflake-connector-python", "pyarrow"),
+        pip_packages=("snowflake-connector-python>=3.12.0,<5.0.0", "pyarrow>=18.0.0"),
         check_modules=("snowflake.connector",),
         size_hint="~90 MB",
         category="connector",
@@ -52,7 +54,7 @@ ADDON_CATALOG: dict[str, AddonSpec] = {
         addon_id="databricks",
         display_name="Databricks SQL Connector",
         summary="Official Apache-2.0 Databricks SQL Warehouse driver with Arrow streaming.",
-        pip_packages=("databricks-sql-connector", "pyarrow"),
+        pip_packages=("databricks-sql-connector>=3.0.0,<5.0.0", "pyarrow>=18.0.0"),
         check_modules=("databricks.sql",),
         size_hint="~85 MB",
         category="connector",
@@ -61,7 +63,7 @@ ADDON_CATALOG: dict[str, AddonSpec] = {
         addon_id="bigquery",
         display_name="Google BigQuery Connector",
         summary="Official Apache-2.0 Google Cloud BigQuery driver with Arrow streaming.",
-        pip_packages=("google-cloud-bigquery", "pyarrow"),
+        pip_packages=("google-cloud-bigquery>=3.25.0,<5.0.0", "pyarrow>=18.0.0"),
         check_modules=("google.cloud.bigquery",),
         size_hint="~65 MB",
         category="connector",
@@ -70,9 +72,14 @@ ADDON_CATALOG: dict[str, AddonSpec] = {
 
 
 def addons_root() -> pathlib.Path:
-    """Return ``<lytrize_system_dir>/addons``."""
+    """Return ``<lytrize_system_dir>/addons`` with owner-only permissions on POSIX."""
     root = get_lytrize_system_dir() / "addons"
     root.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(root, 0o700)
+        except OSError:
+            pass
     return root
 
 
@@ -118,7 +125,8 @@ def _effective_packages(packages: tuple[str, ...]) -> tuple[str, ...]:
     """Return only packages not already satisfied by the base runtime."""
     out: list[str] = []
     for pkg in packages:
-        mod = _SKIP_IF_PRESENT.get(pkg.strip().lower())
+        base_pkg = re.split(r"[<>=!~;\[\s]", pkg.strip(), maxsplit=1)[0].lower()
+        mod = _SKIP_IF_PRESENT.get(base_pkg)
         if mod and _module_available(mod):
             continue
         out.append(pkg)
@@ -268,7 +276,7 @@ def _resolve_installer_cmd(
     python_exe = sys.executable
     if not getattr(sys, "frozen", False) and _module_available("pip"):
         return [
-            python_exe, "-m", "pip", "install", "--upgrade", "--prefer-binary",
+            python_exe, "-m", "pip", "install", "--prefer-binary",
             "--target", str(target), "--no-warn-script-location", *extra_args, *packages,
         ]
 
@@ -276,7 +284,7 @@ def _resolve_installer_cmd(
         pip_exe = shutil.which(pip_name)
         if pip_exe:
             return [
-                pip_exe, "install", "--upgrade", "--prefer-binary",
+                pip_exe, "install", "--prefer-binary",
                 "--target", str(target), "--no-warn-script-location", *extra_args, *packages,
             ]
 
@@ -284,7 +292,7 @@ def _resolve_installer_cmd(
         py_ext = shutil.which("python3") or shutil.which("python")
         if py_ext:
             return [
-                py_ext, "-m", "pip", "install", "--upgrade", "--prefer-binary",
+                py_ext, "-m", "pip", "install", "--prefer-binary",
                 "--target", str(target), *extra_args, *packages,
             ]
     return None

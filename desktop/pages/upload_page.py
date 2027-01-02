@@ -66,16 +66,19 @@ class _CloudFileReadWorker(QThread):
             self.failed.emit(str(exc))
 
 
-_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
 
 
 def _neutralize_csv_cell(value: Any) -> Any:
     """Prefix spreadsheet formula triggers so exported CSV cells cannot execute."""
     if not isinstance(value, str) or not value:
         return value
-    if value[0] in _CSV_FORMULA_PREFIXES:
+    stripped = value.lstrip(" \t\r\n")
+    first_raw = value[0]
+    first_non_ws = stripped[0] if stripped else ""
+    if first_raw in _CSV_FORMULA_PREFIXES or first_non_ws in ("=", "+", "-", "@"):
         # Leave plain signed numeric strings (for example -42.5) untouched.
-        if value[0] in ("+", "-"):
+        if first_raw in ("+", "-") and value == stripped:
             rest = value[1:]
             if rest and all(ch.isdigit() or ch == "." for ch in rest) and rest.count(".") <= 1:
                 return value
@@ -84,7 +87,7 @@ def _neutralize_csv_cell(value: Any) -> Any:
 
 
 def _sanitize_df_for_csv(df: Any) -> Any:
-    """Return a copy of *df* with string cells neutralized against CSV formula injection."""
+    """Return a copy of *df* with string cells and headers neutralized against CSV formula injection."""
     if hasattr(df, "write_csv") and hasattr(df, "schema"):
         try:
             import polars as pl  # type: ignore
@@ -98,7 +101,20 @@ def _sanitize_df_for_csv(df: Any) -> Any:
                         .map_elements(_neutralize_csv_cell, return_dtype=pl.Utf8)
                         .alias(col_name)
                     )
-            return df.with_columns(exprs) if exprs else df
+            out = df.with_columns(exprs) if exprs else df
+            used_names: set[str] = set()
+            rename_map: dict[str, str] = {}
+            for col_name in out.columns:
+                safe_col = _neutralize_csv_cell(str(col_name))
+                cand = safe_col
+                suffix = 2
+                while cand in used_names:
+                    cand = f"{safe_col}_{suffix}"
+                    suffix += 1
+                used_names.add(cand)
+                if cand != col_name:
+                    rename_map[col_name] = cand
+            return out.rename(rename_map) if rename_map else out
         except Exception as exc:
             log.error("CSV formula sanitization failed for Polars frame: %s", exc)
             raise RuntimeError(f"CSV export aborted because formula sanitization failed: {exc}") from exc
@@ -107,6 +123,7 @@ def _sanitize_df_for_csv(df: Any) -> Any:
             out = df.copy()
             for col_name in out.select_dtypes(include=["object", "string", "category"]).columns:
                 out[col_name] = out[col_name].map(_neutralize_csv_cell)
+            out.columns = [_neutralize_csv_cell(str(c)) for c in out.columns]
             return out
         except Exception as exc:
             log.error("CSV formula sanitization failed for pandas frame: %s", exc)
@@ -610,10 +627,19 @@ class UploadPage(QWidget):
                 panel.set_settings_width(width)
 
     def _on_theme_changed(self, _mode: str) -> None:
-        """Re-resolve model header colors + repolish the view after a
-        dark/light toggle (the global QSS is palette-driven and updates
-        itself; only model-provided colors need an explicit reset)."""
+        """Re-resolve model header colors after a dark/light toggle (deferred when hidden)."""
+        if not self.isVisible():
+            self._pending_theme_mode = str(_mode or "")
+            return
+        self._pending_theme_mode = None
         self._model.on_theme_changed()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        """Flush any deferred theme update when Data Studio becomes visible."""
+        super().showEvent(event)
+        if getattr(self, "_pending_theme_mode", None) is not None:
+            self._pending_theme_mode = None
+            self._model.on_theme_changed()
 
     # -- Slots ---------------------------------------------------------------
 
@@ -940,14 +966,15 @@ class UploadPage(QWidget):
                     retire_worker(tw)
                 except Exception:
                     pass
-        retiring_cloud = getattr(self, "_retiring_cloud_workers", None)
-        if retiring_cloud:
-            for cw in list(retiring_cloud):
-                try:
-                    retire_worker(cw)
-                except Exception:
-                    pass
-            retiring_cloud.clear()
+        for retiring_attr in ("_retiring_cloud_workers", "_retiring_workers"):
+            retiring_list = getattr(self, retiring_attr, None)
+            if retiring_list:
+                for cw in list(retiring_list):
+                    try:
+                        retire_worker(cw)
+                    except Exception:
+                        pass
+                retiring_list.clear()
         for panel_attr in (
             "_descriptive_overview_panel",
             "_data_cleaner_panel",

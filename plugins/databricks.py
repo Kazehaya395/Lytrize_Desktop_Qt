@@ -23,6 +23,12 @@ _SKIP_CATALOGS = frozenset({"system", "information_schema", "__databricks_intern
 _SKIP_SCHEMAS = frozenset({"information_schema"})
 
 
+def _quote_ident(name: str) -> str:
+    """Safely backtick-quote a Databricks SQL identifier, rejecting control characters."""
+    cleaned = re.sub(r"[\x00-\x1f\x7f]", "", str(name or "")).strip()
+    return "`" + cleaned.replace("`", "``") + "`"
+
+
 def _clean_hostname(host: str) -> str:
     """Strip accidental scheme, path or trailing slash from a Databricks hostname."""
     raw = str(host or "").strip()
@@ -185,7 +191,7 @@ class DatabricksSource(SqlSource):
 
     def list_schemas(self, catalog: Optional[str] = None, *, conn=None) -> list[str]:
         cat = str(catalog or "").strip()
-        sql = f"SHOW SCHEMAS IN `{cat}`" if cat else "SHOW SCHEMAS"
+        sql = f"SHOW SCHEMAS IN {_quote_ident(cat)}" if cat else "SHOW SCHEMAS"
         frame = self._execute_to_polars(sql, conn=conn)
         if frame.height == 0:
             return []
@@ -273,18 +279,18 @@ class DatabricksSource(SqlSource):
         try:
             # Fast path 1: both catalog and schema provided
             if cat_param and schema_param:
-                frame = self._execute_to_polars(f"SHOW TABLES IN `{cat_param}`.`{schema_param}`", conn=conn)
+                frame = self._execute_to_polars(f"SHOW TABLES IN {_quote_ident(cat_param)}.{_quote_ident(schema_param)}", conn=conn)
                 return self._tables_from_frame(frame, catalog=cat_param, default_schema=schema_param)
 
             # Fast path 2: schema provided without catalog
             if schema_param and not cat_param:
-                frame = self._execute_to_polars(f"SHOW TABLES IN `{schema_param}`", conn=conn)
+                frame = self._execute_to_polars(f"SHOW TABLES IN {_quote_ident(schema_param)}", conn=conn)
                 return self._tables_from_frame(frame, catalog="", default_schema=schema_param)
 
             # Fast path 3: 1-query Unity Catalog discovery via system.information_schema.tables
             try:
                 if cat_param:
-                    safe_cat = cat_param.replace("'", "''")
+                    safe_cat = cat_param.replace("\\", "\\\\").replace("'", "''")
                     info_sql = (
                         "SELECT table_catalog, table_schema, table_name, table_type "
                         "FROM system.information_schema.tables "
@@ -314,7 +320,7 @@ class DatabricksSource(SqlSource):
                 out: list[dict[str, str]] = []
                 for sch in self.list_schemas(cat_param, conn=conn):
                     try:
-                        frame = self._execute_to_polars(f"SHOW TABLES IN `{cat_param}`.`{sch}`", conn=conn)
+                        frame = self._execute_to_polars(f"SHOW TABLES IN {_quote_ident(cat_param)}.{_quote_ident(sch)}", conn=conn)
                         out.extend(self._tables_from_frame(frame, catalog=cat_param, default_schema=sch))
                     except Exception:
                         continue
@@ -334,7 +340,7 @@ class DatabricksSource(SqlSource):
                         continue
                     for sch in schemas:
                         try:
-                            frame = self._execute_to_polars(f"SHOW TABLES IN `{cat}`.`{sch}`", conn=conn)
+                            frame = self._execute_to_polars(f"SHOW TABLES IN {_quote_ident(cat)}.{_quote_ident(sch)}", conn=conn)
                             out.extend(self._tables_from_frame(frame, catalog=cat, default_schema=sch))
                         except Exception:
                             continue

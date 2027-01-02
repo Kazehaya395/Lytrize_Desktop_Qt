@@ -1411,8 +1411,21 @@ class CombineDatasetsDialog(QDialog):
 
     def _on_add_database_source(self) -> None:
         """Open DatabaseDialog and stream the selected table/LyQL query into Unify."""
-        if self._db_fetch_worker is not None and self._db_fetch_worker.isRunning():
-            return
+        w_db = self._db_fetch_worker
+        if w_db is not None:
+            try:
+                import shiboken6 as _shb
+                alive = _shb.isValid(w_db)
+            except Exception:
+                alive = True
+            if alive:
+                try:
+                    if w_db.isRunning():
+                        return
+                except RuntimeError:
+                    self._db_fetch_worker = None
+            else:
+                self._db_fetch_worker = None
         from desktop.widgets.database_dialog import DatabaseDialog
 
         dlg = DatabaseDialog(self, accept_label="Add to Unify")
@@ -2404,8 +2417,21 @@ class CombineDatasetsDialog(QDialog):
 
     def _start_model_table_load(self, pending: list[dict]) -> None:
         """Load newly added model tables on a background QThread before accepting."""
-        if self._model_load_worker is not None and self._model_load_worker.isRunning():
-            return
+        w_ml = self._model_load_worker
+        if w_ml is not None:
+            try:
+                import shiboken6 as _shb
+                alive = _shb.isValid(w_ml)
+            except Exception:
+                alive = True
+            if alive:
+                try:
+                    if w_ml.isRunning():
+                        return
+                except RuntimeError:
+                    self._model_load_worker = None
+            else:
+                self._model_load_worker = None
         self.buttons.setEnabled(False)
         lbl = getattr(self, "lbl_preview", None)
         if lbl is not None:

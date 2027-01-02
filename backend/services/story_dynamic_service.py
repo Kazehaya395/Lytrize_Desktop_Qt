@@ -126,12 +126,21 @@ def _to_floats(values: Iterable[Any]) -> list[float]:
     return out
 
 
+def _is_valid_value(v: Any) -> bool:
+    # DC-02 canonical contract: None, empty string "" and float NaN are missing; exact case preserved.
+    if v is None or v == "":
+        return False
+    if isinstance(v, float) and math.isnan(v):
+        return False
+    return True
+
+
 def _compute_agg(func_name: str, values: list[Any]) -> Optional[float]:
     fn = func_name.strip().lower()
     if fn == "count":
-        return float(sum(1 for v in values if v is not None and v != ""))
+        return float(sum(1 for v in values if _is_valid_value(v)))
     if fn == "nunique":
-        return float(len({v for v in values if v is not None and v != ""}))
+        return float(len({v for v in values if _is_valid_value(v)}))
     nums = _to_floats(values)
     if not nums:
         return None
@@ -165,7 +174,7 @@ def _compute_rank(
 
     buckets: dict[str, list[Any]] = {}
     for g, v in zip(g_vals, v_vals):
-        if g is None or str(g).strip() == "":
+        if not _is_valid_value(g) or str(g).strip() == "":
             continue
         key = str(g)
         buckets.setdefault(key, []).append(v)

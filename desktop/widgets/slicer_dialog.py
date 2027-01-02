@@ -162,7 +162,7 @@ class SlicerDialog(QDialog):
         self.cb_widget = QComboBox()
         self.cb_widget.setToolTip(
             "How the value is picked. Only controls valid for the chosen\n"
-            "column type are offered (list, dropdown, search, slider, top_n).")
+            "column type are offered (list, dropdown, pills, search, slider, top_n).")
         lay.addWidget(_field_row("Control", self.cb_widget))
 
         self.cb_scope = QComboBox()
@@ -236,7 +236,7 @@ class SlicerDialog(QDialog):
         lay.addWidget(self._row_least)
 
         self.le_label = QLineEdit()
-        self.le_label.setPlaceholderText("Leave blank to use the column name")
+        self.le_label.setPlaceholderText("Leave blank for column name, or space to hide title")
         lay.addWidget(_field_row("Card title", self.le_label,
                                  "The heading shown on the slicer card."))
 
@@ -982,7 +982,7 @@ class SlicerDialog(QDialog):
             "scope": scope,
             "target": target,
             "targets": targets,
-            "label": self.le_label.text().strip(),
+            "label": (" " if (self.le_label.text() != "" and self.le_label.text().strip() == "") else self.le_label.text().strip()),
             "n": int(self.cb_topn.value()),
             "least": self.cb_least.currentText() == "Smallest",
             "affect_kpis": not self.chk_exclude_kpis.isChecked(),
@@ -992,8 +992,12 @@ class SlicerDialog(QDialog):
         """Refresh the widget."""
         try:
             column = self.cb_column.currentText()
-            title_txt = self.le_label.text().strip() or column or "Filter"
-            self.lbl_preview_head.setText(f"Preview — {title_txt}")
+            raw_lbl = self.le_label.text()
+            if raw_lbl != "" and raw_lbl.strip() == "":
+                self.lbl_preview_head.setText("Preview — (title hidden)")
+            else:
+                title_txt = raw_lbl.strip() or column or "Filter"
+                self.lbl_preview_head.setText(f"Preview — {title_txt}")
             self._paint_preview_style()
             if not column:
                 self.lbl_preview.setText("--")
@@ -1023,6 +1027,8 @@ class SlicerDialog(QDialog):
                 text += f" ... +{more} more"
             if widget == "search":
                 text = f"Live autocomplete & search (substring, /regex/, >N) across: {text}"
+            elif widget == "pills":
+                text = f"Horizontal pill buttons (click to toggle): {text}"
             self.lbl_preview.setText(text)
         except Exception:
             log.debug("slicer preview failed", exc_info=True)

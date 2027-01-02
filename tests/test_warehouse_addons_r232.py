@@ -1132,5 +1132,182 @@ class TestDatabricksR251UxAndQuoting(unittest.TestCase):
         self.assertIn('bg_transparent = bool(ts.get("ex_tab_bg_transparent", False))', ptb_src)
         self.assertIn('"ex_tab_bg_transparent"', ptb_src)
 
+    def test_r276_horizontal_pill_slicer(self) -> None:
+        from modules.canvas_geometry import best_fit_slicer_size
+        from modules.echarts_export import board_to_html
+
+        # slicer_service registry (source check to stay headless without polars)
+        ss_src = (REPO_ROOT / "backend" / "services" / "slicer_service.py").read_text(encoding="utf-8")
+        self.assertIn('"pills":    "in"', ss_src)
+        self.assertIn('_WIDGETS_FOR_DIMENSION = ("list", "dropdown", "pills", "search")', ss_src)
+        self.assertIn('_WIDGETS_FOR_MEASURE = ("list", "dropdown", "pills", "slider", "search", "top_n")', ss_src)
+
+        # canvas_geometry compact pill dimensions
+        w_frac, h_px = best_fit_slicer_size(
+            widget="pills", label="Season", options=["Autumn", "Spring", "Summer", "Winter"]
+        )
+        self.assertGreaterEqual(w_frac, 0.20)
+        self.assertLessEqual(w_frac, 0.42)
+        self.assertEqual(h_px, 84.0)
+
+        # HTML export renders .slicer-list.slicer-pills with checkbox inputs and pill CSS
+        doc = {
+            "version": 1,
+            "title": "Pill Slicer Test",
+            "page": {"width": 1200, "height": 720, "background": "#ffffff"},
+            "objects": [
+                {
+                    "id": "s1",
+                    "kind": "slicer",
+                    "geometry": {"x": 20, "y": 20, "w": 420, "h": 84},
+                    "properties": {
+                        "uid": "s_season",
+                        "index": 0,
+                        "column": "Season",
+                        "label": "Season",
+                        "widget": "pills",
+                        "values": ["Autumn", "Spring", "Summer", "Winter"],
+                        "selected": ["Summer"],
+                    },
+                }
+            ],
+        }
+        html_out = board_to_html(doc)
+        self.assertIn('class="slicer-list slicer-pills"', html_out)
+        self.assertIn('value="Summer" checked', html_out)
+        self.assertIn('.slicer-list.slicer-pills span{', html_out)
+        self.assertIn('.slicer-list.slicer-pills input:checked+span{', html_out)
+
+        # Live filter JS, report editor, dialog, dashboard_page and workers wiring
+        lf_src = (REPO_ROOT / "backend" / "assets" / "echarts" / "lytrize_live_filter.js").read_text(encoding="utf-8")
+        self.assertIn('widget !== "pills"', lf_src)
+
+        re_src = (REPO_ROOT / "backend" / "modules" / "report_editor.py").read_text(encoding="utf-8")
+        self.assertIn("if (widget === 'list' || widget === 'pills')", re_src)
+        self.assertIn("list.className = 'slicer-list slicer-pills';", re_src)
+
+        dp_src = (REPO_ROOT / "desktop" / "pages" / "dashboard_page.py").read_text(encoding="utf-8")
+        self.assertIn('("list", "dropdown", "pills", "search")', dp_src)
+        self.assertIn('("list", "dropdown", "pills")', dp_src)
+
+        wk_src = (REPO_ROOT / "desktop" / "workers.py").read_text(encoding="utf-8")
+        self.assertGreaterEqual(wk_src.count('("list", "dropdown", "pills", "search")'), 2)
+
+    def test_r277_live_test_fixes(self) -> None:
+        from modules.canvas_geometry import STORY_MIN_W
+        from modules.echarts_export import board_to_html
+        import desktop.widgets.tile_geometry as tg
+
+        # 1. tile_geometry re-exports STORY_MIN_W
+        self.assertTrue(hasattr(tg, "STORY_MIN_W"))
+        self.assertEqual(tg.STORY_MIN_W, STORY_MIN_W)
+
+        # 2. report_editor initializes empty array for unchecked checkboxes/pills
+        re_src = (REPO_ROOT / "backend" / "modules" / "report_editor.py").read_text(encoding="utf-8")
+        self.assertIn("if (!Array.isArray(payload[role])) payload[role] = [];", re_src)
+        self.assertIn("var hideTitle = rawLabel.length > 0 && rawLabel.trim() === '';", re_src)
+        self.assertIn("slicerBox.classList.add('slicer-no-title');", re_src)
+
+        # 3. Space-only slicer title collapses title area completely in HTML export + service + dialog
+        ss_src = (REPO_ROOT / "backend" / "services" / "slicer_service.py").read_text(encoding="utf-8")
+        self.assertIn('elif _lbl_raw.strip() == "":', ss_src)
+        self.assertIn('_lbl_final = " "', ss_src)
+
+        sd_src = (REPO_ROOT / "desktop" / "widgets" / "slicer_dialog.py").read_text(encoding="utf-8")
+        self.assertIn('if (self.le_label.text() != "" and self.le_label.text().strip() == "")', sd_src)
+
+        doc = {
+            "version": 1,
+            "title": "Hidden Slicer Title Test",
+            "page": {"width": 1200, "height": 720, "background": "#ffffff"},
+            "objects": [
+                {
+                    "id": "s1",
+                    "kind": "slicer",
+                    "geometry": {"x": 20, "y": 20, "w": 420, "h": 72},
+                    "properties": {
+                        "uid": "s_store",
+                        "index": 0,
+                        "column": "store_location",
+                        "label": " ",
+                        "widget": "pills",
+                        "values": ["Astoria", "Hell's Kitchen", "Lower Manhattan"],
+                        "selected": [],
+                    },
+                },
+                {
+                    "id": "s2",
+                    "kind": "slicer",
+                    "geometry": {"x": 460, "y": 20, "w": 260, "h": 72},
+                    "properties": {
+                        "uid": "s_cat",
+                        "index": 1,
+                        "column": "product_category",
+                        "label": "product_category",
+                        "widget": "dropdown",
+                        "values": ["Coffee", "Tea"],
+                        "selected": [],
+                    },
+                },
+            ],
+        }
+        html_out = board_to_html(doc)
+        self.assertIn('<div class="slicer slicer-no-title">', html_out)
+        self.assertIn(".slicer.slicer-no-title .slicer-title{display:none}", html_out)
+        self.assertIn(".slicer.slicer-no-title .slicer-body{margin-top:0 !important;height:100%}", html_out)
+        self.assertIn('<b class="slicer-title"></b>', html_out)
+        self.assertIn('<b class="slicer-title">product_category</b>', html_out)
+
+        # 4. Page tab button image persistence across resize and canvas operations
+        dp_src = (REPO_ROOT / "desktop" / "pages" / "dashboard_page.py").read_text(encoding="utf-8")
+        self.assertIn("def _sync_active_page_theme_keys(self, updates: dict) -> None:", dp_src)
+        self.assertIn('self._sync_active_page_theme_keys({\n            "ex_tab_image": uri,', dp_src)
+        self.assertIn('active_pid = str(self._page_state().get("active") or self.bridge.get("active_page") or page_state.DEFAULT_PAGE_ID)', dp_src)
+
+        ptb_src = (REPO_ROOT / "desktop" / "widgets" / "page_tab_bar.py").read_text(encoding="utf-8")
+        self.assertNotIn('if is_active and not val and str(btn_style.get(k) or "").strip():', ptb_src)
+        self.assertIn('if not self._active_pid and self._pages:', ptb_src)
+
+    def test_r278_production_audit_and_ui_polish(self) -> None:
+        dp_src = (REPO_ROOT / "desktop" / "pages" / "dashboard_page.py").read_text(encoding="utf-8")
+        self.assertIn('"Canvas Image", expanded=False, icon="canvas.background_image"', dp_src)
+        self.assertNotIn('"Background Image", expanded=False, icon="canvas.background_image"', dp_src)
+
+        prof_src = (REPO_ROOT / "desktop" / "pages" / "profile_page.py").read_text(encoding="utf-8")
+        self.assertNotIn("self.btn_backup.setIcon(", prof_src)
+        self.assertNotIn("self.btn_restore.setIcon(", prof_src)
+        self.assertNotIn("self.btn_export_blueprint.setIcon(", prof_src)
+        self.assertNotIn("self.btn_import_blueprint.setIcon(", prof_src)
+
+        cc_src = (REPO_ROOT / "desktop" / "widgets" / "code_completer.py").read_text(encoding="utf-8")
+        self.assertIn("QTimer.singleShot(10, self, lambda: self.trigger(force=False))", cc_src)
+        self.assertIn("QTimer.singleShot(120, self, self._hide_if_unfocused)", cc_src)
+
+        db_src = (REPO_ROOT / "desktop" / "widgets" / "database_dialog.py").read_text(encoding="utf-8")
+        self.assertIn("QTimer.singleShot(0, self, lambda: self._scroll_area.ensureWidgetVisible(self.preview_box, 0, 12))", db_src)
+
+        gi_src = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
+        self.assertIn("docs/experimental_lyra/", gi_src)
+
+    def test_r280_lazy_theme_switching_perf(self) -> None:
+        th_src = (REPO_ROOT / "desktop" / "theme.py").read_text(encoding="utf-8")
+        self.assertIn("_PALETTE_CACHE:", th_src)
+        self.assertIn("_QSS_CACHE:", th_src)
+        self.assertIn("if hints.colorScheme() != scheme:", th_src)
+
+        for rel in (
+            "desktop/pages/dashboard_page.py",
+            "desktop/pages/analysis_page.py",
+            "desktop/pages/upload_page.py",
+        ):
+            src = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn("if not self.isVisible():", src, rel)
+            self.assertIn("_pending_theme_mode", src, rel)
+            self.assertIn("def showEvent(", src, rel)
+
+        base_src = (REPO_ROOT / "desktop" / "widgets" / "analysis_settings" / "base.py").read_text(encoding="utf-8")
+        self.assertIn("sec_css = group_label_style()", base_src)
+        self.assertIn("if w.styleSheet() != sec_css:", base_src)
+
 if __name__ == "__main__":
     unittest.main()

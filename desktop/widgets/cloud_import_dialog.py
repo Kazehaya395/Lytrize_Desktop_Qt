@@ -663,10 +663,23 @@ class ImportSourceDialog(QDialog):
 
     def _on_cancel(self) -> None:
         """Handle the cancel event."""
-        if self._worker is not None and self._worker.isRunning():
-            self._worker.request_cancel()
-            self.lbl_progress.setText("Cancelling…")
-            return
+        w = self._worker
+        if w is not None:
+            try:
+                import shiboken6 as _shb
+                alive = _shb.isValid(w)
+            except Exception:
+                alive = True
+            if alive:
+                try:
+                    if w.isRunning():
+                        w.request_cancel()
+                        self.lbl_progress.setText("Cancelling…")
+                        return
+                except RuntimeError:
+                    self._worker = None
+            else:
+                self._worker = None
         self.reject()
 
     def _wait_retiring_workers(self) -> None:

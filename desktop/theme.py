@@ -226,10 +226,18 @@ def resolve_color(name, mode=None):
     return shared.get(name, ACCENT)
 
 
+_PALETTE_CACHE: dict[str, "QPalette"] = {}
+_QSS_CACHE: dict[str, str] = {}
+
+
 # QPalette (covers native widgets not reached by QSS)
 def build_palette(mode=None):
-    """Build palette."""
-    t = mode_tokens(mode)
+    """Build palette (cached per mode to avoid rebuilding QColor objects on toggle)."""
+    key = mode if mode in THEMES else _current_mode
+    cached = _PALETTE_CACHE.get(key)
+    if cached is not None:
+        return QPalette(cached)
+    t = mode_tokens(key)
     pal = QPalette()
     c = QColor
     pal.setColor(QPalette.Window, c(t["window_bg"]))
@@ -263,6 +271,7 @@ def build_palette(mode=None):
     # BOTH modes, whereas the previous text_faint mapping was unreadable.
     pal.setColor(QPalette.Dark, c(t["text_muted"]))
     pal.setColor(QPalette.Shadow, c(t["text_faint"]))
+    _PALETTE_CACHE[key] = QPalette(pal)
     return pal
 
 
@@ -270,9 +279,13 @@ def build_palette(mode=None):
 def build_qss(mode=None):
     # The main stylesheet uses palette() role references where possible and
     # mode_tokens(mode) for mode-specific contrast tokens.
-    """Build qss."""
-    t = mode_tokens(mode)
-    is_dark = (mode or _current_mode) == "dark"
+    """Build qss (cached per mode so toggles skip repeated string assembly)."""
+    key = mode if mode in THEMES else _current_mode
+    cached = _QSS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    t = mode_tokens(key)
+    is_dark = key == "dark"
     delta_up = "#34d399" if is_dark else "#059669"
     qss = f"""
 /* ---- Window shell ---- */
@@ -552,6 +565,8 @@ QRadioButton::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT};
 QProgressBar {{ background: palette(midlight); border: none; border-radius: 2px; }}
 QProgressBar::chunk {{ background: {ACCENT}; border-radius: 2px; }}
 """
+    _QSS_CACHE[key] = qss
+    return qss
 
 
 FULL_QSS = build_qss(_DEFAULT_MODE)
@@ -745,7 +760,9 @@ def apply_theme(app, mode=None):
     try:
         from PySide6.QtCore import Qt
         scheme = Qt.ColorScheme.Dark if mode == "dark" else Qt.ColorScheme.Light
-        app.styleHints().setColorScheme(scheme)
+        hints = app.styleHints()
+        if hints.colorScheme() != scheme:
+            hints.setColorScheme(scheme)
     except Exception:
         pass
     _sync_icon_theme_for_mode(mode)

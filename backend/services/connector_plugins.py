@@ -342,13 +342,20 @@ def _check_plugin_permissions(path: Path) -> None:
             if (st.st_mode & stat.S_IWOTH) or ((st.st_mode & stat.S_IWGRP) and not bundled):
                 if bundled:
                     log.warning(
-                        "Bundled plugin path %s is world-writable; loading bundled connector anyway.",
+                        "Bundled plugin path %s is world-writable (e.g. NTFS/exFAT mount); loading bundled connector.",
                         target,
                     )
                 else:
-                    raise PermissionError(
-                        f"Refusing to load plugin from world-writable path: {target}"
-                    )
+                    allow_ww = str(os.environ.get("LYTRIZE_ALLOW_WORLD_WRITABLE_PLUGINS", "") or "").strip().lower() in ("1", "true", "yes")
+                    if allow_ww:
+                        log.warning(
+                            "External plugin path %s is world-writable; loading due to LYTRIZE_ALLOW_WORLD_WRITABLE_PLUGINS=1.",
+                            target,
+                        )
+                    else:
+                        raise PermissionError(
+                            f"Refusing to load plugin from world-writable path: {target}"
+                        )
             if euid is not None and st.st_uid not in (euid, 0):
                 if bundled:
                     log.warning(

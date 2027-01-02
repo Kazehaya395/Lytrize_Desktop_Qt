@@ -47,7 +47,8 @@ class TestBoardHistoryMediaInterning(unittest.TestCase):
             elapsed = time.monotonic() - t0
 
             # With content-addressed interning, 30 snapshots stay tiny instead of ~170 MB.
-            self.assertLess(hist.total_bytes, 250_000)
+            self.assertLess(hist.total_bytes - hist.media_pool_bytes, 250_000)
+            self.assertLess(hist.total_bytes, len(gif_uri) + 250_000)
             self.assertEqual(len(hist._media_pool), 1)
             self.assertLess(elapsed, 5.0)
             self.assertGreater(hist.disk_entry_count, 0)

@@ -1135,7 +1135,7 @@ class DatabaseDialog(QDialog):
         self._set_status(f"Preview loaded ({len(rows)} rows, {len(cols)} columns).")
         self._fit_dialog_height()
         if getattr(self, "_scroll_area", None) is not None:
-            QTimer.singleShot(0, lambda: self._scroll_area.ensureWidgetVisible(self.preview_box, 0, 12))
+            QTimer.singleShot(0, self, lambda: self._scroll_area.ensureWidgetVisible(self.preview_box, 0, 12))
 
     def _on_preview_failed(self, message: str) -> None:
         self.preview_box.setVisible(False)

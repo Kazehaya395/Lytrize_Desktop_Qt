@@ -53,15 +53,23 @@ def _intern_media(value: Any, pool: dict[str, str]) -> Any:
     return copy.deepcopy(value)
 
 
-def _hydrate_media(value: Any, pool: dict[str, str]) -> Any:
+def _hydrate_media(value: Any, pool: dict[str, str], disk_pool: Optional[dict[str, tuple[str, int]]] = None) -> Any:
     """Restore interned media references back to their original data: URIs."""
     if isinstance(value, dict):
         if len(value) == 1 and _MEDIA_REF_KEY in value:
             digest = value[_MEDIA_REF_KEY]
-            return pool.get(digest, "")
-        return {k: _hydrate_media(v, pool) for k, v in value.items()}
+            if digest in pool:
+                return pool[digest]
+            if disk_pool and digest in disk_pool:
+                dpath, _raw_len = disk_pool[digest]
+                try:
+                    return zlib.decompress(Path(dpath).read_bytes()).decode("utf-8")
+                except Exception:
+                    return ""
+            return ""
+        return {k: _hydrate_media(v, pool, disk_pool) for k, v in value.items()}
     if isinstance(value, list):
-        return [_hydrate_media(v, pool) for v in value]
+        return [_hydrate_media(v, pool, disk_pool) for v in value]
     return value
 
 
@@ -120,6 +128,7 @@ class BoardHistory:
         self._seq: int = 0
         self._closed: bool = False
         self._media_pool: dict[str, str] = {}
+        self._media_disk_pool: dict[str, tuple[str, int]] = {}
         if self._use_disk_cache:
             atexit.register(self.close)
 
@@ -136,8 +145,16 @@ class BoardHistory:
         return bool(self._redo)
 
     @property
+    def media_pool_ram_bytes(self) -> int:
+        return sum(len(v) for v in self._media_pool.values())
+
+    @property
+    def media_pool_bytes(self) -> int:
+        return self.media_pool_ram_bytes + sum(sz for _, sz in self._media_disk_pool.values())
+
+    @property
     def total_bytes(self) -> int:
-        return sum(self._undo_sizes) + sum(self._redo_sizes)
+        return sum(self._undo_sizes) + sum(self._redo_sizes) + self.media_pool_bytes
 
     @property
     def memory_entry_count(self) -> int:
@@ -265,7 +282,7 @@ class BoardHistory:
         for e, sz in zip(self._redo, self._redo_sizes):
             if _SENTINEL_DISK not in e:
                 total += sz
-        return total
+        return total + self.media_pool_ram_bytes
 
     def _spill_excess_memory(self) -> None:
         if not self._use_disk_cache or self._closed:
@@ -291,6 +308,21 @@ class BoardHistory:
         ):
             _spill_from(self._redo, self._redo_sizes, protect_tail=2)
             _spill_from(self._undo, self._undo_sizes, protect_tail=2)
+            if self._memory_bytes() > self._max_memory_bytes and self._media_pool:
+                cache_dir = self._ensure_cache_dir()
+                if cache_dir is not None:
+                    for digest in list(self._media_pool.keys()):
+                        if self._memory_bytes() <= self._max_memory_bytes:
+                            break
+                        blob = self._media_pool[digest]
+                        target = cache_dir / f"media_{digest}.zlib"
+                        try:
+                            compressed = zlib.compress(blob.encode("utf-8"), level=1)
+                            target.write_bytes(compressed)
+                            self._media_disk_pool[digest] = (str(target), len(blob))
+                            del self._media_pool[digest]
+                        except Exception:
+                            pass
 
     def _drop_entry(self, stack: list[dict[str, Any]], sizes: list[int], index: int) -> None:
         entry = stack.pop(index)
@@ -318,6 +350,7 @@ class BoardHistory:
             del self._redo_sizes[:drop]
 
         self._spill_excess_memory()
+        self._prune_media_pool()
 
         while self.total_bytes > self._max_bytes:
             if protect == "undo":
@@ -334,7 +367,7 @@ class BoardHistory:
                     self._drop_entry(self._redo, self._redo_sizes, 0)
                 else:
                     break
-        self._prune_media_pool()
+            self._prune_media_pool()
 
     def _prune_media_pool(self) -> None:
         """Drop interned media blobs no longer referenced by any undo or redo entry."""
@@ -348,11 +381,19 @@ class BoardHistory:
         stale = [digest for digest in self._media_pool if digest not in live_refs]
         for digest in stale:
             del self._media_pool[digest]
+        stale_disk = [digest for digest in self._media_disk_pool if digest not in live_refs]
+        for digest in stale_disk:
+            dpath, _ = self._media_disk_pool.pop(digest)
+            try:
+                Path(dpath).unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def clear(self) -> None:
         self._clear_stack(self._undo, self._undo_sizes)
         self._clear_stack(self._redo, self._redo_sizes)
         self._media_pool.clear()
+        self._media_disk_pool.clear()
         self._last_ts = 0.0
         self._last_coalesce_key = None
 

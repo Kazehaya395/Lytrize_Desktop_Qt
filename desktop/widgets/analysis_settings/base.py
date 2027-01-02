@@ -1146,6 +1146,8 @@ def restyle_tree(root):
     except Exception:
         mode = "light"
     auto_ink = '#f8fafc' if mode == 'dark' else '#111827'
+    sec_css = group_label_style()
+    lbl_css = label_style()
     try:
         for w in root.findChildren(QWidget):
             try:
@@ -1153,15 +1155,17 @@ def restyle_tree(root):
             except Exception:
                 role = None
             if role == 'section':
-                w.setStyleSheet(group_label_style())
+                if w.styleSheet() != sec_css:
+                    w.setStyleSheet(sec_css)
             elif role == 'label':
-                w.setStyleSheet(label_style())
+                if w.styleSheet() != lbl_css:
+                    w.setStyleSheet(lbl_css)
             elif role == 'preview':
                 args = getattr(w, '_preview_font_args', None)
                 if args:
                     apply_preview_font(w, *args)
-                else:
-                    w.setStyleSheet(label_style())
+                elif w.styleSheet() != lbl_css:
+                    w.setStyleSheet(lbl_css)
             elif role == 'swatch':
                 try:
                     fn = getattr(w, '_retint', None)

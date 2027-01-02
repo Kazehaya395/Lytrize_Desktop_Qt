@@ -72,7 +72,7 @@ Used in **Column Manager** (Calculated Columns) and inside **New Table** (pre-gr
 | Function | Signature | Description & Example |
 | :--- | :--- | :--- |
 | `IF` | `IF(cond, then_val[, else_val])` | Conditional branch (nestable; 2-argument form defaults `else_val` to `NULL`). `IF(Score >= 75, "High", "Moderate")` |
-| `IFERROR` | `IFERROR(expr, fallback)` | Returns `fallback` when `expr` evaluates to `NULL`, `NaN` or `±Inf`. `IFERROR(Profit / Revenue, 0)` |
+| `IFERROR` | `IFERROR(expr, fallback)` | Alias for `COALESCE(expr, fallback)`; returns `fallback` when `expr` evaluates to `NULL`. Pair with `DIVIDE(num, den, fallback)` when guarding zero divisors. `IFERROR(DIVIDE(Profit, Revenue, NULL), 0)` |
 | `AND` | `AND(c1, c2, ...)` | `TRUE` only if all conditions are `TRUE`. `AND(Solar < 5, Wind < 8)` |
 | `OR` | `OR(c1, c2, ...)` | `TRUE` if any condition is `TRUE`. `OR(Rain > 20, Snow > 5)` |
 | `NOT` | `NOT(cond)` | Logical negation. `NOT(IsCancelled)` |
@@ -106,8 +106,8 @@ Used in **Column Manager** (Calculated Columns) and inside **New Table** (pre-gr
 | `WEEK` | `WEEK(d)` | ISO week number (`1` to `53`). `WEEK(OrderDate)` |
 | `WEEKDAY` | `WEEKDAY(d)` | Weekday (`1` = Monday ... `7` = Sunday). `WEEKDAY(OrderDate)` |
 | `HOUR` | `HOUR(dt)` | Hour of day (`0` to `23`). `HOUR(Timestamp)` |
-| `DATE_DIFF` | `DATE_DIFF(start, end, unit='days')` | Elapsed time between two dates (`'days'`, `'hours'`, `'minutes'`, `'seconds'`, `'weeks'`). `DATE_DIFF(OrderDate, ShipDate, "days")` |
-| `DATE_ADD` | `DATE_ADD(d, amount, unit='days')` | Shift date by `amount` (`'days'`, `'weeks'`, `'months'`, `'years'`). `DATE_ADD(InvoiceDate, 30, "days")` |
+| `DATE_DIFF` | `DATE_DIFF(start, end, unit='days')` | Elapsed time between two dates (`'days'`, `'weeks'`, `'hours'`, `'minutes'`, `'seconds'`, `'months'`, `'years'`). `DATE_DIFF(OrderDate, ShipDate, "days")` |
+| `DATE_ADD` | `DATE_ADD(d, amount, unit='days')` | Shift date by `amount` (`'days'`, `'weeks'`, `'months'`, `'years'`, `'hours'`; unit-aware bounds enforced, unknown units raise `ValueError`). `DATE_ADD(InvoiceDate, 30, "days")` |
 | `DATE_TRUNC` | `DATE_TRUNC(d, every='1mo')` | Truncate date/timestamp to bucket (`'1d'`, `'1w'`, `'1mo'`, `'1q'`, `'1y'`). `DATE_TRUNC(OrderDate, "1mo")` |
 
 #### Column-Wide Aggregates & Window / Rolling Functions (25 functions & aliases)
@@ -191,7 +191,7 @@ Create filter-context-aware Semantic Metric Measures in **Data Studio -> Metrics
 - **Qualified column:** `Sales.Revenue` or ``Sales.`Net Revenue` `` (recommended in multi-table models)
 - **Unqualified column:** `Revenue` (resolves against the model's default fact table)
 - **Saved Measure Composition:** Reference another saved metric by `[Metric Name]` (e.g., `DIVIDE([Gross Profit], [Total Revenue])`). Circular references are automatically detected and blocked at compile time.
-- **Metric Polarity (`MetricSpec.polarity`):** Set `higher_is_better`, `lower_is_better` (e.g., Churn Rate, Error Cost) or `neutral` so KPI delta badges color improvements green and regressions red accurately.
+- **Metric Polarity (`MetricSpec.polarity`):** Set `higher_better`, `lower_better` (e.g., Churn Rate, Error Cost) or `neutral` so KPI delta badges color improvements green and regressions red accurately.
 
 ### 5.2 Base & Conditional Aggregate Functions
 | Function | Description |
@@ -203,7 +203,6 @@ Create filter-context-aware Semantic Metric Measures in **Data Studio -> Metrics
 | `COUNT(col)` | Count of non-null values |
 | `COUNT_ROWS(Table)` / `COUNTROWS(Table)` | Total row count of table |
 | `COUNT_DISTINCT(col)` / `DISTINCTCOUNT(col)` / `NUNIQUE(col)` | Unique non-null, non-`NaN` values |
-| `STD(col)` / `STDEV(col)` / `VAR(col)` | Standard deviation / Variance |
 | `SUM_IF(col, cond)` / `SUMIF(col, cond)` | Conditional sum over rows matching `cond` |
 | `COUNT_IF(cond)` / `COUNTIF(cond)` | Conditional count over rows matching `cond` |
 | `AVG_IF(col, cond)` / `AVGIF(col, cond)` / `AVERAGEIF(col, cond)` | Conditional mean over rows matching `cond` |
@@ -227,13 +226,12 @@ Evaluate a row-level expression (including `RELATED(Dim.Col)`) over a table befo
 Requires a marked Date Table (or auto-detected date column):
 - `TOTALYTD(expr, DateCol)` / `TOTALQTD(expr, DateCol)` / `TOTALMTD(expr, DateCol)`
 - `SAMEPERIODLASTYEAR(expr, DateCol)`
-- `PREVIOUSMONTH(expr, DateCol)` / `PREVIOUSQUARTER(expr, DateCol)` / `PREVIOUSYEAR(expr, DateCol)`
-- `DATEADD(expr, DateCol, offset, unit)` (`"day"`, `"month"`, `"quarter"`, `"year"`)
+- `PREVIOUSMONTH(expr, DateCol)` / `PREVIOUSQUARTER(expr, DateCol)` / `SAMEPERIODLASTYEAR(expr, DateCol)`
 - `ROLLING_AVG(expr, DateCol, window)` / `MOVING_AVG(expr, DateCol, window)`
 - `ROLLING_SUM(expr, DateCol, window)` / `MOVING_SUM(expr, DateCol, window)`
 
 ### 5.6 Post-Aggregation & Row-Condition Logic
-- Combine any aggregate or measure results with `+`, `-`, `*`, `/`, `DIVIDE(a, b, fallback)`, `IF(cond, a[, b])`, `IFERROR(expr, fallback)`, `ABS(x)`, `ROUND(x, n)`, `CLAMP(x, lo, hi)` and `COALESCE(a, b)`.
+- Combine any aggregate or measure results with `+`, `-`, `*`, `/`, `DIVIDE(a, b, fallback)`, `IF(cond, a[, b])`, `IFERROR(expr, fallback)`, `ABS(x)`, `ROUND(x, n)`, `CEIL(x)`, `FLOOR(x)`, `POWER(x, y)`, `SQRT(x)`, `MIN(a, b)`, `MAX(a, b)` and `COALESCE(a, b)` (use `CLAMP` in **LyCalc · Row** or Derived Table post-agg formulas).
 - **Row-Condition `IF` inside Measures:** `IF(row_cond, agg_then[, agg_else])` automatically rewrites row-level boolean conditions into filtered aggregate branches, so patterns like `IF(Region = "EU", SUM(Revenue), 0)` evaluate cleanly without manual `CALCULATE` boilerplate.
 
 ## 6. Worked Examples
@@ -284,7 +282,7 @@ DIVIDE(
 ```text
 DIVIDE(
     SUM(Sales.Revenue),
-    CALCULATE(SUM(Sales.Revenue), ALLSELECTED(Products.Category)),
+    DIVIDE(SUM(Sales.Revenue), ALLSELECTED(SUM(Sales.Revenue))),
     0
 )
 ```

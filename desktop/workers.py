@@ -1131,7 +1131,7 @@ class ReportInputsWorker(QThread):
                     if not isinstance(s, dict):
                         continue
                     if str(s.get("widget") or s.get("widget_kind") or "").lower() \
-                            not in ("list", "dropdown", "search"):
+                            not in ("list", "dropdown", "pills", "search"):
                         continue
                     try:
                         column = str(s.get("column") or "")
@@ -1600,7 +1600,7 @@ class SlicerPushdownWorker(QThread):
                 if not isinstance(s, dict):
                     continue
                 w = str(s.get("widget") or s.get("widget_kind") or "").lower()
-                if w not in ("list", "dropdown", "search"):
+                if w not in ("list", "dropdown", "pills", "search"):
                     continue
                 col = str(s.get("column") or "")
                 suid = str(s.get("uid") or f"slicer-{idx}")

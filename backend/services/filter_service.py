@@ -197,26 +197,51 @@ def _parse_numeric_text_scalar(val: Any) -> Optional[float]:
     s = str(val).strip()
     if not s:
         return None
+    # DC-05: Strict shared locale-aware numeric parser (accounting parens, trailing minus,
+    # space/NBSP thousands, EU/US decimal & thousands separators).
     neg = False
     if s.startswith("(") and s.endswith(")") and len(s) > 2:
         neg = True
         s = s[1:-1].strip()
-    # Strip common currency symbols, ISO prefixes, spaces, commas, and trailing %
+    if s.endswith("-"):
+        neg = True
+        s = s[:-1].strip()
     for tok in ("USD", "EUR", "GBP", "INR", "JPY", "CHF", "AUD", "CAD"):
         if s.upper().startswith(tok):
             s = s[len(tok):].strip()
-    s = s.lstrip("$€£₹¥₩₽+- ").rstrip("% ").replace(" ", "")
-    if re.match(r"^\d{1,3}(?:\.\d{3})+,\d+$", s) or (
-        re.match(r"^\d+,\d{1,2}$", s) and "." not in s
-    ):
-        s = s.replace(".", "").replace(",", ".")
-    else:
-        s = s.replace(",", "")
-    raw_orig = str(val).strip()
-    if not neg and (raw_orig.startswith("-") or raw_orig.lstrip("$€£₹¥₩₽ ").startswith("-")):
+    s = s.rstrip("%").strip()
+    if s.endswith("-"):
         neg = True
+        s = s[:-1].strip()
+    if s.startswith("-"):
+        neg = True
+        s = s[1:].strip()
+    elif s.startswith("+"):
+        s = s[1:].strip()
+    s = s.lstrip("$€£₹¥₩₽ ").strip()
+    if s.startswith("-"):
+        neg = True
+        s = s[1:].strip()
+    elif s.startswith("+"):
+        s = s[1:].strip()
+    # Strip space / NBSP / narrow NBSP thousands separators
+    s = re.sub(r"[\s\u00a0\u202f]+", "", s)
     if not s:
         return None
+    if re.match(r"^\d{1,3}(?:\.\d{3})+,\d+$", s):
+        s = s.replace(".", "").replace(",", ".")
+    elif re.match(r"^\d{1,3}(?:\.\d{3})+$", s) and s.count(".") >= 2:
+        s = s.replace(".", "")
+    elif re.match(r"^\d{1,3}(?:,\d{3})+(?:\.\d+)?$", s):
+        s = s.replace(",", "")
+    elif "," in s and "." not in s and s.count(",") == 1:
+        # Single comma without 3-digit grouping (e.g. "12,34", "1,2345", "1 234,56") -> decimal comma
+        s = s.replace(",", ".")
+    elif "," in s and "." in s:
+        if s.rfind(",") > s.rfind("."):
+            s = s.replace(".", "").replace(",", ".")
+        else:
+            s = s.replace(",", "")
     try:
         import math
         v = float(s)
@@ -228,25 +253,30 @@ def _parse_numeric_text_scalar(val: Any) -> Optional[float]:
 
 
 def _numeric_text_expr(column: str) -> "pl.Expr":
-    """Polars expression parsing formatted numeric/currency/accounting-negative text to Float64."""
+    """DC-05: Strict locale-aware Polars numeric/currency/accounting-negative text parser."""
     base = pl.col(column).cast(pl.Utf8, strict=False).str.strip_chars()
     is_acct_neg = base.str.starts_with("(") & base.str.ends_with(")")
+    is_trail_neg = base.str.ends_with("-")
     stripped = (
         base
         .str.replace_all(r"^[(\s]+|[)\s%]+$", "")
+        .str.replace_all(r"-$", "")
         .str.replace_all(r"(?i)^(USD|EUR|GBP|INR|JPY|CHF|AUD|CAD)\s*", "")
-        .str.replace_all(r"[$€£₹¥₩₽\s]", "")
+        .str.replace_all(r"[$€£₹¥₩₽\s\u00a0\u202f]", "")
     )
-    is_eu = stripped.str.contains(r"^-?\d{1,3}(?:\.\d{3})+,\d+$") | (
-        stripped.str.contains(r"^-?\d+,\d{1,2}$") & ~stripped.str.contains(r"\.")
-    )
-    cleaned = pl.when(is_eu).then(
-        stripped.str.replace_all(r"\.", "").str.replace_all(",", ".")
-    ).otherwise(
-        stripped.str.replace_all(",", "")
+    is_eu_dot_comma = stripped.str.contains(r"^-?\d{1,3}(?:\.\d{3})+,\d+$")
+    is_eu_multi_dot = stripped.str.contains(r"^-?\d{1,3}(?:\.\d{3}){2,}$")
+    is_us_comma_thou = stripped.str.contains(r"^-?\d{1,3}(?:,\d{3})+(?:\.\d+)?$")
+    is_single_comma_dec = stripped.str.contains(r"^-?\d+,\d+$") & ~is_us_comma_thou
+    cleaned = (
+        pl.when(is_eu_dot_comma).then(stripped.str.replace_all(r"\.", "").str.replace_all(",", "."))
+        .when(is_eu_multi_dot).then(stripped.str.replace_all(r"\.", ""))
+        .when(is_us_comma_thou).then(stripped.str.replace_all(",", ""))
+        .when(is_single_comma_dec).then(stripped.str.replace_all(",", "."))
+        .otherwise(stripped.str.replace_all(",", ""))
     )
     num = cleaned.cast(pl.Float64, strict=False)
-    return pl.when(is_acct_neg).then(-num.abs()).otherwise(num)
+    return pl.when(is_acct_neg | is_trail_neg).then(-num.abs()).otherwise(num)
 
 
 def _series_is_numeric_text(s: "pl.Series") -> bool:
@@ -276,9 +306,17 @@ def _detect_date_format(s: pl.Series) -> Optional[str]:
     if not _is_text_like_dtype(dtype):
         return None
     try:
-        sample = s.drop_nulls().head(_BOUNDS_PROBE_ROWS)
-        if sample.is_empty():
+        # DC-21: Use a wider strided sample across head/middle/tail so columns whose
+        # first 200 rows all have day <= 12 do not lock in the wrong MM/DD vs DD/MM order.
+        non_null = s.drop_nulls()
+        if non_null.is_empty():
             return None
+        _n_tot = len(non_null)
+        if _n_tot <= _BOUNDS_PROBE_ROWS * 3:
+            sample = non_null
+        else:
+            step = max(1, _n_tot // (_BOUNDS_PROBE_ROWS * 3))
+            sample = non_null.gather_every(step).head(_BOUNDS_PROBE_ROWS * 3)
         if dtype != pl.Utf8:
             sample = sample.cast(pl.Utf8)
         sample = sample.str.strip_chars()
@@ -359,11 +397,23 @@ def _mask_in(df: pl.DataFrame, spec: dict, *, negate: bool = False) -> pl.DataFr
             # be coerced (a genuinely mixed-type spec).
             coerced = None
             try:
-                if dtype.is_numeric():
+                if dtype.is_integer():
+                    def _to_exact_int(v):
+                        if isinstance(v, bool):
+                            raise ValueError("bool is not an integer filter value")
+                        if isinstance(v, int):
+                            return v
+                        if isinstance(v, float):
+                            if v.is_integer():
+                                return int(v)
+                            raise ValueError(f"Non-integral float: {v!r}")
+                        if isinstance(v, str):
+                            return int(v.strip())
+                        return v
+                    coerced = [_to_exact_int(v) for v in non_null_values]
+                elif dtype.is_numeric():
                     coerced = [float(v) if isinstance(v, (int, float, str)) else v
                                for v in non_null_values]
-                    if dtype.is_integer():
-                        coerced = [int(float(v)) for v in coerced]
                 elif dtype == pl.Boolean:
                     def _to_bool(v):
                         if isinstance(v, bool):
@@ -458,19 +508,53 @@ def _mask_range(df: pl.DataFrame, spec: dict) -> pl.DataFrame:
             expr = expr.cast(pl.Float64, strict=False)
         except Exception:
             return df
+    def _to_exact_int(v: Any) -> Optional[int]:
+        if isinstance(v, bool) or v is None:
+            return None
+        if isinstance(v, int):
+            return v
+        if isinstance(v, str):
+            s_val = v.strip()
+            if s_val and (s_val.isdigit() or (s_val[0] in "+-" and len(s_val) > 1 and s_val[1:].isdigit())):
+                return int(s_val)
+        return None
+
     conds = []
+    is_int_col = dtype.is_integer() if hasattr(dtype, "is_integer") else False
     if low not in (None, ""):
-        try:
-            lo = float(low)
-        except (TypeError, ValueError):
-            return df
-        conds.append(expr >= pl.lit(lo))
+        lo_exact = _to_exact_int(low) if is_int_col else None
+        if lo_exact is not None:
+            if dtype == pl.UInt64 and lo_exact >= 0:
+                conds.append(expr >= pl.lit(lo_exact, dtype=pl.UInt64))
+            elif dtype == pl.UInt64 and lo_exact < 0:
+                conds.append(pl.lit(True))
+            elif -(1 << 63) <= lo_exact < (1 << 63):
+                conds.append(expr.cast(pl.Int64) >= pl.lit(lo_exact, dtype=pl.Int64))
+            else:
+                conds.append(expr >= pl.lit(float(lo_exact)))
+        else:
+            try:
+                lo = float(low)
+            except (TypeError, ValueError):
+                return df
+            conds.append(expr >= pl.lit(lo))
     if high not in (None, ""):
-        try:
-            hi = float(high)
-        except (TypeError, ValueError):
-            return df
-        conds.append(expr <= pl.lit(hi))
+        hi_exact = _to_exact_int(high) if is_int_col else None
+        if hi_exact is not None:
+            if dtype == pl.UInt64 and hi_exact >= 0:
+                conds.append(expr <= pl.lit(hi_exact, dtype=pl.UInt64))
+            elif dtype == pl.UInt64 and hi_exact < 0:
+                conds.append(pl.lit(False))
+            elif -(1 << 63) <= hi_exact < (1 << 63):
+                conds.append(expr.cast(pl.Int64) <= pl.lit(hi_exact, dtype=pl.Int64))
+            else:
+                conds.append(expr <= pl.lit(float(hi_exact)))
+        else:
+            try:
+                hi = float(high)
+            except (TypeError, ValueError):
+                return df
+            conds.append(expr <= pl.lit(hi))
     if not conds:
         return df
     mask = expr.is_not_null()

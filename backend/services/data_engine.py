@@ -205,6 +205,10 @@ def duckdb_connection(
         con.execute(f"SET threads = {int(n_threads)}")
         if not allow_external_access:
             con.execute("SET enable_external_access = false")
+            try:
+                con.execute("SET lock_configuration = true")
+            except Exception:
+                pass
         yield con
     finally:
         try:

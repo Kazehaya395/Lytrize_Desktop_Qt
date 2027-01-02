@@ -29,18 +29,63 @@ Lytrize is organized into five core workspaces accessible from the left navigati
 - **Zero-Table `Test connection`:** Click **Test connection** even before picking a table to run a lightweight `SELECT 1` connectivity check. When a table or LyQL query is specified, `Test connection` validates the query with `LIMIT 1`.
 - **Security & Privacy:** Database passwords are never stored in `lytrize.db` or Session Packages, and credentials are always redacted from logs and error banners. Additional engines (MySQL, MariaDB, SQL Server and custom sources) can be added as drop-in `.py` plugins (see [Writing Database Connector Plugins](WRITING_DATABASE_PLUGINS.md)).
 
-### 2.3 Cloud File Connectors (Google Drive, OneDrive, SharePoint)
+### 2.3 Connecting to Cloud Data Warehouses (Databricks, Snowflake & BigQuery)
+
+Lytrize ships **Databricks SQL Warehouse**, **Snowflake Data Cloud** and **Google BigQuery** as one-click isolated driver add-ons (official Apache-2.0 Python drivers with Apache Arrow streaming). Drivers install into Lytrize's local `addons/<warehouse>/` folder with zero OS keyring dependency and no changes to your system Python.
+
+#### Shared Setup Workflow
+1. Open **Data Studio -> Database**, select your warehouse in the **Connector** dropdown and click **Install Add-On** if prompted (`~65 to 90 MB`, one-time install).
+2. Fill in the connection fields below, click **Save** to store an encrypted local profile and click **Test connection**.
+3. Click **Browse tables** to discover accessible catalogs/databases, schemas, tables and views in a single session (full 3-part names). Select a table, click **Preview (20 rows)** to inspect columns, set **Row limit** (`500,000` default, `0` = full table) and click **Load into Lytrize**.
+4. To refresh a warehouse-backed dashboard later without losing charts, slicers or layout, open **Vault & Sync -> Update Session Dataset**, click **Choose Database Table...** -> **Load into Lytrize** (validates schema) and then click **Update & Refresh Dashboard**.
+
+#### Databricks SQL Warehouse
+1. **Gather details in Databricks:** Open **SQL Warehouses -> your warehouse -> Connection details** and copy **Server hostname** (`dbc-....cloud.databricks.com`) and **HTTP path** (`/sql/1.0/warehouses/...`). Generate a **Personal Access Token (PAT)** under **Profile -> Settings -> Developer -> Access tokens -> Manage -> Generate new token** (`dapi...`).
+2. **Configure in Lytrize:** Select **`Databricks SQL Warehouse`** and fill in:
+   - **Server Hostname** *(required)*: Hostname from Connection details (`https://` is stripped automatically).
+   - **Password / Token** *(required)*: Your PAT (`dapi...`).
+   - **HTTP Path** *(required)*: `/sql/1.0/warehouses/...`.
+   - **Catalog** & **Schema** *(optional)*: Leave blank to browse all accessible Unity Catalog objects.
+3. **Tips:** Stopped Classic/Pro SQL Warehouses can take 30 to 120 seconds to warm up on first connect. In custom **LyQL** queries, wrap Databricks identifiers in backticks (`` `catalog`.`schema`.`table` ``).
+
+#### Snowflake Data Cloud
+1. **Gather details in Snowsight:** Open **bottom-left profile menu -> Account -> View account details**. Copy the full **Account identifier** (`ORGNAME-ACCOUNTNAME`, or the full `.snowflakecomputing.com` URL; do not enter only the short account name) and the exact **Login name** (often your uppercase email on trial accounts, not your display name). Note your **Warehouse** (for example `COMPUTE_WH`) and **Role**.
+2. **Choose your authentication method:**
+   - **Standard Snowflake password:** Enter **Login name** and **Password**; leave **Auth mode** blank.
+   - **Corporate SAML 2.0 SSO (Okta / Entra ID / ADFS):** Enter **Login name** and leave **Password** blank (auto-uses `externalbrowser`).
+   - **Personal or Trial account ("Sign in with Google / Microsoft"):** Browser SSO is not enabled on personal accounts. Generate a **Programmatic Access Token (PAT)** under **Settings -> Authentication -> Programmatic access tokens**, paste the PAT into **Password** and activate a network policy in a Snowsight SQL worksheet (select all lines with `Ctrl+A` and click **Run All**):
+     ```sql
+     USE ROLE ACCOUNTADMIN;
+     CREATE NETWORK POLICY IF NOT EXISTS allow_dev ALLOWED_IP_LIST = ('0.0.0.0/0');
+     ALTER ACCOUNT SET NETWORK_POLICY = allow_dev;
+     ```
+     *(For production accounts, replace `'0.0.0.0/0'` with your specific static IP or corporate CIDR range.)*
+3. **Configure in Lytrize:** Select **`Snowflake Data Cloud`**, enter **Account identifier**, **Login name**, **Password** (or PAT) and **Warehouse** (plus optional **Database**, **Schema** and **Role**), then click **Save** -> **Test connection** -> **Browse tables**.
+
+#### Google BigQuery
+1. **Choose your authentication method in Google Cloud:**
+   - **Service Account JSON key (recommended, no CLI required):** In **Google Cloud Console -> IAM & Admin -> Service Accounts**, create a service account, grant both **BigQuery Data Viewer** (`roles/bigquery.dataViewer`) and **BigQuery Job User** (`roles/bigquery.jobUser`), then open the **Keys** tab -> **Add key -> Create new key -> JSON** and save the `.json` file locally.
+   - **`gcloud` Application Default Credentials (no key file):** Run `gcloud auth application-default login` and `gcloud auth application-default set-quota-project <your-project-id>` in a terminal, then leave **Service Account JSON** blank in Lytrize.
+2. **Configure in Lytrize:** Select **`Google BigQuery`** and fill in:
+   - **Project ID** *(recommended)*: Your GCP Project ID (auto-read from the JSON key if omitted).
+   - **Service Account JSON** *(optional if using `gcloud` ADC)*: Click **Browse...** and pick your downloaded `.json` key file.
+   - **Dataset** & **Location** *(optional)*: Leave blank to browse all datasets via BigQuery's free metadata API (0 bytes billed) and auto-detect dataset location.
+3. **Tips:** In custom **LyQL** queries, wrap hyphenated GCP Project IDs in backticks (for example `` SELECT * FROM `my-gcp-project.my_dataset.my_table` LIMIT 1000 ``).
+
+For detailed URI templates and full error-code troubleshooting, see the [Cloud Data Warehouse User Guide](CLOUD_WAREHOUSE_USER_GUIDE.md).
+
+### 2.4 Cloud File Connectors (Google Drive, OneDrive, SharePoint)
 - Sign in via local loopback OAuth 2.0 + PKCE (Google Drive) or MSAL (OneDrive and SharePoint). Tokens are encrypted locally on disk (Windows DPAPI or owner-only POSIX key).
 - Use **Sync Now** to pull the latest version of a linked cloud file without wiping your charts, slicers or data model.
 - **Auto-Sync** is strictly opt-in per live session and never polls automatically when restoring an old session.
 
-### 2.4 Combining Tables & Data Modeling (`Unify` / `Edit Relationships`)
+### 2.5 Combining Tables & Data Modeling (`Unify` / `Edit Relationships`)
 - Combine tables from **Local Files** (CSV, Parquet, Excel), **Cloud Files** (Google Drive, OneDrive, SharePoint) and **Database** sources (SQLite, DuckDB, PostgreSQL, Databricks, Snowflake, BigQuery) using **Append Rows (Union)**, **Merge Columns (Join)** or a **Relationship Model** (star or snowflake schema).
 - Define relationships specifying **From Table / Column**, **To Table / Column**, **Cardinality** (`many_to_one`, `one_to_one`, `one_to_many`, `many_to_many`), **Cross-Filter Direction** (`single` or `both`) and **Active / Inactive** status.
 - Mark a **Calendar / Date Table** and assign **Sort-by-Column** rules (e.g., sort `MonthName` by `MonthNum`) so slicers and chart axes follow logical order rather than alphabetical order.
 - Switch the active table in the **Inspect / Clean Table** dropdown to clean or add columns to any table in the model; changes propagate automatically to relationships, metrics and dashboards.
 
-### 2.5 Creating Derived / Calculated Tables (`New Table` / `Edit Definition`)
+### 2.6 Creating Derived / Calculated Tables (`New Table` / `Edit Definition`)
 Create new in-model tables directly from existing loaded tables without exporting or re-importing files:
 
 - **Launch:** Click **New Table** in Data Studio's toolbar. Once a derived table is created, select it in the table dropdown and click **Edit Definition** at any time to modify its recipe and rebuild it in place.
@@ -50,7 +95,7 @@ Create new in-model tables directly from existing loaded tables without exportin
   3. **Filter & Select Columns (`filter_project`):** Build a filtered subset table with chosen columns and optional post-filter LyCalc · Row columns.
   4. **Join / Merge (`join`):** Combine two model tables (`left`, `inner`, `full`/`outer`, `semi`, `anti` joins) into a single materialized table.
   5. **Union / Append (`union`):** Vertically stack two or more model tables (`diagonal_relaxed` schema alignment with optional source-table tag column).
-  6. **Calendar / Date Table (`calendar`):** Generate a complete contiguous date spine from a date range or an existing date column's min/max bounds, automatically adding `Year`, `Quarter`, `Month`, `MonthName`, `Week`, `Day`, `Weekday`, `DayName` and `IsWeekend`.
+  6. **Calendar / Date Table (`calendar`):** Generate a complete contiguous date spine from a date range or an existing date column's min/max bounds, automatically adding `Date`, `Year`, `Quarter`, `QuarterNum`, `Month`, `MonthNum`, `MonthShort`, `YearMonth`, `Week`, `DayOfWeek`, `DayNum` and `IsWeekend`.
   7. **SQL Query (`sql`, LyQL):** Write read-only `SELECT` / `WITH` SQL queries against any loaded model tables (write and DDL statements are strictly blocked).
 - **Searchable Unique-Values Filter Picker (`Pick...`):** In every filter row, click **`Pick...`** next to the Value box to open a searchable multi-select checklist of unique values from that column (with **Select All**, **Clear** and live match counter). Selecting multiple values automatically formats a comma-separated list and upgrades `==`/`!=` to `in`/`not_in`.
 - **Auto-Link to Source Table & Automatic Topological Refresh:** Enable **Auto-link to source table** to automatically create an active `N:1` relationship between the source table and the new derived table so Board Canvas slicers cross-filter both seamlessly. Whenever upstream source data is refreshed (via **Sync Now** or **Update Session Dataset**), all derived tables rebuild automatically in topological dependency order.
@@ -76,8 +121,8 @@ Below the live data preview table in Data Studio, seven specialized tabs (plus a
 - **Rename Column:** Rename any column with a dedicated **Preview** button that displays renamed sample rows and reports impacted semantic metrics and relationships before applying. Applying a rename automatically propagates to relationships, sort-by rules and date table bindings.
 
 ### 3.4 Metrics Studio (`LyCalc · Measure`)
-- Create dynamic, filter-context-aware **Semantic Metric Measures** using **LyCalc · Measure** (40 verified Insert Functions: `SUM`, `AVG`/`MEAN`, `COUNT_DISTINCT`, `SUM_IF`/`COUNT_IF`/`AVG_IF`, `SUMX`/`AVERAGEX`/`MINX`/`MAXX`/`COUNTX`, `CALCULATE`, `KEEPFILTERS`, `ALL`, `ALLSELECTED`, `USERELATIONSHIP`, `IFERROR`, row-condition `IF(row_cond, agg_then[, agg_else])` and Time Intelligence: `TOTALYTD`, `TOTALQTD`, `TOTALMTD`, `SAMEPERIODLASTYEAR`, `PREVIOUSYEAR`, `PREVIOUSQUARTER`, `PREVIOUSMONTH`, `DATEADD`, `MOVING_AVG`/`ROLLING_AVG`, `MOVING_SUM`/`ROLLING_SUM`).
-- Configure **Folders**, **Metric Polarity** (`higher_is_better`, `lower_is_better`, `neutral` for accurate KPI delta coloring) and display formatting (`auto`, `number`, `currency`, `percent`, compact units `K`/`M`/`B`/`T`, decimals).
+- Create dynamic, filter-context-aware **Semantic Metric Measures** using **LyCalc · Measure** (40 verified Insert Functions: `SUM`, `AVG`/`MEAN`, `COUNT_DISTINCT`, `SUM_IF`/`COUNT_IF`/`AVG_IF`, `SUMX`/`AVERAGEX`/`MINX`/`MAXX`, `CALCULATE`, `KEEPFILTERS`, `ALL`, `ALLSELECTED`, `USERELATIONSHIP`, `IFERROR`, row-condition `IF(row_cond, agg_then[, agg_else])` and Time Intelligence: `TOTALYTD`, `TOTALQTD`, `TOTALMTD`, `SAMEPERIODLASTYEAR`, `PREVIOUS_YEAR`, `PREVIOUSQUARTER`, `PREVIOUSMONTH`, `MOVING_AVG`/`ROLLING_AVG`, `MOVING_SUM`/`ROLLING_SUM`).
+- Configure **Folders**, **Metric Polarity** (`higher_better`, `lower_better`, `neutral` for accurate KPI delta coloring) and display formatting (`auto`, `number`, `currency`, `percent`, compact units `K`/`M`/`B`/`T`, decimals).
 - Includes live preview with a **Clear Preview** button, a resizable editor/preview splitter, full breakdown error surfacing and **Portable Metric Packs** (`.json`) export/import.
 
 ### 3.5 Data Cleaner (All 7 Tabs)
@@ -89,7 +134,7 @@ Every Data Cleaner operation previews its exact impact before applying, records 
 | **2. Find & Replace** | Literal or regex find-and-replace across a selected column with case-sensitivity toggle, whole-cell vs. substring matching and match-count preview. |
 | **3. Validate** | Rule-based validation (email, URL, phone, numeric range, regex pattern, allowed values, not-null). Actions: flag invalid rows into a new boolean column, replace invalid values with `null` or filter/drop invalid rows. |
 | **4. String Ops** | Split column by delimiter into multiple columns, extract regex capture group, concatenate/merge columns with separator, pad/truncate and prefix/suffix insertion. |
-| **5. Numeric Clean** | Round (`0-12` decimals), clamp/clip to `[min, max]` (preserving `±inf`/`NaN` safely without silent corruption), outlier handling (IQR median/mean replacement, Z-score capping), replace `NaN`/`±inf` with `null`/zero/median/mean, scale/normalize and full-column quality counts (`null`, `NaN`, `±inf`). |
+| **5. Numeric Clean** | Round (`0-10` decimals), clamp/clip to `[min, max]` (preserving `±inf`/`NaN` safely without silent corruption), outlier handling (IQR median/mean replacement, Z-score capping), replace `NaN`/`±inf` with `null`/zero/median/mean, scale/normalize and full-column quality counts (`null`, `NaN`, `±inf`). |
 | **6. Profile** | Dataset-wide overview (rows, columns, exact duplicate count) and per-column quality profile (valid %, null count, distinct count, min/max/mean/median/std, distribution histogram). Supports **Fast Sample (20,000 rows)** or **Entire Dataset** scope. |
 | **7. Duplicates & Rows** | Detect and remove exact duplicate rows or subset-key duplicates (keep first, keep last or drop all duplicates), filter rows by condition, drop all-null rows and slice/sample rows. |
 
@@ -151,7 +196,7 @@ Board Canvas ships with an interactive, **Hyprland-inspired Tiling Window Manage
 - **Orientation-Aware Auto-Tiling:**
   - **Landscape (`1120 px` reference width):** Automatically tiles charts up to **3 per row** (`[3]`, `[3,1]`, `[3,2]`, `[3,3]`) with tight `8 px` gutters so wide screens fill cleanly without wasted margins.
   - **Portrait (`790 px` reference width):** Automatically tiles charts up to **2 per row** for comfortable reading and A4 printing.
-  - **Compact KPI & Slicer Auto-Fit:** Sparse KPI cards and all 6 slicer widget types automatically size to compact content-fit strips rather than stretching awkwardly across the full canvas width, and re-pack smoothly when switching between Portrait and Landscape.
+  - **Compact KPI & Slicer Auto-Fit:** Sparse KPI cards and all 7 slicer widget types automatically size to compact content-fit strips rather than stretching awkwardly across the full canvas width, and re-pack smoothly when switching between Portrait and Landscape.
 - **Cross-Family Rows:** Title cards, KPI cards, Slicers, Story Cards and Charts can live on the **same row**. Place compact KPIs or slicers beside your Title card and the Title card automatically flexes to share the remaining row width.
 - **Live Drag-to-Swap & Directional Splitting:** Drag any tile over another tile to see a live `.ly-tile-dropzone` ghost preview with smooth `160 ms` reflow transitions:
   - Drop near the **center** of a tile to **swap** positions.
@@ -164,14 +209,14 @@ Board Canvas ships with an interactive, **Hyprland-inspired Tiling Window Manage
 ### 5.2 Multi-Page Dashboards & 6-Zone Resizable Tabs
 - Add, rename, duplicate, reorder or delete dashboard pages. Blank-space page names are supported for image-only or icon tabs.
 - Position the page tab bar in any of **6 zones**: `Top Left`, `Top Center`, `Top Right`, `Bottom Left`, `Bottom Center`, `Bottom Right`.
-- Customize tab **Width**, **Height**, **Horizontal & Vertical Alignment**, **Typography**, **Active Fill** and **Image / Animated GIF** backgrounds. Active tab text automatically adapts for dark/light contrast on light pastel or translucent surfaces.
+- Customize tab **Width**, **Height**, **Horizontal & Vertical Alignment**, **Typography**, **Active Fill**, **Transparent button background** and per-page **Image / Animated GIF** backgrounds. Active tab text automatically adapts for dark/light contrast on light pastel or translucent surfaces. Set a per-page **Canvas Image** directly below **Canvas Colours** in the sidebar.
 - Toggle **Show Title Card** independently per page; in Tiling mode, hiding or showing the Title card automatically re-tiles the remaining cards.
 
 ### 5.3 KPI Cards, Story Cards & Slicers
 - **KPI Cards:** Bind to any column aggregation or LyCalc · Measure; add optional trend sparklines (line, area, column) with high/low/last markers and polarity-aware delta indicators. Floating-point `NaN` values are excluded cleanly from KPI aggregates.
-- **Story Cards:** Rich narrative callouts with custom typography, background styling and optional embedded images (PNG, JPEG, GIF, WebP and BMP; SVG is blocked for security).
+- **Story / Visual Cards:** Rich narrative callouts with custom typography, background styling, optional embedded images (PNG, JPEG, GIF, WebP and BMP; SVG is blocked for security) and interactive **Hover Tooltips** (long text or visual chart popovers with custom **Trigger label**, **Transparent label BG** and **Card shadow** toggles; editing a card opens directly on its active tab).
 - **Slicers:**
-  - Widgets: **Dropdown** (single or multi-select), **Checkbox List**, **Range Slider** (numeric, currency or datetime with editable end boxes), **Date Range Picker**, **Search Box** (supports plain text, `/regex/` and `>100` numeric comparisons) and **Top-N** filter.
+  - Widgets (7 types): **Dropdown** (single or multi-select), **Checkbox List**, **Horizontal Pills** (click-to-toggle button bar), **Range Slider** (numeric, currency or datetime with editable end boxes), **Date Range Picker**, **Search Box** (supports plain text, `/regex/` and `>100` numeric comparisons) and **Top-N** filter. Enter a single space in **Card title** to hide the slicer title bar completely so controls fill the full card.
   - Scopes: **Report-wide** (all pages), **Page-only**, **Selected Charts** or **Column-scoped**.
   - **Cross-Filtering:** Click any bar, slice, time point, waterfall step, funnel stage, rose wedge, calendar day, Sankey node/edge or map region to cross-filter the dashboard; click the pill badge (`✕ Filter: ...`) to clear.
 
